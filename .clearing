@@ -1,0 +1,19 @@
+# Local planning files. Forrest must not stage these.
+PLAN.md
+EXTMPLT.md
+history/
+
+nimcache/
+dist/
+forrest-data/
+
+*.db
+*.db-wal
+*.db-shm
+
+/Forrest
+/Forrest-cli
+/Forrest-web
+*.exe
+
+tests/test_all

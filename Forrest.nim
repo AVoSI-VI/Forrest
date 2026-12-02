@@ -5,6 +5,9 @@ import std/tables
 
 import cli/[data, base, remote, clone, branch, commitbase, stage, merge]
 
+when defined(forrestWeb):
+  import server/stub_serve
+
 proc init()=
     ## initiallizes an empty Forrest repository under .Forrest/
     data.initialize_repo()
@@ -150,26 +153,52 @@ proc clone_file_sparse(remoterepotag: string, fileandpath: string)=
 
 when isMainModule:
   import cligen
-  dispatchMulti(
-    [init],
-    [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
-    [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
-    [Forrest.write_tree],
-    [Forrest.read_tree],
-    [Forrest.log, help={"oid": "requires an oid of the commit to print out the log"}],
-    [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
-    [Forrest.list_branches, cmdName="branch"],
-    [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
-    [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
-    [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
-    [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
-    [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
-    [Forrest.list_remotes],
-    [Forrest.clone_repo, help={"remoterepotag": "requires a short hand name for the set remote"}],
-    [Forrest.clone_file_full, help={"remoterepotag": "requires a short hand name for the set remote", "fileandpath": "requires full path of file including filename"}],
-    [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
-    [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
-    [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
-    [Forrest.status],
-    [Forrest.commit, help={"message": "requires a commit message"}]
-    )
+  # cligen's dispatchMulti macro rejects an inner `when` and an empty
+  # varargs splice, so the shared command list is written in both branches.
+  when defined(forrestWeb):
+    dispatchMulti(
+      [init],
+      [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
+      [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
+      [Forrest.write_tree],
+      [Forrest.read_tree],
+      [Forrest.log, help={"oid": "requires an oid of the commit to print out the log"}],
+      [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
+      [Forrest.list_branches, cmdName="branch"],
+      [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
+      [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
+      [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
+      [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
+      [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
+      [Forrest.list_remotes],
+      [Forrest.clone_repo, help={"remoterepotag": "requires a short hand name for the set remote"}],
+      [Forrest.clone_file_full, help={"remoterepotag": "requires a short hand name for the set remote", "fileandpath": "requires full path of file including filename"}],
+      [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
+      [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
+      [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
+      [Forrest.status],
+      [Forrest.commit, help={"message": "requires a commit message"}],
+      [serve])
+  else:
+    dispatchMulti(
+      [init],
+      [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
+      [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
+      [Forrest.write_tree],
+      [Forrest.read_tree],
+      [Forrest.log, help={"oid": "requires an oid of the commit to print out the log"}],
+      [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
+      [Forrest.list_branches, cmdName="branch"],
+      [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
+      [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
+      [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
+      [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
+      [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
+      [Forrest.list_remotes],
+      [Forrest.clone_repo, help={"remoterepotag": "requires a short hand name for the set remote"}],
+      [Forrest.clone_file_full, help={"remoterepotag": "requires a short hand name for the set remote", "fileandpath": "requires full path of file including filename"}],
+      [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
+      [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
+      [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
+      [Forrest.status],
+      [Forrest.commit, help={"message": "requires a commit message"}])

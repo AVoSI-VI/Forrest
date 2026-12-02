@@ -10,6 +10,16 @@ New home of Forrest-python rewritten in nim language
 
 Alternative to git focused on single files and file history being treated as objects as opposed to the entire repo being treated as one singular object
 
+# Build
+
+Nim `>= 2.2.4`.
+
+- `nimble buildCli` writes the CLI-only `./Forrest` binary. It has no `serve` command.
+- `nimble buildWeb` writes `./Forrest-web` with `-d:forrestWeb`. That binary adds `serve`.
+- `nimble test` builds both and runs `tests/test_all.nim`.
+
+`docs/cli.md` is the command contract. `docs/api.md`, `docs/deploy.md`, and `docs/switches.md` are the HTTP, host, and switches contracts.
+
 # CLI Options
 ```
   init [optional-params] 

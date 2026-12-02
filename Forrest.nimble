@@ -1,0 +1,22 @@
+version     = "0.2.0"
+author      = "AVoSI-VI"
+description = "Per-file object version control"
+license     = "AGPL-3.0-only"
+srcDir      = "."
+bin         = @["Forrest"]
+
+requires "nim >= 2.2.4"
+requires "cligen >= 1.8.9"
+requires "jsony >= 1.1.5"
+requires "checksums >= 0.2.1"
+
+task buildCli, "Build the CLI-only Forrest binary":
+  exec "nim c --hints:off -o:Forrest Forrest.nim"
+
+task buildWeb, "Build the web-enabled Forrest binary":
+  exec "nim c --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim"
+
+task test, "Build both binaries and run tests/test_all.nim":
+  exec "nim c --hints:off -o:Forrest Forrest.nim"
+  exec "nim c --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim"
+  exec "nim c -r --hints:off tests/test_all.nim"
