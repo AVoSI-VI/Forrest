@@ -7,26 +7,25 @@ type
         negated: bool
         dirOnly: bool
         segments: seq[string]
+    ClearingMatcher* = object
+        rules: seq[Rule]
+        tracked: HashSet[string]
 
-var
-    rulesCached: seq[Rule]
-    trackedCached: HashSet[string]
-    cacheReady = false
-
-proc strip_dot_slash(path: string): string=
-    if path == "." or path == "./":
+proc strip_dot_slash(path: string): string =
+    var p = path.replace('\\', '/')
+    if p == "." or p == "./":
         return ""
-    if path.startsWith("./"):
-        return path[2 .. ^1]
-    return path
+    if p.startsWith("./"):
+        return p[2 .. ^1]
+    p
 
-proc has_builtin(path: string): bool=
-    for part in path.split("/"):
+proc has_builtin(path: string): bool =
+    for part in path.replace('\\', '/').split('/'):
         if part == ".git" or part == ".Forrest":
             return true
-    return false
+    false
 
-proc trim_rule(line: string): string=
+proc trim_rule(line: string): string =
     var i = line.len - 1
     while i >= 0 and line[i] in {' ', '\t', '\r'}:
         var slashes = 0
@@ -39,9 +38,9 @@ proc trim_rule(line: string): string=
         dec i
     if i < 0:
         return ""
-    return line[0 .. i]
+    line[0 .. i]
 
-proc has_unescaped_slash(body: string): bool=
+proc has_unescaped_slash(body: string): bool =
     var i = 0
     while i < body.len:
         if body[i] == '\\' and i + 1 < body.len:
@@ -50,9 +49,9 @@ proc has_unescaped_slash(body: string): bool=
         if body[i] == '/':
             return true
         inc i
-    return false
+    false
 
-proc split_pattern(body: string): seq[string]=
+proc split_pattern(body: string): seq[string] =
     result = @[]
     var current = ""
     var i = 0
@@ -71,7 +70,7 @@ proc split_pattern(body: string): seq[string]=
         inc i
     result.add(current)
 
-proc parse_rule(raw: string): tuple[ok: bool, rule: Rule]=
+proc parse_rule(raw: string): tuple[ok: bool, rule: Rule] =
     let line = trim_rule(raw)
     if line.len == 0 or line[0] == '#':
         return (false, Rule())
@@ -105,28 +104,26 @@ proc parse_rule(raw: string): tuple[ok: bool, rule: Rule]=
     var segments = split_pattern(body)
     if not anchored:
         segments = @["**"] & segments
-    return (true, Rule(negated: negated, dirOnly: dirOnly, segments: segments))
+    (true, Rule(negated: negated, dirOnly: dirOnly, segments: segments))
 
-proc load_rules(): seq[Rule]=
+proc load_rules(path: string): seq[Rule] =
     result = @[]
-    if not fileExists("./.clearing"):
+    if not fileExists(path):
         return
-    for raw in readFile("./.clearing").splitLines():
+    for raw in readFile(path).splitLines():
         let parsed = parse_rule(raw)
         if parsed.ok:
             result.add(parsed.rule)
 
-proc ensure_cache()=
-    if cacheReady:
-        return
-    trackedCached = initHashSet[string]()
-    for key in return_forrest_as_table().keys():
-        trackedCached.incl(key)
-        trackedCached.incl(strip_dot_slash(key))
-    rulesCached = load_rules()
-    cacheReady = true
+proc load_clearing*(repoDir: string): ClearingMatcher =
+    ## One matcher for one repository. No process-wide cache, so callers stay thread-safe.
+    result.tracked = initHashSet[string]()
+    for key in return_forrest_as_table(repoDir).keys():
+        result.tracked.incl(key)
+        result.tracked.incl(strip_dot_slash(key))
+    result.rules = load_rules(parentDir(repoDir) / ".clearing")
 
-proc class_matches(pat: string, start: int, ch: char): tuple[parsed: bool, matched: bool, next: int]=
+proc class_matches(pat: string, start: int, ch: char): tuple[parsed: bool, matched: bool, next: int] =
     var i = start + 1
     if i >= pat.len:
         return (false, false, start)
@@ -161,9 +158,9 @@ proc class_matches(pat: string, start: int, ch: char): tuple[parsed: bool, match
         return (false, false, start)
     if negated:
         matched = not matched
-    return (true, matched, i + 1)
+    (true, matched, i + 1)
 
-proc match_one(pat, text: string, pi, ti: int): bool=
+proc match_one(pat, text: string, pi, ti: int): bool =
     if pi == pat.len:
         return ti == text.len
     if pat[pi] == '\\':
@@ -193,9 +190,9 @@ proc match_one(pat, text: string, pi, ti: int): bool=
         return match_one(pat, text, cls.next, ti + 1)
     if text[ti] == pat[pi]:
         return match_one(pat, text, pi + 1, ti + 1)
-    return false
+    false
 
-proc match_segments(pats, segs: seq[string], pi, si: int): bool=
+proc match_segments(pats, segs: seq[string], pi, si: int): bool =
     if pi == pats.len:
         return si == segs.len
     if pats[pi] == "**":
@@ -208,29 +205,28 @@ proc match_segments(pats, segs: seq[string], pi, si: int): bool=
         return false
     if not match_one(pats[pi], segs[si], 0, 0):
         return false
-    return match_segments(pats, segs, pi + 1, si + 1)
+    match_segments(pats, segs, pi + 1, si + 1)
 
-proc rules_ignore(segs: seq[string], isDir: bool): bool=
+proc rules_ignore(rules: seq[Rule], segs: seq[string], isDir: bool): bool =
     var ignored = false
-    for rule in rulesCached:
+    for rule in rules:
         if rule.dirOnly and not isDir:
             continue
         if match_segments(rule.segments, segs, 0, 0):
             ignored = not rule.negated
-    return ignored
+    ignored
 
-proc is_clearing_ignored*(path: string, isDir: bool): bool=
+proc is_ignored*(matcher: ClearingMatcher, path: string, isDir: bool): bool =
     if has_builtin(path):
         return true
-    ensure_cache()
     let stripped = strip_dot_slash(path)
-    if trackedCached.contains(path) or trackedCached.contains(stripped):
+    if matcher.tracked.contains(path) or matcher.tracked.contains(stripped):
         return false
     if stripped.len == 0:
         return false
-    let segs = stripped.split("/")
+    let segs = stripped.split('/')
     if segs.len > 1:
         for i in 0 ..< segs.len - 1:
-            if rules_ignore(segs[0 .. i], true):
+            if rules_ignore(matcher.rules, segs[0 .. i], true):
                 return true
-    return rules_ignore(segs, isDir)
+    rules_ignore(matcher.rules, segs, isDir)

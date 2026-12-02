@@ -16,7 +16,7 @@ Nim `>= 2.2.4`.
 
 - `nimble buildCli` writes the CLI-only `./Forrest` binary. It has no `serve` command.
 - `nimble buildWeb` writes `./Forrest-web` with `-d:forrestWeb`. That binary adds `serve`.
-- `nimble test` builds both and runs `tests/test_all.nim`.
+- `nimble test` builds both and runs `tests/test_all.nim` and `tests/test_storage_config.nim`.
 - `./scripts/package-release.sh linux-amd64` writes release binaries to `dist/`. `macos-arm64` and `windows-amd64` are the other slugs. `Forrest-cli-*` has no `serve`. `Forrest-web-*` is built with `-d:forrestWeb` and has `serve`. `dist/SHA256SUMS.txt` lists both. `nim c -r tests/test_package.nim` checks that package on the host.
 
 Pushes and pull requests to `main` and `testing` run `.github/workflows/build-binaries.yml`. That workflow builds `Forrest-cli-*` and `Forrest-web-*` for Linux x86_64, macOS arm64, and Windows x86_64. Pushes publish a rolling GitHub Release: `latest-main`, or `latest-testing` as a pre-release. `docs/deploy.md` has the checksum and host steps.

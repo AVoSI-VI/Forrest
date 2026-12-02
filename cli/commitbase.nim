@@ -1,35 +1,36 @@
-import std/[strutils, tables]
+import std/[os, strutils, tables]
 
 import jsony
 
 import data, base, stage
-import ../lib/serializeinteractions
+import ../lib/[repopath, serializeinteractions]
 import ../TYPEDEFS/commitObj
 
-proc read_tree_commit(commitContent: Table[string, seq[string]])=
-    base.empty_current_directory()
-    for k in commitContent.keys():
-        let l = len(commitContent[k]) - 1
-        base.write_worktree_file(k, data.get_object(commitContent[k][l]))
+proc read_tree_commit(repo: string, commitContent: Table[string, seq[string]]) =
+    base.empty_current_directory(repo)
+    for key, history in commitContent.pairs:
+        if history.len == 0:
+            continue
+        base.write_worktree_file(repo, key, data.get_object(history[^1], repo))
 
-proc looks_like_oid(value: string): bool=
+proc looks_like_oid(value: string): bool =
     if value.len != 64:
         return false
     for c in value:
-        if c notin {'0'..'9', 'a'..'f'}:
+        if c notin {'0' .. '9', 'a' .. 'f'}:
             return false
-    return true
+    true
 
-proc unresolved_conflicts(): bool=
-    let index = return_index_as_table()
-    for path in read_merge_conflicts():
+proc unresolved_conflicts(repo: string): bool =
+    let index = return_index_as_table(repo)
+    for path in read_merge_conflicts(repo):
         if path notin index:
             return true
-    return false
+    false
 
-proc parents_for_next_commit(): seq[string]=
-    let headOid = current_commit_oid()
-    let merging = read_merge_head()
+proc parents_for_next_commit(repo: string): seq[string] =
+    let headOid = current_commit_oid(repo)
+    let merging = read_merge_head(repo)
     if merging.len > 0:
         if headOid.len > 0:
             result.add(headOid)
@@ -38,27 +39,78 @@ proc parents_for_next_commit(): seq[string]=
     if headOid.len > 0:
         result.add(headOid)
 
-proc get_commit*(oid: string): COMMIT=
-    let raw = data.get_commit_objects(oid).strip()
-    if raw.len > 0 and raw[0] == '[':
+proc get_commit*(oid: string, repoDir: string = ""): COMMIT =
+    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, and
+    ## `parents` stay empty so commits written before those fields existed still load.
+    let raw = data.get_commit_objects(oid, repoDir).strip()
+    if raw.len == 0:
+        raise newException(ValueError, "commit not found: " & oid)
+    if raw[0] == '[':
         let old = raw.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
-        return COMMIT(commitMessage: old.commitMessage, commitContent: old.commitContent, changes: old.changes, parents: @[])
-    return raw.fromJson(COMMIT)
+        return COMMIT(
+            commitMessage: old.commitMessage,
+            authorName: "",
+            authorEmail: "",
+            timestamp: "",
+            commitContent: old.commitContent,
+            changes: old.changes,
+            parents: @[])
+    raw.fromJson(COMMIT)
 
-proc commit*(message: string): string=
-    if not data.repo_exists():
+proc open_repo*(): string =
+    result = find_repo_dir()
+    if result.len == 0:
+        echo "not a Forrest repository"
+        quit(QuitFailure)
+
+proc resolve_commit_ref*(name, repoDir: string): tuple[oid: string, error: string] =
+    ## Resolves `HEAD`, a branch name, or a full OID. Empty `name` means `HEAD`.
+    let wanted = name.strip()
+    let branches = return_branches_as_table(repoDir)
+    if wanted.len == 0 or wanted == "HEAD":
+        let oid = current_commit_oid(repoDir)
+        if oid.len == 0:
+            return ("", "no commits")
+        return (oid, "")
+    if branches.hasKey(wanted):
+        if branches[wanted].len == 0:
+            return ("", "no commits")
+        return (branches[wanted], "")
+    if looks_like_oid(wanted):
+        return (wanted, "")
+    ("", "ref not found: " & wanted)
+
+proc load_commit*(oid, repoDir: string): tuple[commit: COMMIT, error: string] =
+    try:
+        (get_commit(oid, repoDir), "")
+    except CatchableError:
+        (COMMIT(), "commit not found: " & oid)
+
+proc load_ref*(name, repoDir: string): tuple[oid: string, commit: COMMIT, error: string] =
+    let resolved = resolve_commit_ref(name, repoDir)
+    if resolved.error.len > 0:
+        return ("", COMMIT(), resolved.error)
+    let loaded = load_commit(resolved.oid, repoDir)
+    if loaded.error.len > 0:
+        return (resolved.oid, COMMIT(), loaded.error)
+    (resolved.oid, loaded.commit, "")
+
+proc commit*(message: string, repoDir: string = ""): string =
+    let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    if repo.len == 0 or not dirExists(repo):
         return "not a Forrest repository"
-    if unresolved_conflicts():
+    if unresolved_conflicts(repo):
         return "resolve merge conflicts and add them before committing"
-    let headOid = current_commit_oid()
+    let headOid = current_commit_oid(repo)
     var baseSnapshot = initTable[string, seq[string]]()
     if headOid.len > 0:
-        baseSnapshot = get_commit(headOid).commitContent
-    let oid = stage.commit_staged(message, parents_for_next_commit(), baseSnapshot)
+        baseSnapshot = get_commit(headOid, repo).commitContent
+    let oid = stage.commit_staged(message, parents_for_next_commit(repo), baseSnapshot, repo)
     if looks_like_oid(oid):
-        clear_merge_state()
-    return oid
+        clear_merge_state(repo)
+    oid
 
-proc checkout_commit*(oid: string)=
-    let objectMapAtTimeOfCommit = get_commit(oid)
-    read_tree_commit(objectMapAtTimeOfCommit.commitContent)
+proc checkout_commit*(oid: string, repoDir: string = "") =
+    let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    let objectMapAtTimeOfCommit = get_commit(oid, repo)
+    read_tree_commit(repo, objectMapAtTimeOfCommit.commitContent)

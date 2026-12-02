@@ -1,144 +1,178 @@
-import std/[algorithm, dirs, os, paths, strutils, tables]
+import std/[algorithm, os, tables, times]
 
 import jsony
 
-import data
-import ../lib/[filehasher, serializeinteractions, clearing]
+import data, configcmd
+import ../lib/[clearing, filehasher, repopath, serializeinteractions]
 import ../TYPEDEFS/[indexObj, commitObj]
 
-proc is_outside_repo(path: string): bool=
-    return path == ".." or path.startsWith("../")
-
-proc require_repo(): bool=
-    if not data.repo_exists():
+proc require_repo(): string =
+    result = find_repo_dir()
+    if result.len == 0:
         echo "not a Forrest repository"
-        return false
-    return true
 
-proc stage_add(index: var Table[string, IndexEntry], path: string)=
-    let oid = data.hash_object(path)
-    index[path] = IndexEntry(action: actionAdd, oid: oid)
+proc fs(repo, key: string): string =
+    worktree_file(worktree_root(repo), key)
 
-proc stage_delete(index: var Table[string, IndexEntry], path: string)=
-    index[path] = IndexEntry(action: actionDelete, oid: "")
+proc stage_add(repo: string, index: var Table[string, IndexEntry], key: string) =
+    let native = fs(repo, key)
+    let oid = data.hash_object(native, repo)
+    index[key] = IndexEntry(action: actionAdd, oid: oid)
 
-proc stage_missing_tracked(index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], dir: string)=
+proc stage_delete(index: var Table[string, IndexEntry], key: string) =
+    index[key] = IndexEntry(action: actionDelete, oid: "")
+
+proc stage_missing_tracked(repo: string, index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], dirKey: string) =
     for path in objectMap.keys():
         if path in deleted:
             continue
-        if not path_is_under(dir, path):
+        if not path_is_under(dirKey, path):
             continue
-        if fileExists(path):
+        let native = fs(repo, path)
+        if native.len > 0 and fileExists(native):
             continue
         stage_delete(index, path)
 
-proc stage_directory(index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], dir: string)=
-    let root = if dir == ".": "." else: dir
-    for files in walkDirRec(Path(root)):
-        let path = normalize_repo_path($files)
-        if path.len == 0 or is_outside_repo(path) or is_clearing_ignored(path, false):
+proc stage_directory(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], dirKey: string) =
+    let root = worktree_root(repo)
+    let start = fs(repo, dirKey)
+    if start.len == 0 or not dirExists(start):
+        return
+    for native in walk_worktree(start).files:
+        let key = normalize_repo_path(native, root)
+        if key.len == 0 or key == "." or is_ignored(matcher, key, false):
             continue
-        stage_add(index, path)
-    stage_missing_tracked(index, objectMap, deleted, dir)
+        stage_add(repo, index, key)
+    stage_missing_tracked(repo, index, objectMap, deleted, dirKey)
 
-proc add_one(index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], raw: string)=
-    let path = normalize_repo_path(raw)
-    if path.len == 0 or is_outside_repo(path):
+proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], raw: string): bool =
+    let root = worktree_root(repo)
+    let classed = classify_repo_path(raw, root)
+    if classed.kind == pathOutside:
         echo "path is outside the repository: " & raw
-        return
-    if path != "." and dirExists(path) and is_clearing_ignored(path, true):
-        echo "path is ignored: " & path
-        return
-    if fileExists(path) and is_clearing_ignored(path, false):
-        echo "path is ignored: " & path
-        return
-    if path == "." or dirExists(path):
-        stage_directory(index, objectMap, deleted, path)
-        return
-    if fileExists(path):
-        stage_add(index, path)
-        return
-    if objectMap.hasKey(path) and path notin deleted:
-        stage_delete(index, path)
-        return
+        return false
+    if classed.kind == pathInvalid:
+        echo "path is invalid: " & raw
+        return false
+    let key = classed.key
+    let native = fs(repo, key)
+    if key != "." and dirExists(native) and is_ignored(matcher, key, true):
+        echo "path is ignored: " & key
+        return true
+    if fileExists(native) and is_ignored(matcher, key, false):
+        echo "path is ignored: " & key
+        return true
+    if key == "." or dirExists(native):
+        stage_directory(repo, matcher, index, objectMap, deleted, key)
+        return true
+    if fileExists(native):
+        stage_add(repo, index, key)
+        return true
+    if objectMap.hasKey(key) and key notin deleted:
+        stage_delete(index, key)
+        return true
     let before = index.len
-    stage_missing_tracked(index, objectMap, deleted, path)
+    stage_missing_tracked(repo, index, objectMap, deleted, key)
     if index.len == before:
-        echo "path does not match a file: " & path
+        echo "path does not match a file: " & key
+        return false
+    true
 
-proc add_paths*(paths: seq[string])=
+proc add_paths*(paths: seq[string]) =
     ## stages files or directories for the next commit
     ##
     ## a missing tracked file is staged for deletion
-    if not require_repo():
-        return
+    let repo = require_repo()
+    if repo.len == 0:
+        quit(QuitFailure)
     if paths.len == 0:
         echo "requires a path"
-        return
-    var index = return_index_as_table()
-    let objectMap = return_forrest_as_table()
-    let deleted = return_deleted()
+        quit(QuitFailure)
+    var index = return_index_as_table(repo)
+    let objectMap = return_forrest_as_table(repo)
+    let deleted = return_deleted(repo)
+    let matcher = load_clearing(repo)
+    var failed = false
     for raw in paths:
-        add_one(index, objectMap, deleted, raw)
-    serialize_and_write_index(index)
+        if not add_one(repo, matcher, index, objectMap, deleted, raw):
+            failed = true
+    serialize_and_write_index(index, repo)
+    if failed:
+        quit(QuitFailure)
 
-proc unstage_paths*(paths: seq[string])=
+proc unstage_paths*(paths: seq[string]) =
     ## removes paths from the index
     ##
     ## "." clears the index
-    if not require_repo():
-        return
+    let repo = require_repo()
+    if repo.len == 0:
+        quit(QuitFailure)
     if paths.len == 0:
         echo "requires a path"
-        return
-    var index = return_index_as_table()
+        quit(QuitFailure)
+    var index = return_index_as_table(repo)
+    let root = worktree_root(repo)
+    var failed = false
     for raw in paths:
-        let path = normalize_repo_path(raw)
-        if path.len == 0 or is_outside_repo(path):
-            echo "path is outside the repository: " & raw
+        let classed = classify_repo_path(raw, root)
+        if classed.kind != pathOk:
+            if classed.kind == pathOutside:
+                echo "path is outside the repository: " & raw
+            else:
+                echo "path is invalid: " & raw
+            failed = true
             continue
-        if path == ".":
+        let key = classed.key
+        if key == ".":
             index.clear()
-            serialize_and_write_index(index)
+            serialize_and_write_index(index, repo)
+            if failed:
+                quit(QuitFailure)
             return
-        if index.hasKey(path):
-            index.del(path)
+        if index.hasKey(key):
+            index.del(key)
             continue
         var matched: seq[string] = @[]
-        for key in index.keys():
-            if path_is_under(path, key):
-                matched.add(key)
+        for stored in index.keys():
+            if path_is_under(key, stored):
+                matched.add(stored)
         if matched.len == 0:
-            echo "path is not staged: " & path
+            echo "path is not staged: " & key
+            failed = true
             continue
-        for key in matched:
-            index.del(key)
-    serialize_and_write_index(index)
+        for stored in matched:
+            index.del(stored)
+    serialize_and_write_index(index, repo)
+    if failed:
+        quit(QuitFailure)
 
-proc latest_oid(history: seq[string]): string=
+proc latest_oid(history: seq[string]): string =
     if history.len == 0:
         return ""
-    return history[^1]
+    history[^1]
 
-proc echo_kind(kind: string, paths: seq[string])=
+proc echo_kind(kind: string, paths: seq[string]) =
     var ordered = paths
     ordered.sort()
     for path in ordered:
         echo "  " & kind & ": " & path
 
-proc echo_plain(paths: seq[string])=
+proc echo_plain(paths: seq[string]) =
     var ordered = paths
     ordered.sort()
     for path in ordered:
         echo "  " & path
 
-proc show_status*()=
+proc show_status*() =
     ## shows staged, unstaged, and untracked paths
-    if not require_repo():
-        return
-    let index = return_index_as_table()
-    let objectMap = return_forrest_as_table()
-    let deleted = return_deleted()
+    let repo = require_repo()
+    if repo.len == 0:
+        quit(QuitFailure)
+    let index = return_index_as_table(repo)
+    let objectMap = return_forrest_as_table(repo)
+    let deleted = return_deleted(repo)
+    let matcher = load_clearing(repo)
+    let root = worktree_root(repo)
 
     var stagedNew: seq[string] = @[]
     var stagedModified: seq[string] = @[]
@@ -153,11 +187,11 @@ proc show_status*()=
 
     var unstagedModified: seq[string] = @[]
     var untracked: seq[string] = @[]
-    for files in walkDirRec(Path(".")):
-        let path = normalize_repo_path($files)
-        if path.len == 0 or is_outside_repo(path) or is_clearing_ignored(path, false):
+    for native in walk_worktree(root).files:
+        let path = normalize_repo_path(native, root)
+        if path.len == 0 or path == "." or is_ignored(matcher, path, false):
             continue
-        let workOid = hash_file_contents_for_OID(path)
+        let workOid = hash_file_contents_for_OID(native)
         if index.hasKey(path):
             let entry = index[path]
             if entry.action == actionDelete or entry.oid != workOid:
@@ -170,13 +204,19 @@ proc show_status*()=
 
     var unstagedDeleted: seq[string] = @[]
     for path in objectMap.keys():
-        if path in deleted or fileExists(path):
+        if path in deleted:
+            continue
+        let native = fs(repo, path)
+        if native.len > 0 and fileExists(native):
             continue
         if index.hasKey(path) and index[path].action == actionDelete:
             continue
         unstagedDeleted.add(path)
     for path, entry in index.pairs:
-        if entry.action == actionAdd and (not fileExists(path)) and (path notin objectMap):
+        if entry.action != actionAdd or path in objectMap:
+            continue
+        let native = fs(repo, path)
+        if native.len == 0 or not fileExists(native):
             unstagedDeleted.add(path)
 
     echo "Staged:"
@@ -189,16 +229,20 @@ proc show_status*()=
     echo "Untracked:"
     echo_plain(untracked)
 
-proc copy_snapshot(source: Table[string, seq[string]]): Table[string, seq[string]]=
+proc rfc3339_utc_now(): string =
+    now().utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'")
+
+proc copy_snapshot(source: Table[string, seq[string]]): Table[string, seq[string]] =
     result = initTable[string, seq[string]]()
     for path, history in source.pairs:
         result[path] = history
 
-proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[string, seq[string]]): string=
-    let index = return_index_as_table()
+proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[string, seq[string]], repoDir: string = ""): string =
+    let repo = resolve_repo_dir(repoDir)
+    let index = return_index_as_table(repo)
     if index.len == 0 and parents.len < 2:
         return "nothing to commit"
-    var objectMap = return_forrest_as_table()
+    var objectMap = return_forrest_as_table(repo)
     var snapshot = copy_snapshot(baseSnapshot)
     var changes: Table[string, seq[string]] = initTable[string, seq[string]]()
 
@@ -238,10 +282,17 @@ proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[s
         if path notin snapshot:
             deleted.add(path)
 
-    serialize_and_write_forrest(objectMap)
-    serialize_and_write_deleted(deleted)
-    let commitRecord = COMMIT(commitMessage: message, commitContent: snapshot, changes: changes, parents: parents)
-    let oid = data.write_commit_objects(commitRecord.toJson())
-    point_branch(read_head(), oid)
-    serialize_and_write_index(initTable[string, IndexEntry]())
-    return oid
+    serialize_and_write_forrest(objectMap, repo)
+    serialize_and_write_deleted(deleted, repo)
+    let commitRecord = COMMIT(
+        commitMessage: message,
+        authorName: author_name(repo),
+        authorEmail: author_email(repo),
+        timestamp: rfc3339_utc_now(),
+        commitContent: snapshot,
+        changes: changes,
+        parents: parents)
+    let oid = data.write_commit_objects(commitRecord.toJson(), repo)
+    point_branch(read_head(repo), oid, repo)
+    serialize_and_write_index(initTable[string, IndexEntry](), repo)
+    oid

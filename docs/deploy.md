@@ -7,7 +7,7 @@
 | `Forrest` | `nimble buildCli` | CLI only. `nim c -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
 | `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
 
-Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim`.
+Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, and `tests/test_diff_log.nim`.
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
@@ -36,18 +36,14 @@ On macOS, `shasum -a 256 -c SHA256SUMS.txt` checks the same file.
 
 `.github/workflows/build-binaries.yml` runs on `push` and `pull_request` targeting `main` or `testing`.
 
-The `build` job uses Nim `2.2.4` on `ubuntu-latest` (`linux-amd64`), `macos-latest` (`macos-arm64`), and `windows-latest` (`windows-amd64`). Each runner runs `scripts/check-lines.sh`, `scripts/check-git-guards.sh`, and `nimble test`, then `scripts/package-release.sh`, and uploads `forrest-<slug>` (`Forrest-cli-*`, `Forrest-web-*`, and that runner's `SHA256SUMS.txt`).
+The `build` job uses Nim `2.2.4` on `ubuntu-latest` (`linux-amd64`), `macos-latest` (`macos-arm64`), and `windows-latest` (`windows-amd64`). On every run (`main`, `testing`, and pull requests), each runner runs `scripts/check-lines.sh`, `scripts/check-git-guards.sh`, and `nimble test`.
 
-The `bundle` job runs on every workflow run, including pull requests. It collects the six binaries and uploads `forrest-binaries` with one `SHA256SUMS.txt` covering all of them.
+Packaging, bundling, and release publishing run only on `push` to `main` (never on `testing` or pull requests):
+- `build` runs `scripts/package-release.sh` and uploads `forrest-<slug>` (`Forrest-cli-*`, `Forrest-web-*`, and that runner's `SHA256SUMS.txt`).
+- `bundle` collects all six binaries and uploads `forrest-binaries` with one unified `SHA256SUMS.txt`.
+- `publish-binaries` deletes and recreates the rolling `latest-main` GitHub Release (marked Latest) pointing at that commit, attaching the six binaries plus `SHA256SUMS.txt`.
 
-The `publish-binaries` job runs only on `push` to `main` or `testing`. It deletes and recreates the rolling release so the tag points at that commit:
-
-| branch | tag | GitHub release |
-| --- | --- | --- |
-| `main` | `latest-main` | marked Latest |
-| `testing` | `latest-testing` | pre-release |
-
-Assets are the six binaries plus `SHA256SUMS.txt`. After downloading a release, `sha256sum -c SHA256SUMS.txt` checks every file.
+After downloading a release, `sha256sum -c SHA256SUMS.txt` checks every file.
 
 ## `Forrest serve`
 
@@ -68,5 +64,7 @@ This revision registers `serve` and exits 1 with `Forrest serve is not implement
 | `FORREST_MAX_BODY_BYTES` | `67108864` | Maximum request body (64 MiB) |
 | `FORREST_SESSION_TTL_HOURS` | `168` | Session lifetime (7 days) |
 | `FORREST_RATE_LIMIT_RPM` | `180` | Per-IP mutating and auth requests per minute |
+
+`FORREST_GLOBAL_CONFIG` is a CLI override, not a server setting. When it is set, `Forrest config --global` uses that file instead of `~/.forrestconfig.json`. Tests point it at a temporary file.
 
 Do not commit `.Forrest/` directories, `forrest-data/`, `*.db`, secrets, or compiled binaries. `scripts/check-git-guards.sh` rejects a tracked or staged `PLAN.md`, `EXTMPLT.md`, or `history/`.

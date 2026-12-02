@@ -1,4 +1,4 @@
-import std/[algorithm, os, osproc, streams, strutils, unittest]
+import std/[algorithm, os, osproc, strutils, unittest]
 
 import checksums/sha2
 
@@ -34,7 +34,7 @@ proc runBash(args: seq[string], inherit: bool): RunResult =
     opts.incl(poParentStreams)
   var p = startProcess("bash", workingDir = repoRoot(), args = args, options = opts)
   if not inherit:
-    result.output = p.outputStream.readAll()
+    result.output = readToEof(p.outputStream)
   result.exitCode = p.waitForExit()
   p.close()
 
