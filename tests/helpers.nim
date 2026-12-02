@@ -20,7 +20,15 @@ proc cliBin*(): string =
 proc webBin*(): string =
   programPath("Forrest-web")
 
+proc useIsolatedGlobalConfig*() =
+  if getEnv("FORREST_GLOBAL_CONFIG").len > 0:
+    return
+  let path = getTempDir() / ("forrest-global-" & $getCurrentProcessId() & ".json")
+  writeFile(path, "{}\n")
+  putEnv("FORREST_GLOBAL_CONFIG", path)
+
 proc buildBinaries*() =
+  useIsolatedGlobalConfig()
   let root = repoRoot()
   proc compile(output: string, web: bool) =
     var argv = @["c", "--hints:off"]

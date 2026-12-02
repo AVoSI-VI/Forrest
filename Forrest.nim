@@ -3,7 +3,7 @@
 
 import std/tables
 
-import cli/[data, base, remote, clone, branch, commitbase, stage, merge]
+import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd]
 
 when defined(forrestWeb):
   import server/stub_serve
@@ -151,6 +151,12 @@ proc clone_file_multi(remoterepotag: string, filesandpaths: string)=
 proc clone_file_sparse(remoterepotag: string, fileandpath: string)=
     discard
 
+proc config(args: seq[string], get: bool = false, `set`: bool = false, list: bool = false, global: bool = false)=
+    ## reads or writes user.name, user.email, storage.compress, and core.defaultBranch
+    ##
+    ## local values override --global; set FORREST_GLOBAL_CONFIG to relocate the global file
+    configcmd.run_config(args, get, `set`, list, global)
+
 when isMainModule:
   import cligen
   # cligen's dispatchMulti macro rejects an inner `when` and an empty
@@ -178,6 +184,12 @@ when isMainModule:
       [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
       [Forrest.status],
       [Forrest.commit, help={"message": "requires a commit message"}],
+      [config, help={
+        "args": "key, or a key and value with --set",
+        "get": "print the effective value of one key",
+        "set": "write one key",
+        "list": "print every key",
+        "global": "use the global config file instead of the repository file"}],
       [serve])
   else:
     dispatchMulti(
@@ -201,4 +213,10 @@ when isMainModule:
       [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
       [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
       [Forrest.status],
-      [Forrest.commit, help={"message": "requires a commit message"}])
+      [Forrest.commit, help={"message": "requires a commit message"}],
+      [config, help={
+        "args": "key, or a key and value with --set",
+        "get": "print the effective value of one key",
+        "set": "write one key",
+        "list": "print every key",
+        "global": "use the global config file instead of the repository file"}])

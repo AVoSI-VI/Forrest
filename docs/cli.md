@@ -9,7 +9,7 @@ Two binaries share this command list:
 | `Forrest` | `nimble buildCli` (default, no `-d:forrestWeb`) | absent |
 | `Forrest-web` | `nimble buildWeb` (`-d:forrestWeb --threads:on`) | present |
 
-`Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are repository-relative; stored keys use `./relative/path` and forward slashes.
+`Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are relative to the current directory; stored keys use `./relative/path` and forward slashes. Commands find `.Forrest` by walking upward from the current directory, so `add`, `status`, and `commit` work from nested directories. `\` is a separator on every OS and is stored as `/`.
 
 `tag` and `clone_file_sparse` are not dispatch commands yet.
 
@@ -17,9 +17,10 @@ Two binaries share this command list:
 
 | command | flags | what it does |
 | --- | --- | --- |
-| `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`), `HEAD` (`main`), and empty `branches.json`. Prints `Initalized empty Forrest repository`. |
-| `hash_object` | `--filename` | Hashes the file (SHA3-256) and writes `.Forrest/objects/<oid>` when that object is missing. Prints the OID. |
-| `cat_file` | `--oid` | Prints the object bytes for `--oid`. |
+| `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`), `HEAD`, and empty `branches.json`. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
+| `hash_object` | `--filename` | Hashes the file (SHA3-256 plus the fixed salt) and writes a sharded object when that OID is missing. Prints the OID. |
+| `cat_file` | `--oid` | Prints the object bytes for `--oid`. Reads a sharded object first, then a legacy flat object, and decompresses an `FRZ1` payload. |
+| `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), and `core.defaultBranch`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
 | `write_tree` | | Hashes the worktree, skipping `.clearing` matches, and writes `serialized/Forrest.json`. Does not read or update the index. Prints the change map. |
 | `read_tree` | | Writes the newest OID of each path in `Forrest.json` into the worktree. Destructive. |
 | `add` | paths | Stages files or directories. A missing tracked file is staged for deletion. `.` stages the worktree. A path matching `.clearing` is not staged. |
@@ -48,11 +49,17 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 
 | path | contents |
 | --- | --- |
-| `.Forrest/objects/<oid>` | file bytes |
-| `.Forrest/commits/<oid>` | JSON commit (`commitMessage`, `commitContent`, `changes`, `parents`) |
-| `.Forrest/branches/branches.json` | branch name to commit OID (`main` starts empty) |
+| `.Forrest/objects/<aa>/<rest>` | new blob. `FRZ1` plus zlib when `storage.compress` is true (the default); raw bytes when it is false |
+| `.Forrest/objects/<oid>` | legacy uncompressed blob, still read when the sharded file is absent |
+| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `commitContent`, `changes`, `parents` |
+| `.Forrest/commits/<oid>` | legacy uncompressed commit |
+| `.Forrest/branches/branches.json` | branch name to commit OID. The initial branch comes from `core.defaultBranch` and starts empty |
 | `.Forrest/HEAD` | current branch name |
-| `.Forrest/serialized/Forrest.json` | path to ordered file OIDs |
+| `.Forrest/config.json` | local config. Overrides the global file per key |
+| `.Forrest/serialized/Forrest.json` | path to ordered file OIDs. Keys are `./relative/path` with `/` |
 | `.Forrest/serialized/index.json` | staged `IndexEntry` rows |
 | `.Forrest/serialized/deleted.json` | deleted tracked paths |
 | `.Forrest/serialized/remotes.json` | remote name to path |
+| `~/.forrestconfig.json` | global config. `FORREST_GLOBAL_CONFIG`, when set, is that file's path instead |
+
+`add` refuses a path that resolves outside the worktree, and a path that contains a NUL, a `..` segment, or a `.git` or `.Forrest` segment. Those commands exit 1.

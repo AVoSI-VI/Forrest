@@ -7,7 +7,7 @@
 | `Forrest` | `nimble buildCli` | CLI only. `nim c -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
 | `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
 
-Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim`.
+Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim` and `tests/test_storage_config.nim`.
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
@@ -68,5 +68,7 @@ This revision registers `serve` and exits 1 with `Forrest serve is not implement
 | `FORREST_MAX_BODY_BYTES` | `67108864` | Maximum request body (64 MiB) |
 | `FORREST_SESSION_TTL_HOURS` | `168` | Session lifetime (7 days) |
 | `FORREST_RATE_LIMIT_RPM` | `180` | Per-IP mutating and auth requests per minute |
+
+`FORREST_GLOBAL_CONFIG` is a CLI override, not a server setting. When it is set, `Forrest config --global` uses that file instead of `~/.forrestconfig.json`. Tests point it at a temporary file.
 
 Do not commit `.Forrest/` directories, `forrest-data/`, `*.db`, secrets, or compiled binaries. `scripts/check-git-guards.sh` rejects a tracked or staged `PLAN.md`, `EXTMPLT.md`, or `history/`.
