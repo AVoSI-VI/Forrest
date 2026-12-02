@@ -3,7 +3,7 @@
 
 import std/tables
 
-import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd]
+import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops]
 
 when defined(forrestWeb):
   import server/stub_serve
@@ -82,14 +82,16 @@ proc diff(paths: seq[string], staged: bool = false, `from`: string = "", to: str
     diffcmd.run_diff(paths, staged, `from`, to)
 
 proc checkout(tag: string, create: bool = false)=
-    ## switches to a branch
+    ## switches to a branch, tag, or commit OID (detached HEAD)
     ##
     ## pass --create to create the branch at the current commit
     branch.checkout_branch(tag, create)
 
-proc list_branches()=
-    ## lists branches and marks the current one
-    branch.list_branches()
+proc list_branches(args: seq[string], delete: bool = false, forceDelete: bool = false, move: bool = false)=
+    ## lists, creates, deletes, or renames branches
+    ##
+    ## --delete (-d) refuses unmerged branches; --forceDelete (-D) deletes anyway; --move (-m) renames
+    branch.run_branch(args, delete, forceDelete, move)
 
 proc merge_branch(tag: string)=
     ## merges a branch into the current branch
@@ -98,13 +100,34 @@ proc merge_branch(tag: string)=
     merge.merge_branch(tag)
 
 proc checkout_commit(oid: string)=
-    ## gets the object map for the provided oid and writes all to the current directory
+    ## gets the object map for the provided ref or oid and writes all to the current directory
     ##
     ## this is a destructive action
     commitbase.checkout_commit(oid)
 
-proc tag()=
-    discard
+proc tag(args: seq[string], message: string = "", delete: bool = false, force: bool = false)=
+    ## lists, creates, or deletes lightweight and annotated tags
+    ##
+    ## pass -m to create an annotated tag, or -d to delete one
+    tagcmd.run_tag(args, message, delete, force)
+
+proc rm(paths: seq[string], cached: bool = false, force: bool = false, recursive: bool = false)=
+    ## removes tracked files from the index and worktree
+    ##
+    ## --cached keeps the file on disk; --force overrides local modification checks
+    worktree_ops.run_rm(paths, cached, force, recursive)
+
+proc mv(args: seq[string], force: bool = false)=
+    ## moves tracked files or directories while preserving OID history in Forrest.json
+    ##
+    ## pass --force to overwrite an existing destination file
+    worktree_ops.run_mv(args, force)
+
+proc clean(paths: seq[string], dryRun: bool = false, force: bool = false, dirs: bool = false, ignored: bool = false)=
+    ## removes untracked files from the worktree
+    ##
+    ## requires --dryRun (-n) or --force (-f); --dirs (-d) includes untracked dirs; --ignored (-x) includes .clearing matches
+    worktree_ops.run_clean(paths, dryRun, force, dirs, ignored)
 
 proc roll_back_file(fileandpath: string, oid: string)=
     ## writes provided object file 
@@ -171,21 +194,34 @@ when isMainModule:
       [Forrest.write_tree],
       [Forrest.read_tree],
       [Forrest.log, help={
-        "oid": "commit, branch, or HEAD; defaults to HEAD",
+        "oid": "commit, branch, tag, prefix, or HEAD; defaults to HEAD",
         "limit": "stop after this many commits; 0 walks the whole history",
         "oneline": "print a short OID and the subject",
         "stat": "print a diffstat against the first parent",
         "path": "only commits that change this path"}],
-      [Forrest.show, help={"oid": "commit, branch, or HEAD; defaults to HEAD"}],
+      [Forrest.show, help={"oid": "commit, branch, tag, prefix, or HEAD; defaults to HEAD"}],
       [Forrest.diff, help={
         "paths": "optional paths to limit the diff",
         "staged": "compare the index to HEAD",
-        "from": "start commit, branch, or HEAD",
-        "to": "end commit, branch, or HEAD"}],
-      [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
-      [Forrest.list_branches, cmdName="branch"],
+        "from": "start commit, branch, tag, prefix, or HEAD",
+        "to": "end commit, branch, tag, prefix, or HEAD"}],
+      [Forrest.checkout, help={"tag": "branch, tag, or commit OID to checkout", "create": "create and switch to a new branch at HEAD"}],
+      [Forrest.list_branches, cmdName="branch",
+        short={"delete": 'd', "forceDelete": 'D', "move": 'm'},
+        help={
+          "args": "branch name(s) for create, delete, or rename",
+          "delete": "delete a branch that is merged into HEAD",
+          "forceDelete": "delete a branch even when unmerged",
+          "move": "rename a branch ([old] new)"}],
+      [Forrest.tag,
+        short={"message": 'm', "delete": 'd', "force": 'f'},
+        help={
+          "args": "tag name and optional target ref/OID",
+          "message": "create an annotated tag with this message",
+          "delete": "delete one or more tags",
+          "force": "replace an existing tag"}],
       [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
-      [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
+      [Forrest.checkout_commit, help={"oid": "commit ref or OID to write into the worktree"}],
       [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
       [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
       [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
@@ -195,6 +231,26 @@ when isMainModule:
       [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
       [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
       [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
+      [Forrest.rm,
+        short={"cached": 'c', "force": 'f', "recursive": 'r'},
+        help={
+          "paths": "tracked files or directories to remove",
+          "cached": "remove from tracking only and keep on disk",
+          "force": "remove even when modified or staged",
+          "recursive": "allow directory removal"}],
+      [Forrest.mv,
+        short={"force": 'f'},
+        help={
+          "args": "source path(s) followed by destination path",
+          "force": "overwrite an existing destination file"}],
+      [Forrest.clean,
+        short={"dryRun": 'n', "force": 'f', "dirs": 'd', "ignored": 'x'},
+        help={
+          "paths": "optional paths to limit cleaning",
+          "dryRun": "show what would be removed without deleting",
+          "force": "actually delete untracked files",
+          "dirs": "also remove untracked directories",
+          "ignored": "also remove paths ignored by .clearing"}],
       [Forrest.status],
       [Forrest.commit, help={"message": "requires a commit message"}],
       [config, help={
@@ -212,21 +268,34 @@ when isMainModule:
       [Forrest.write_tree],
       [Forrest.read_tree],
       [Forrest.log, help={
-        "oid": "commit, branch, or HEAD; defaults to HEAD",
+        "oid": "commit, branch, tag, prefix, or HEAD; defaults to HEAD",
         "limit": "stop after this many commits; 0 walks the whole history",
         "oneline": "print a short OID and the subject",
         "stat": "print a diffstat against the first parent",
         "path": "only commits that change this path"}],
-      [Forrest.show, help={"oid": "commit, branch, or HEAD; defaults to HEAD"}],
+      [Forrest.show, help={"oid": "commit, branch, tag, prefix, or HEAD; defaults to HEAD"}],
       [Forrest.diff, help={
         "paths": "optional paths to limit the diff",
         "staged": "compare the index to HEAD",
-        "from": "start commit, branch, or HEAD",
-        "to": "end commit, branch, or HEAD"}],
-      [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
-      [Forrest.list_branches, cmdName="branch"],
+        "from": "start commit, branch, tag, prefix, or HEAD",
+        "to": "end commit, branch, tag, prefix, or HEAD"}],
+      [Forrest.checkout, help={"tag": "branch, tag, or commit OID to checkout", "create": "create and switch to a new branch at HEAD"}],
+      [Forrest.list_branches, cmdName="branch",
+        short={"delete": 'd', "forceDelete": 'D', "move": 'm'},
+        help={
+          "args": "branch name(s) for create, delete, or rename",
+          "delete": "delete a branch that is merged into HEAD",
+          "forceDelete": "delete a branch even when unmerged",
+          "move": "rename a branch ([old] new)"}],
+      [Forrest.tag,
+        short={"message": 'm', "delete": 'd', "force": 'f'},
+        help={
+          "args": "tag name and optional target ref/OID",
+          "message": "create an annotated tag with this message",
+          "delete": "delete one or more tags",
+          "force": "replace an existing tag"}],
       [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
-      [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
+      [Forrest.checkout_commit, help={"oid": "commit ref or OID to write into the worktree"}],
       [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
       [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
       [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
@@ -236,6 +305,26 @@ when isMainModule:
       [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
       [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
       [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
+      [Forrest.rm,
+        short={"cached": 'c', "force": 'f', "recursive": 'r'},
+        help={
+          "paths": "tracked files or directories to remove",
+          "cached": "remove from tracking only and keep on disk",
+          "force": "remove even when modified or staged",
+          "recursive": "allow directory removal"}],
+      [Forrest.mv,
+        short={"force": 'f'},
+        help={
+          "args": "source path(s) followed by destination path",
+          "force": "overwrite an existing destination file"}],
+      [Forrest.clean,
+        short={"dryRun": 'n', "force": 'f', "dirs": 'd', "ignored": 'x'},
+        help={
+          "paths": "optional paths to limit cleaning",
+          "dryRun": "show what would be removed without deleting",
+          "force": "actually delete untracked files",
+          "dirs": "also remove untracked directories",
+          "ignored": "also remove paths ignored by .clearing"}],
       [Forrest.status],
       [Forrest.commit, help={"message": "requires a commit message"}],
       [config, help={
