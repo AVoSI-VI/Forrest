@@ -3,7 +3,10 @@
 
 import std/tables
 
-import cli/[data, base, remote, clone]
+import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd]
+
+when defined(forrestWeb):
+  import server/stub_serve
 
 proc init()=
     ## initiallizes an empty Forrest repository under .Forrest/
@@ -17,7 +20,7 @@ proc hash_object(filename: string)=
     echo data.hash_object(filename)
 
 proc cat_file(oid: string)=
-    ## gets and prints and object files contents to the console
+    ## gets and prints an object files contents to the console
     echo data.get_object(oid)
 
 proc write_tree()=
@@ -36,27 +39,69 @@ proc read_tree()=
     ## this is a destructive action
     base.read_tree()
 
+proc add(paths: seq[string])=
+    ## stages files or directories for the next commit
+    ##
+    ## a missing tracked file is staged for deletion
+    stage.add_paths(paths)
+
+proc unstage(paths: seq[string])=
+    ## removes paths from the index
+    ##
+    ## "." clears the index
+    stage.unstage_paths(paths)
+
+proc status()=
+    ## shows staged, unstaged, and untracked paths
+    stage.show_status()
+
 proc commit(message: string)=
-    ## writes tree of current directory with a provided message
-    echo base.commit(message)
+    ## writes a commit from the staged index with a provided message
+    echo commitbase.commit(message)
 
-proc log(oid: string)=
-    ## writes to the console the changes made in a provided commit along with the commit message
-    let commit: tuple[commitMessage: string, commitContent: Table[system.string, seq[string]], changes: Table[system.string, seq[string]]] = base.get_commit(oid)
-    echo "Changes:"
-    echo commit.changes
-    echo ""
-    echo "Commit Message:"
-    echo commit.commitMessage
+proc log(oid: string = "", limit: int = 0, oneline: bool = false, stat: bool = false, path: string = "")=
+    ## walks commits from a ref or OID, printing children before their parents
+    ##
+    ## --oid defaults to HEAD. --oneline prints a short OID and the subject.
+    ##
+    ## --stat adds a diffstat against the first parent. --path keeps commits that change that path
+    logcmd.run_log(oid, limit, oneline, stat, path)
 
-proc checkout(branchtag: string)=
-    discard
+proc show(oid: string = "")=
+    ## prints one commit and the unified diff against its first parent
+    ##
+    ## defaults to HEAD. accepts HEAD, a branch name, or a full OID
+    logcmd.run_show(oid)
+
+proc diff(paths: seq[string], staged: bool = false, `from`: string = "", to: string = "")=
+    ## prints a unified diff
+    ##
+    ## with no flags, compares the worktree to the index
+    ##
+    ## --staged compares the index to HEAD. --from and --to compare two commits
+    diffcmd.run_diff(paths, staged, `from`, to)
+
+proc checkout(tag: string, create: bool = false)=
+    ## switches to a branch
+    ##
+    ## pass --create to create the branch at the current commit
+    branch.checkout_branch(tag, create)
+
+proc list_branches()=
+    ## lists branches and marks the current one
+    branch.list_branches()
+
+proc merge_branch(tag: string)=
+    ## merges a branch into the current branch
+    ##
+    ## a fast-forward moves the branch pointer; other merges are finished by commit
+    merge.merge_branch(tag)
 
 proc checkout_commit(oid: string)=
     ## gets the object map for the provided oid and writes all to the current directory
     ##
     ## this is a destructive action
-    base.checkout_commit(oid)
+    commitbase.checkout_commit(oid)
 
 proc tag()=
     discard
@@ -108,22 +153,94 @@ proc clone_file_multi(remoterepotag: string, filesandpaths: string)=
 proc clone_file_sparse(remoterepotag: string, fileandpath: string)=
     discard
 
+proc config(args: seq[string], get: bool = false, `set`: bool = false, list: bool = false, global: bool = false)=
+    ## reads or writes user.name, user.email, storage.compress, and core.defaultBranch
+    ##
+    ## local values override --global; set FORREST_GLOBAL_CONFIG to relocate the global file
+    configcmd.run_config(args, get, `set`, list, global)
+
 when isMainModule:
   import cligen
-  dispatchMulti(
-    [init],
-    [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
-    [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
-    [Forrest.write_tree],
-    [Forrest.read_tree],
-    [Forrest.log, help={"oid": "requires an oid of the commit to print out the log"}],
-    [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
-    [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
-    [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
-    [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
-    [Forrest.list_remotes],
-    [Forrest.clone_repo, help={"remoterepotag": "requires a short hand name for the set remote"}],
-    [Forrest.clone_file_full, help={"remoterepotag": "requires a short hand name for the set remote", "fileandpath": "requires full path of file including filename"}],
-    [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
-    [Forrest.commit, help={"message": "requires a commit message"}]
-    )
+  # cligen's dispatchMulti macro rejects an inner `when` and an empty
+  # varargs splice, so the shared command list is written in both branches.
+  when defined(forrestWeb):
+    dispatchMulti(
+      [init],
+      [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
+      [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
+      [Forrest.write_tree],
+      [Forrest.read_tree],
+      [Forrest.log, help={
+        "oid": "commit, branch, or HEAD; defaults to HEAD",
+        "limit": "stop after this many commits; 0 walks the whole history",
+        "oneline": "print a short OID and the subject",
+        "stat": "print a diffstat against the first parent",
+        "path": "only commits that change this path"}],
+      [Forrest.show, help={"oid": "commit, branch, or HEAD; defaults to HEAD"}],
+      [Forrest.diff, help={
+        "paths": "optional paths to limit the diff",
+        "staged": "compare the index to HEAD",
+        "from": "start commit, branch, or HEAD",
+        "to": "end commit, branch, or HEAD"}],
+      [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
+      [Forrest.list_branches, cmdName="branch"],
+      [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
+      [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
+      [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
+      [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
+      [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
+      [Forrest.list_remotes],
+      [Forrest.clone_repo, help={"remoterepotag": "requires a short hand name for the set remote"}],
+      [Forrest.clone_file_full, help={"remoterepotag": "requires a short hand name for the set remote", "fileandpath": "requires full path of file including filename"}],
+      [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
+      [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
+      [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
+      [Forrest.status],
+      [Forrest.commit, help={"message": "requires a commit message"}],
+      [config, help={
+        "args": "key, or a key and value with --set",
+        "get": "print the effective value of one key",
+        "set": "write one key",
+        "list": "print every key",
+        "global": "use the global config file instead of the repository file"}],
+      [serve])
+  else:
+    dispatchMulti(
+      [init],
+      [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
+      [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
+      [Forrest.write_tree],
+      [Forrest.read_tree],
+      [Forrest.log, help={
+        "oid": "commit, branch, or HEAD; defaults to HEAD",
+        "limit": "stop after this many commits; 0 walks the whole history",
+        "oneline": "print a short OID and the subject",
+        "stat": "print a diffstat against the first parent",
+        "path": "only commits that change this path"}],
+      [Forrest.show, help={"oid": "commit, branch, or HEAD; defaults to HEAD"}],
+      [Forrest.diff, help={
+        "paths": "optional paths to limit the diff",
+        "staged": "compare the index to HEAD",
+        "from": "start commit, branch, or HEAD",
+        "to": "end commit, branch, or HEAD"}],
+      [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
+      [Forrest.list_branches, cmdName="branch"],
+      [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
+      [Forrest.checkout_commit, help={"oid": "requires an oid of the commit to checkout"}],
+      [Forrest.roll_back_file, help={"fileandpath": "requires full path of file including filename", "oid": "requires the oid of the file"}],
+      [Forrest.show_oid_history, help={"fileandpath": "requires full path of file including filename"}],
+      [Forrest.set_remote, help={"remotename": "requires a short hand name for the set remote", "remoteorigin": "this is a repo you are setting as the origin, it will either be a file path or a url"}],
+      [Forrest.list_remotes],
+      [Forrest.clone_repo, help={"remoterepotag": "requires a short hand name for the set remote"}],
+      [Forrest.clone_file_full, help={"remoterepotag": "requires a short hand name for the set remote", "fileandpath": "requires full path of file including filename"}],
+      [Forrest.clone_file_multi, help={"remoterepotag": "requires a short hand name for the set remote", "filesandpaths": "requires a comma separated list of full path of file including filename"}],
+      [Forrest.add, help={"paths": "one or more paths to stage; a missing tracked file is staged for deletion"}],
+      [Forrest.unstage, help={"paths": "paths to remove from the index; \".\" clears the index"}],
+      [Forrest.status],
+      [Forrest.commit, help={"message": "requires a commit message"}],
+      [config, help={
+        "args": "key, or a key and value with --set",
+        "get": "print the effective value of one key",
+        "set": "write one key",
+        "list": "print every key",
+        "global": "use the global config file instead of the repository file"}])

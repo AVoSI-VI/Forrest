@@ -1,43 +1,75 @@
-import std/[dirs, paths, os]
+import std/[os, strutils]
 
-import ../lib/[filehasher]
+import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
+import configcmd
 
-let forrestDir: string = ".Forrest/"
+proc repo_exists*(repoDir: string = ""): bool =
+    let dir = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    dir.len > 0 and dirExists(dir)
 
-proc initialize_repo*()=
-    createDir(Path(forrestDir))
-    createDir(Path(forrestDir & "objects"))
-    createDir(Path(forrestDir & "serialized")) # replace "pickle" directory from Forrest-python
-    createDir(Path(forrestDir & "commits"))
-    createDir(Path(forrestDir & "branches"))
+proc initialize_repo*(repoDir: string = "") =
+    let dir = if repoDir.len > 0: absolutePath(repoDir) else: absolutePath(getCurrentDir()) / ".Forrest"
+    let branch = default_branch_name(dir)
+    init_bare_or_work_repo(dir, bare = false)
+    ensure_staging_files(dir)
+    ensure_head_and_main(dir, branch)
 
-proc update_ref*()=
-    discard
+proc kind_paths(repoDir, kind, oid: string): tuple[sharded, legacy: string] =
+    result.legacy = repoDir / kind / oid
+    if oid.len >= 3:
+        result.sharded = repoDir / kind / oid[0 .. 1] / oid[2 .. ^1]
 
-proc get_ref*()=
-    discard
+proc read_kind(repoDir, kind, oid: string): string =
+    let dir = resolve_repo_dir(repoDir)
+    let paths = kind_paths(dir, kind, oid)
+    if paths.sharded.len > 0 and fileExists(paths.sharded):
+        return decode_object(readFile(paths.sharded))
+    if fileExists(paths.legacy):
+        return decode_object(readFile(paths.legacy))
+    raise newException(IOError, "cannot open: " & oid)
 
-proc hash_object*(data: string): string=
-    let oid = hash_file_contents_for_OID(data)
-    if not fileExists(forrestDir & "objects/" & oid):
-        try:
-            writeFile(forrestDir & "objects/" & oid, data)
-            
-        except CatchableError as e:
-            echo e.msg
-    return oid
+proc write_kind(repoDir, kind, oid, raw: string) =
+    let dir = resolve_repo_dir(repoDir)
+    let paths = kind_paths(dir, kind, oid)
+    if (paths.sharded.len > 0 and fileExists(paths.sharded)) or fileExists(paths.legacy):
+        return
+    let dest = if paths.sharded.len > 0: paths.sharded else: paths.legacy
+    createDir(parentDir(dest))
+    writeFile(dest, encode_object(raw, compression_enabled(dir)))
 
-proc get_object*(oid: string): string=
-    return readFile(forrestDir & "objects/" & oid)
+proc openable_path*(raw: string): string =
+    if fileExists(raw) or dirExists(raw):
+        return raw
+    let forward = raw.replace('\\', '/')
+    if fileExists(forward) or dirExists(forward):
+        return forward
+    when defined(windows):
+        let native = raw.replace('/', '\\')
+        if fileExists(native) or dirExists(native):
+            return native
+    raw
 
-proc write_commit_objects*(data: string): string=
-    let oid = hash_file_contents_for_OID(data)
+proc hash_object*(filename: string, repoDir: string = ""): string =
+    let contents = readFile(openable_path(filename))
+    result = hash_contents_for_OID(contents)
+    let dir = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    if dir.len == 0:
+        echo "not a Forrest repository"
+        return
     try:
-        writeFile(forrestDir & "commits/" & oid, data)
-        
+        write_kind(dir, "objects", result, contents)
     except CatchableError as e:
         echo e.msg
-    return oid
 
-proc get_commit_objects*(oid: string): string=
-    return readFile(forrestDir & "commits/" & oid)
+proc get_object*(oid: string, repoDir: string = ""): string =
+    read_kind(repoDir, "objects", oid)
+
+proc write_commit_objects*(data: string, repoDir: string = ""): string =
+    result = hash_contents_for_OID(data)
+    try:
+        write_kind(repoDir, "commits", result, data)
+    except CatchableError as e:
+        echo e.msg
+
+proc get_commit_objects*(oid: string, repoDir: string = ""): string =
+    read_kind(repoDir, "commits", oid)

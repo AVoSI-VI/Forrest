@@ -1,0 +1,97 @@
+# Forrest HTTP API
+
+Normative contract for `Forrest serve` (`-d:forrestWeb`). Paths below are the shapes handlers implement. Bodies are UTF-8 JSON except raw blob downloads. Timestamps are RFC 3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+
+Errors:
+
+```json
+{"error": {"code": "input.invalid", "message": "..."}}
+```
+
+Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form field. `Authorization: Bearer fpat_<token>` skips cookie CSRF. Personal access tokens are shown once at creation and stored as a SHA3-256 hash.
+
+## Public and repository routes
+
+| method and path | auth | request | success |
+| --- | --- | --- | --- |
+| `GET /healthz` | none | | `200 {"ok": true, "version": "..."}` |
+| `GET /api/v1/switches` | none | | `200 {"switches": {...}}` public subset |
+| `POST /api/v1/auth/register` | none, gated by `features.allow_registration` | `{username, email, password}` | `201 User` and session cookie |
+| `POST /api/v1/auth/login` | none | `{username_or_email, password}` | `200 User`, session cookie, CSRF token |
+| `POST /api/v1/auth/logout` | session | CSRF token | `204` |
+| `POST /api/v1/auth/tokens` | session | `{name, scopes, expires_days}` | `201 {id, token, scopes}` |
+| `DELETE /api/v1/auth/tokens/:id` | session | | `204` |
+| `GET /api/v1/repos` | optional | `?q=&owner=&page=&per_page=` | `200 {items: [Repo], total}` |
+| `POST /api/v1/repos` | required | `{name, description, is_private}` | `201 Repo` |
+| `GET /api/v1/repos/:owner/:repo` | repo-read | | `200 RepoDetail` |
+| `PATCH /api/v1/repos/:owner/:repo` | repo-owner or admin | `{description, is_private, default_branch}` | `200 Repo` |
+| `DELETE /api/v1/repos/:owner/:repo` | repo-owner or admin | | `204` |
+| `GET /api/v1/repos/:owner/:repo/tree` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, entries}` |
+| `GET /api/v1/repos/:owner/:repo/blob` | repo-read | `?ref=&path=` | `200 {oid, path, size, is_binary, content, history}` |
+| `GET /api/v1/repos/:owner/:repo/raw` | repo-read, gated by `features.allow_raw_download` | `?ref=&path=` | `200` raw bytes, `Content-Disposition: inline` |
+| `GET /api/v1/repos/:owner/:repo/commits` | repo-read | `?ref=&path=&limit=&offset=` | `200 {items: [CommitSummary]}` |
+| `GET /api/v1/repos/:owner/:repo/commits/:oid` | repo-read | | `200 CommitDetail` with unified diffs |
+| `GET /api/v1/repos/:owner/:repo/blame` | repo-read | `?ref=&path=` | `200 {lines: [BlameLine]}` |
+| `GET /api/v1/repos/:owner/:repo/grep` | repo-read, gated by `features.enable_code_search` | `?ref=&q=` | `200 {matches: [GrepMatch]}` |
+| `GET /api/v1/repos/:owner/:repo/sync/refs` | repo-read | `?paths=` optional sparse filter | `200 {head, branches, tags, sparse_oids}` |
+| `POST /api/v1/repos/:owner/:repo/sync/missing` | repo-read | `{want_commits, want_blobs}` | `200 {commits, blobs}` base64 plus zlib |
+| `POST /api/v1/repos/:owner/:repo/sync/push` | repo-write | `{branch, old_oid, new_oid, commits, blobs}` | `200 {updated_ref, new_oid}` |
+| `GET /api/v1/repos/:owner/:repo/issues` | repo-read, gated by `features.issues_enabled` | `?state=&label=&q=&page=` | `200 {items: [Issue], total}` |
+| `POST /api/v1/repos/:owner/:repo/issues` | required | `{title, body, labels}` | `201 Issue` |
+| `PATCH /api/v1/repos/:owner/:repo/issues/:num` | author, repo-write, or mod | `{title, body, state, is_locked}` | `200 Issue` |
+| `POST /api/v1/repos/:owner/:repo/issues/:num/comments` | required | `{body}` | `201 Comment` |
+| `GET /api/v1/repos/:owner/:repo/pulls` | repo-read, gated by `features.pulls_enabled` | `?state=&page=` | `200 {items: [PullRequest], total}` |
+| `POST /api/v1/repos/:owner/:repo/pulls` | required | `{title, body, source_branch, target_branch}` | `201 PullRequest` |
+| `GET /api/v1/repos/:owner/:repo/pulls/:num` | repo-read | | `200 PullRequestDetail` |
+| `POST /api/v1/repos/:owner/:repo/pulls/:num/merge` | repo-write | `{message}` | `200 {merged: true, merge_commit_oid}` |
+| `POST /api/v1/reports` | required | `{target_type, target_id, reason}` | `201 ModerationReport` |
+
+HTML pages: `/`, `/explore`, `/:owner/:repo/...`, `/admin`, `/admin/switches`. Theme stylesheet: `GET /assets/switches.css`.
+
+## Admin routes
+
+| method and path | auth | request | success |
+| --- | --- | --- | --- |
+| `GET /api/v1/admin/overview` | admin or mod | | `200 AdminOverview` |
+| `GET /api/v1/admin/users` | admin or mod | `?q=&role=&status=&page=` | `200 {items: [AdminUser], total}` |
+| `PATCH /api/v1/admin/users/:id` | admin | `{role, status, ban_reason}` | `200 AdminUser` |
+| `POST /api/v1/admin/users/:id/reset-password` | admin | | `200 {temporary_password}` |
+| `GET /api/v1/admin/repos` | admin or mod | `?q=&status=&page=` | `200 {items: [AdminRepo], total}` |
+| `PATCH /api/v1/admin/repos/:id` | admin | `{is_archived, is_quarantined, owner_id}` | `200 AdminRepo` |
+| `GET /api/v1/admin/reports` | admin or mod | `?status=&page=` | `200 {items: [ModerationReport], total}` |
+| `PATCH /api/v1/admin/reports/:id` | admin or mod | `{status, resolution_note, action}` | `200 ModerationReport` |
+| `DELETE /api/v1/admin/comments/:kind/:id` | admin or mod | `{reason}` | `204` |
+| `GET /api/v1/admin/audit` | admin | `?actor=&action=&page=` | `200 {items: [AuditEntry], total}` |
+| `GET /api/v1/admin/switches` | admin | | `200 {categories, switches: [SwitchDefWithValue]}` |
+| `PATCH /api/v1/admin/switches` | admin | `{updates: {key: value}}` | `200 {updated: [SwitchDefWithValue]}` |
+| `POST /api/v1/admin/switches/reset` | admin | `{keys: [...]}` empty resets all | `200 {switches: [SwitchDefWithValue]}` |
+
+Suspend, ban, and password reset revoke that user's sessions. Admin and moderation mutations append an audit row. `audit_logs` is append-only.
+
+## Limits
+
+| field | rule |
+| --- | --- |
+| `username`, `repo.name` | `1..39` ASCII `[a-zA-Z0-9._-]`, cannot start with `.` or `-`; uniqueness is case-insensitive |
+| `password` | `10..256` bytes |
+| issue or pull request `title` | `1..200` chars, trimmed |
+| issue or pull request `body` | `0..32768` bytes |
+| `Comment.body` | `1..16384` bytes |
+| sync push body | `64 MiB` default (`FORREST_MAX_BODY_BYTES`) |
+| switch key | `^[a-z0-9_]+\.[a-z0-9_]+$` |
+| switch string | `<= 500` chars, no control characters |
+| path | reject `\0`, absolute prefixes, drive letters, `..`, and `.Forrest` or `.git` segments (`path.invalid`) |
+
+## Error codes
+
+| status | codes |
+| --- | --- |
+| 400 | `input.invalid`, `path.invalid`, `switch.invalid_value` |
+| 401 | `auth.required`, `auth.invalid`, `auth.session_expired` |
+| 403 | `auth.forbidden`, `auth.csrf_invalid`, `user.suspended`, `feature.disabled`, `repo.archived` |
+| 404 | `route.not_found`, `repo.not_found`, `ref.not_found`, `blob.not_found`, `issue.not_found`, `pull.not_found`, `user.not_found` |
+| 409 | `user.exists`, `repo.exists`, `push.non_fast_forward`, `pull.conflict`, `branch.exists` |
+| 413 | `payload.too_large` |
+| 423 | `thread.locked`, `repo.quarantined` |
+| 429 | `rate.limited` |
+| 503 | `store.unavailable` |

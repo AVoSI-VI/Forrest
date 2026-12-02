@@ -1,44 +1,123 @@
-import std/[tables, os]
+import std/[os, strutils, tables]
 
 import jsony
 
-proc return_forrest_as_table*(): Table[string, seq[string]]=
-    var objectMap: Table[system.string, seq[string]] = (
-        if fileExists("./.Forrest/serialized/Forrest.json"):
-            var contentsOfForrestJson = readFile("./.Forrest/serialized/Forrest.json")
-            contentsOfForrestJson.fromJson(Table[string, seq[string]])
-        else:
-            initTable[string, seq[string]]()
-    )
+import ../TYPEDEFS/indexObj
+import repopath
 
-    return objectMap
+proc repo_file(repoDir, tail: string): string =
+    resolve_repo_dir(repoDir) / tail
 
-proc return_remotes_as_table*(): Table[string, string]=
-    var remoteMap: Table[string, string] = (
-        if fileExists("./.Forrest/serialized/remotes.json"):
-            var contentsOfForrestJson = readFile("./.Forrest/serialized/remotes.json")
-            contentsOfForrestJson.fromJson(Table[string, string])
-        else:
-            initTable[string, string]()
-    )
-    return remoteMap
+proc read_json_table[T](path: string, fallback: T): T =
+    if not fileExists(path):
+        return fallback
+    let contents = readFile(path).strip()
+    if contents.len == 0:
+        return fallback
+    contents.fromJson(T)
 
-proc serialize_and_write_forrest*(objectMap: Table[string, seq[string]])=
+proc write_json[T](path: string, value: T, label: string) =
     try:
-        let f = open("./.Forrest/serialized/Forrest.json", fmWrite)
-        defer: f.close
-        f.writeLine(objectMap.toJson())
-    except Exception as e:
-        echo "unable to write serialized Forrest.json file"
+        let parent = parentDir(path)
+        if parent.len > 0:
+            createDir(parent)
+        writeFile(path, value.toJson() & "\n")
+    except CatchableError as e:
+        echo "unable to write serialized " & label
         echo ""
         echo e.msg
 
-proc serialize_and_write_remote*(remoteMap: Table[string, string])=
-    try:
-        let f = open("./.Forrest/serialized/remotes.json", fmWrite)
-        defer: f.close
-        f.writeLine(remoteMap.toJson())
-    except Exception as e:
-        echo "unable to write serialized remotes.json file"
-        echo ""
-        echo e.msg
+proc return_forrest_as_table*(repoDir: string = ""): Table[string, seq[string]] =
+    read_json_table(repo_file(repoDir, "serialized" / "Forrest.json"), initTable[string, seq[string]]())
+
+proc return_remotes_as_table*(repoDir: string = ""): Table[string, string] =
+    read_json_table(repo_file(repoDir, "serialized" / "remotes.json"), initTable[string, string]())
+
+proc serialize_and_write_forrest*(objectMap: Table[string, seq[string]], repoDir: string = "") =
+    write_json(repo_file(repoDir, "serialized" / "Forrest.json"), objectMap, "Forrest.json file")
+
+proc serialize_and_write_remote*(remoteMap: Table[string, string], repoDir: string = "") =
+    write_json(repo_file(repoDir, "serialized" / "remotes.json"), remoteMap, "remotes.json file")
+
+proc return_index_as_table*(repoDir: string = ""): Table[string, IndexEntry] =
+    read_json_table(repo_file(repoDir, "serialized" / "index.json"), initTable[string, IndexEntry]())
+
+proc return_deleted*(repoDir: string = ""): seq[string] =
+    read_json_table(repo_file(repoDir, "serialized" / "deleted.json"), newSeq[string]())
+
+proc serialize_and_write_index*(index: Table[string, IndexEntry], repoDir: string = "") =
+    write_json(repo_file(repoDir, "serialized" / "index.json"), index, "index.json file")
+
+proc serialize_and_write_deleted*(deleted: seq[string], repoDir: string = "") =
+    write_json(repo_file(repoDir, "serialized" / "deleted.json"), deleted, "deleted.json file")
+
+proc ensure_staging_files*(repoDir: string = "") =
+    let dir = resolve_repo_dir(repoDir)
+    if not fileExists(dir / "serialized" / "index.json"):
+        serialize_and_write_index(initTable[string, IndexEntry](), dir)
+    if not fileExists(dir / "serialized" / "deleted.json"):
+        serialize_and_write_deleted(@[], dir)
+
+proc return_branches_as_table*(repoDir: string = ""): Table[string, string] =
+    read_json_table(repo_file(repoDir, "branches" / "branches.json"), initTable[string, string]())
+
+proc serialize_and_write_branch*(branchMap: Table[string, string], repoDir: string = "") =
+    write_json(repo_file(repoDir, "branches" / "branches.json"), branchMap, "branches.json file")
+
+proc read_head*(repoDir: string = ""): string =
+    let path = repo_file(repoDir, "HEAD")
+    if fileExists(path):
+        let name = readFile(path).strip()
+        if name.len > 0:
+            return name
+    "main"
+
+proc write_head*(name: string, repoDir: string = "") =
+    writeFile(repo_file(repoDir, "HEAD"), name & "\n")
+
+proc ensure_head_and_main*(repoDir: string = "", branchName: string = "main") =
+    let dir = resolve_repo_dir(repoDir)
+    if not fileExists(dir / "HEAD"):
+        write_head(branchName, dir)
+    if not fileExists(dir / "branches" / "branches.json"):
+        var branches = initTable[string, string]()
+        branches[branchName] = ""
+        serialize_and_write_branch(branches, dir)
+
+proc current_commit_oid*(repoDir: string = ""): string =
+    let dir = resolve_repo_dir(repoDir)
+    let branches = return_branches_as_table(dir)
+    let name = read_head(dir)
+    if branches.hasKey(name):
+        return branches[name]
+    ""
+
+proc point_branch*(name, oid: string, repoDir: string = "") =
+    let dir = resolve_repo_dir(repoDir)
+    var branches = return_branches_as_table(dir)
+    branches[name] = oid
+    serialize_and_write_branch(branches, dir)
+
+proc read_merge_head*(repoDir: string = ""): string =
+    let path = repo_file(repoDir, "MERGE_HEAD")
+    if fileExists(path):
+        return readFile(path).strip()
+    ""
+
+proc write_merge_head*(oid: string, repoDir: string = "") =
+    writeFile(repo_file(repoDir, "MERGE_HEAD"), oid & "\n")
+
+proc read_merge_conflicts*(repoDir: string = ""): seq[string] =
+    read_json_table(repo_file(repoDir, "MERGE_CONFLICTS"), newSeq[string]())
+
+proc write_merge_conflicts*(paths: seq[string], repoDir: string = "") =
+    writeFile(repo_file(repoDir, "MERGE_CONFLICTS"), paths.toJson() & "\n")
+
+proc clear_merge_state*(repoDir: string = "") =
+    let dir = resolve_repo_dir(repoDir)
+    let head = dir / "MERGE_HEAD"
+    if fileExists(head):
+        removeFile(head)
+    let conflicts = dir / "MERGE_CONFLICTS"
+    if fileExists(conflicts):
+        removeFile(conflicts)
