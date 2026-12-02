@@ -45,9 +45,11 @@ jobs:
         run: nimble test --accept
 
       - name: Package CLI and web binaries
+        if: github.event_name == 'push' && github.ref_name == 'main'
         run: ./scripts/package-release.sh "${{ matrix.slug }}"
 
       - name: Upload binaries
+        if: github.event_name == 'push' && github.ref_name == 'main'
         uses: actions/upload-artifact@v4
         with:
           name: forrest-${{ matrix.slug }}
@@ -59,6 +61,7 @@ jobs:
   bundle:
     name: bundle binaries
     needs: build
+    if: github.event_name == 'push' && github.ref_name == 'main'
     runs-on: ubuntu-latest
     steps:
       - name: Download platform binaries
@@ -103,7 +106,7 @@ jobs:
   publish-binaries:
     name: publish binaries
     needs: bundle
-    if: github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'testing')
+    if: github.event_name == 'push' && github.ref_name == 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -120,22 +123,21 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          tag="latest-${GITHUB_REF_NAME}"
+          tag="latest-main"
           gh release delete "$tag" --yes --cleanup-tag || true
           gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" || true
           notes="$(mktemp)"
           {
-            echo "Rolling build of \`${GITHUB_REF_NAME}\` at \`${GITHUB_SHA}\`."
+            echo "Rolling build of \`main\` at \`${GITHUB_SHA}\`."
             echo
             echo "- \`Forrest-cli-*\` is the CLI-only binary (no \`serve\`)."
             echo "- \`Forrest-web-*\` is built with \`-d:forrestWeb\` and includes \`serve\`."
             echo
             echo "Verify downloads with \`sha256sum -c SHA256SUMS.txt\`."
           } > "$notes"
-          args=(--target "$GITHUB_SHA" --title "Forrest ${tag}" --notes-file "$notes")
-          if [[ "$GITHUB_REF_NAME" == "testing" ]]; then
-            args+=(--prerelease)
-          else
-            args+=(--latest)
-          fi
-          gh release create "$tag" "${args[@]}" dist/Forrest-* dist/SHA256SUMS.txt
+          gh release create "$tag" \
+            --target "$GITHUB_SHA" \
+            --title "Forrest ${tag}" \
+            --notes-file "$notes" \
+            --latest \
+            dist/Forrest-* dist/SHA256SUMS.txt
