@@ -45,13 +45,25 @@ proc buildBinaries*() =
   compile(cliBin(), false)
   compile(webBin(), true)
 
+proc readToEof*(s: Stream): string =
+  ## Reads until EOF. `std/streams.readAll` stops on the first short read,
+  ## which truncates Windows pipe output after the child's first line.
+  var buf: array[4096, char]
+  while true:
+    let n = s.readData(addr buf[0], buf.len)
+    if n <= 0:
+      break
+    let prev = result.len
+    result.setLen(prev + n)
+    copyMem(addr result[prev], addr buf[0], n)
+
 proc run*(bin, dir: string, cmd: varargs[string]): RunResult =
   var argv: seq[string] = @[]
   for part in cmd:
     argv.add(part)
   var p = startProcess(bin, workingDir = dir, args = argv,
     options = {poStdErrToStdOut})
-  result.output = p.outputStream.readAll()
+  result.output = readToEof(p.outputStream)
   result.exitCode = p.waitForExit()
   p.close()
 

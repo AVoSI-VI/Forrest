@@ -1,10 +1,57 @@
 import std/[os, strutils]
 
+when defined(windows):
+    import std/widestrs
+
+    proc getLongPathNameW(lpszShortPath, lpszLongPath: WideCString,
+            cchBuffer: int32): int32 {.stdcall, dynlib: "kernel32",
+            importc: "GetLongPathNameW", sideEffect.}
+
+    proc expand_win_long(path: string): string =
+        let src = newWideCString(path)
+        let needed = getLongPathNameW(src, nil, 0'i32)
+        if needed <= 0'i32:
+            return path
+        var buf = newWideCString(needed)
+        let written = getLongPathNameW(src, buf, needed)
+        if written <= 0'i32:
+            return path
+        buf $ written
+
 type
     PathClass* = enum
         pathOk
         pathInvalid
         pathOutside
+
+proc expand_existing(path: string): string =
+    try:
+        result = expandFilename(path)
+        when defined(windows):
+            result = expand_win_long(result)
+    except CatchableError:
+        result = path
+
+proc canonical_path*(path: string): string =
+    ## Resolves symlinks (e.g. macOS /var -> /private/var) and Windows 8.3
+    ## short names on the deepest existing ancestor of `path`.
+    var cur = normalizedPath(path)
+    var tail: seq[string] = @[]
+    while not (fileExists(cur) or dirExists(cur)):
+        let (head, name) = splitPath(cur)
+        if head.len == 0 or head == cur:
+            return normalizedPath(path)
+        if name.len > 0:
+            tail.add(name)
+        when defined(windows):
+            if head.len == 2 and head[1] == ':':
+                cur = head & "\\"
+                break
+        cur = head
+    var resolved = expand_existing(cur)
+    for i in countdown(tail.len - 1, 0):
+        resolved = resolved / tail[i]
+    normalizedPath(resolved)
 
 proc find_repo_dir*(start: string = ""): string =
     ## Absolute `.Forrest` directory, walking upward from `start` or the cwd.
@@ -14,7 +61,7 @@ proc find_repo_dir*(start: string = ""): string =
         if dirExists(candidate):
             return candidate
         let parent = parentDir(current)
-        if parent == current:
+        if parent.len == 0 or parent == current:
             return ""
         current = parent
 
@@ -77,7 +124,7 @@ proc classify_repo_path*(raw: string, worktree: string = ""): tuple[kind: PathCl
     ## Backslashes are separators on every OS so Windows paths stay stable in tests.
     if raw.len == 0 or '\0' in raw:
         return (pathInvalid, "")
-    let root = absolutePath(if worktree.len == 0: getCurrentDir() else: worktree)
+    let root = canonical_path(absolutePath(if worktree.len == 0: getCurrentDir() else: worktree))
     let unified = raw.replace('\\', '/')
     if '\0' in unified:
         return (pathInvalid, "")
@@ -85,7 +132,7 @@ proc classify_repo_path*(raw: string, worktree: string = ""): tuple[kind: PathCl
     let rootDrive = drive_prefix(root.replace('\\', '/'))
     if rawDrive.len > 0 and rawDrive != rootDrive:
         return (pathInvalid, "")
-    let abs = absolutePath(unified)
+    let abs = canonical_path(absolutePath(unified))
     if not inside_worktree(abs, root):
         return (pathOutside, "")
     let rel = relativePath(abs, root, '/').replace('\\', '/')

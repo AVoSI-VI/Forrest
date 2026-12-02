@@ -71,6 +71,31 @@ suite "repo paths":
     check go(dir, "add", dir / "abs.txt").exitCode == 0
     check "new: ./abs.txt" in go(dir, "status").output
 
+  when defined(posix):
+    test "symlinked worktree root resolves the same as its target":
+      resetGlobal()
+      let outer = makeSandbox()
+      let previous = getCurrentDir()
+      defer: removeDir(outer)
+      defer: setCurrentDir(previous)
+      let realDir = outer / "real"
+      let linkDir = outer / "link"
+      createDir(realDir)
+      createSymlink(realDir, linkDir)
+      check go(realDir, "init").exitCode == 0
+      writeFile(realDir / "abs.txt", "abs\n")
+      writeFile(outer / "escape.txt", "nope\n")
+      createSymlink(outer / "escape.txt", realDir / "escape-link.txt")
+      setCurrentDir(realDir)
+      check classify_repo_path(".\\a.txt", linkDir).kind == pathOk
+      check classify_repo_path(".\\a.txt", linkDir).key == "./a.txt"
+      check classify_repo_path("nested/.git/config", linkDir).kind == pathInvalid
+      check classify_repo_path("nested/.Forrest/HEAD", linkDir).kind == pathInvalid
+      check classify_repo_path("escape-link.txt", realDir).kind == pathOutside
+      setCurrentDir(previous)
+      check go(realDir, "add", linkDir / "abs.txt").exitCode == 0
+      check "new: ./abs.txt" in go(realDir, "status").output
+
 suite "object storage":
   test "legacy flat objects and sharded objects both decode":
     resetGlobal()
