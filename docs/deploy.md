@@ -11,7 +11,43 @@ Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim`
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
-Published names, when release packaging is wired, are `Forrest-cli-<os>-<arch>` and `Forrest-web-<os>-<arch>` (`.exe` on Windows) for Linux `x86_64`, macOS `arm64`, and Windows `x86_64`.
+## Release packages
+
+`scripts/package-release.sh <platform-slug>` writes a release pair into `dist/` and replaces that directory. Slugs are `linux-amd64`, `macos-arm64`, and `windows-amd64`. Windows names end in `.exe`.
+
+| file | build |
+| --- | --- |
+| `dist/Forrest-cli-<slug>[.exe]` | `nim c -d:release --opt:speed`. No `serve`. |
+| `dist/Forrest-web-<slug>[.exe]` | `nim c -d:release --opt:speed -d:forrestWeb --threads:on`. Includes `serve`. |
+| `dist/SHA256SUMS.txt` | SHA-256 of those two files, GNU `sha256sum` format (`hash  filename`). |
+
+The script checks `--help` (`serve` absent on the CLI binary, present on the web binary), checks that the serve stub string is only in the web binary, runs `init` and `status` with each binary in a temp directory, and checks the checksum file. `nim c -r tests/test_package.nim` runs that script for the host slug and checks the same outputs again.
+
+```sh
+./scripts/package-release.sh linux-amd64
+(cd dist && sha256sum -c SHA256SUMS.txt)
+./dist/Forrest-cli-linux-amd64 --help
+./dist/Forrest-web-linux-amd64 --help
+```
+
+On macOS, `shasum -a 256 -c SHA256SUMS.txt` checks the same file.
+
+## GitHub Actions
+
+`.github/workflows/build-binaries.yml` runs on `push` and `pull_request` targeting `main` or `testing`.
+
+The `build` job uses Nim `2.2.4` on `ubuntu-latest` (`linux-amd64`), `macos-latest` (`macos-arm64`), and `windows-latest` (`windows-amd64`). Each runner runs `scripts/check-lines.sh`, `scripts/check-git-guards.sh`, and `nimble test`, then `scripts/package-release.sh`, and uploads `forrest-<slug>` (`Forrest-cli-*`, `Forrest-web-*`, and that runner's `SHA256SUMS.txt`).
+
+The `bundle` job runs on every workflow run, including pull requests. It collects the six binaries and uploads `forrest-binaries` with one `SHA256SUMS.txt` covering all of them.
+
+The `publish-binaries` job runs only on `push` to `main` or `testing`. It deletes and recreates the rolling release so the tag points at that commit:
+
+| branch | tag | GitHub release |
+| --- | --- | --- |
+| `main` | `latest-main` | marked Latest |
+| `testing` | `latest-testing` | pre-release |
+
+Assets are the six binaries plus `SHA256SUMS.txt`. After downloading a release, `sha256sum -c SHA256SUMS.txt` checks every file.
 
 ## `Forrest serve`
 

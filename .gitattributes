@@ -1,0 +1,7 @@
+# Keep shell scripts and workflows LF so Windows Git Bash can run them.
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.nim text eol=lf
+*.nimble text eol=lf
+*.md text eol=lf

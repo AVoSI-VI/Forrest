@@ -16,3 +16,4 @@ forrest-data/
 *.exe
 
 tests/test_all
+tests/test_package

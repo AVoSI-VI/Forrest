@@ -1,0 +1,141 @@
+name: Build binaries
+
+on:
+  push:
+    branches: [main, testing]
+  pull_request:
+    branches: [main, testing]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.slug }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            slug: linux-amd64
+          - os: macos-latest
+            slug: macos-arm64
+          - os: windows-latest
+            slug: windows-amd64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nim 2.2.4
+        uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: "2.2.4"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Line and git guards
+        run: |
+          ./scripts/check-lines.sh
+          ./scripts/check-git-guards.sh
+
+      - name: Test
+        run: nimble test --accept
+
+      - name: Package CLI and web binaries
+        run: ./scripts/package-release.sh "${{ matrix.slug }}"
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: forrest-${{ matrix.slug }}
+          path: |
+            dist/Forrest-*
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  bundle:
+    name: bundle binaries
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: forrest-*
+          path: artifacts
+
+      - name: Write unified SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find artifacts -type f -name 'Forrest-*' -exec cp -t dist {} +
+          cd dist
+          expected=(
+            Forrest-cli-linux-amd64
+            Forrest-web-linux-amd64
+            Forrest-cli-macos-arm64
+            Forrest-web-macos-arm64
+            Forrest-cli-windows-amd64.exe
+            Forrest-web-windows-amd64.exe
+          )
+          for f in "${expected[@]}"; do
+            if [[ ! -f "$f" ]]; then
+              echo "missing $f" >&2
+              exit 1
+            fi
+          done
+          sha256sum "${expected[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload all binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: forrest-binaries
+          path: |
+            dist/Forrest-*
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-binaries:
+    name: publish binaries
+    needs: bundle
+    if: github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'testing')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download bundled binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: forrest-binaries
+          path: dist
+
+      - name: Publish rolling release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="latest-${GITHUB_REF_NAME}"
+          gh release delete "$tag" --yes --cleanup-tag || true
+          gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${tag}" || true
+          notes="$(mktemp)"
+          {
+            echo "Rolling build of \`${GITHUB_REF_NAME}\` at \`${GITHUB_SHA}\`."
+            echo
+            echo "- \`Forrest-cli-*\` is the CLI-only binary (no \`serve\`)."
+            echo "- \`Forrest-web-*\` is built with \`-d:forrestWeb\` and includes \`serve\`."
+            echo
+            echo "Verify downloads with \`sha256sum -c SHA256SUMS.txt\`."
+          } > "$notes"
+          args=(--target "$GITHUB_SHA" --title "Forrest ${tag}" --notes-file "$notes")
+          if [[ "$GITHUB_REF_NAME" == "testing" ]]; then
+            args+=(--prerelease)
+          else
+            args+=(--latest)
+          fi
+          gh release create "$tag" "${args[@]}" dist/Forrest-* dist/SHA256SUMS.txt

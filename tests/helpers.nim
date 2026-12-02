@@ -8,11 +8,17 @@ type
 proc repoRoot*(): string =
   currentSourcePath.parentDir.parentDir
 
+proc programPath*(name: string): string =
+  when defined(windows):
+    repoRoot() / (name & ".exe")
+  else:
+    repoRoot() / name
+
 proc cliBin*(): string =
-  repoRoot() / "Forrest"
+  programPath("Forrest")
 
 proc webBin*(): string =
-  repoRoot() / "Forrest-web"
+  programPath("Forrest-web")
 
 proc buildBinaries*() =
   let root = repoRoot()
