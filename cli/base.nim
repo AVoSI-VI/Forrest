@@ -88,7 +88,7 @@ proc read_tree*()=
         # let objectMap: Table[string, seq[string]] = contentsOfForrestJson.fromJson(Table[string, seq[string]])
     let objectMap: Table[system.string, seq[string]] = return_forrest_as_table()
     let deleted = return_deleted()
-    if not objectMap.len() == 0:
+    if objectMap.len != 0:
         empty_current_directory()
         for k in objectMap.keys():
             if k in deleted:

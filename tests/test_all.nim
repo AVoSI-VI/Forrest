@@ -95,7 +95,7 @@ suite "clearing":
     check "./visible.txt" in status.output
 
 suite "local clone":
-  test "clone_repo copies the remote .Forrest store":
+  test "clone_repo copies the remote store and writes the worktree":
     let src = makeSandbox()
     defer: removeDir(src)
     check go(src, "init").exitCode == 0
@@ -115,3 +115,4 @@ suite "local clone":
     check "./a.txt" in copied
     check dirExists(dst / ".Forrest" / "objects")
     check dirExists(dst / ".Forrest" / "commits")
+    check readFile(dst / "a.txt") == "hello\n"
