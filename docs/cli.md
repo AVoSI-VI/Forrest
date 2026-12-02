@@ -11,13 +11,13 @@ Two binaries share this command list:
 
 `Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are relative to the current directory; stored keys use `./relative/path` and forward slashes. Commands find `.Forrest` by walking upward from the current directory, so `add`, `status`, and `commit` work from nested directories. `\` is a separator on every OS and is stored as `/`.
 
-`tag` and `clone_file_sparse` are not dispatch commands yet.
+`clone_file_sparse` is not a dispatch command yet.
 
 ## Commands
 
 | command | flags | what it does |
 | --- | --- | --- |
-| `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`), `HEAD`, and empty `branches.json`. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
+| `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`, `tags`), `HEAD`, and empty `branches.json`. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
 | `hash_object` | `--filename` | Hashes the file (SHA3-256 plus the fixed salt) and writes a sharded object when that OID is missing. Prints the OID. |
 | `cat_file` | `--oid` | Prints the object bytes for `--oid`. Reads a sharded object first, then a legacy flat object, and decompresses an `FRZ1` payload. |
 | `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), and `core.defaultBranch`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
@@ -25,15 +25,19 @@ Two binaries share this command list:
 | `read_tree` | | Writes the newest OID of each path in `Forrest.json` into the worktree. Destructive. |
 | `add` | paths | Stages files or directories. A missing tracked file is staged for deletion. `.` stages the worktree. A path matching `.clearing` is not staged. |
 | `unstage` | paths | Removes paths from the index. `.` clears the index. A directory removes staged paths under it. Does not change the worktree. |
+| `rm` | `--cached` (`-c`), `--force` (`-f`), `--recursive` (`-r`), paths | Removes tracked files or directories from tracking and the worktree, staging deletions. `--cached` keeps files on disk. Refuses modified or staged files unless `--force`. |
+| `mv` | `--force` (`-f`), args | Moves tracked files or directories (`<src>... <dst>`), stages deletion of old paths and addition of new paths, and copies each moved file's OID history chain in `Forrest.json` so `show_oid_history` retains prior OIDs. `--force` overwrites an existing destination file. |
+| `clean` | `--dryRun` (`-n`), `--force` (`-f`), `--dirs` (`-d`), `--ignored` (`-x`), paths | Removes untracked files from the worktree. Requires `--dryRun` or `--force`. Skips tracked, staged, and `.clearing`-ignored paths unless `--ignored` is passed. `--dirs` also removes untracked directories. |
 | `status` | | Prints `Staged:` (`new`, `modified`, `deleted`), `Unstaged:` (`modified`, `deleted`), and `Untracked:`. |
 | `commit` | `--message` | Writes a commit from the index. Stores `authorName`, `authorEmail`, and `timestamp` (RFC 3339 UTC). The author is `FORREST_AUTHOR_NAME` / `FORREST_AUTHOR_EMAIL` when set, otherwise `user.name` / `user.email`. Prints the commit OID. An empty index prints `nothing to commit` and does not write a commit. Outside a repo, prints `not a Forrest repository`. |
-| `log` | `--oid`, `--limit`, `--oneline`, `--stat`, `--path` | Walks commits reachable from `--oid` (default `HEAD`). A commit is printed only after every descendant in that walk, and the newest timestamp is chosen when several commits are ready. Prints the OID, author, date, parents, and message. `--oneline` prints an 8-character OID and the subject. `--stat` adds a diffstat against the first parent. `--path` keeps commits whose changes include that path. `--limit N` stops after N printed commits. An unknown ref prints `ref not found:` and exits 1. No commits prints `no commits`. |
-| `diff` | `--staged`, `--from`, `--to`, paths | Unified diff. With no flags, compares the worktree to the index. `--staged` compares the index to `HEAD`. `--from` and `--to` compare two commits (`HEAD`, a branch name, or a full OID). `--from` alone compares that commit to the worktree. `--to` alone compares `HEAD` to that commit. Paths limit the files. A NUL in the first 8000 bytes prints `Binary files`. A missing side prints `new file` or `deleted file`. `--staged` with `--from` or `--to` exits 1. |
-| `show` | `--oid` | Prints one commit (default `HEAD`) and the unified diff against its first parent. Accepts `HEAD`, a branch name, or a full OID. The diff is the same format as `diff`. |
-| `branch` | | Lists branches. The current branch is prefixed with `* `. |
-| `checkout` | `--tag`, `--create` | Switches to `--tag`. `--create` creates the branch at the current commit. Refuses when the index is non-empty or the worktree does not match `HEAD`. |
+| `log` | `--oid`, `--limit`, `--oneline`, `--stat`, `--path` | Walks commits reachable from `--oid` (default `HEAD`). A commit is printed only after every descendant in that walk, and the newest timestamp is chosen when several commits are ready. Accepts `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix. Prints the OID, author, date, parents, and message. `--oneline` prints an 8-character OID and the subject. `--stat` adds a diffstat against the first parent. `--path` keeps commits whose changes include that path. `--limit N` stops after N printed commits. An unknown ref prints `ref not found:` and exits 1. No commits prints `no commits`. |
+| `diff` | `--staged`, `--from`, `--to`, paths | Unified diff. With no flags, compares the worktree to the index. `--staged` compares the index to `HEAD`. `--from` and `--to` compare two commits (`HEAD`, branch, tag, full OID, or 8+ char OID prefix). `--from` alone compares that commit to the worktree. `--to` alone compares `HEAD` to that commit. Paths limit the files. A NUL in the first 8000 bytes prints `Binary files`. A missing side prints `new file` or `deleted file`. `--staged` with `--from` or `--to` exits 1. |
+| `show` | `--oid` | Prints one commit (default `HEAD`) and the unified diff against its first parent. Accepts `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix. When given an annotated tag, prints the tag header before the commit. |
+| `branch` | `--delete` (`-d`), `--forceDelete` (`-D`), `--move` (`-m`), args | With no args, lists branches (marking the current branch or detached `HEAD` with `* `). With one arg, creates a branch at `HEAD`. `--delete` deletes a branch only when merged into `HEAD`. `--forceDelete` deletes even unmerged branches. `--move` renames `[old] <new>` and updates `HEAD` if renaming the current branch. |
+| `tag` | `--message` (`-m`), `--delete` (`-d`), `--force` (`-f`), args | With no args, lists tags. `tag <name> [target]` creates a lightweight tag at `HEAD` or `[target]` (branch, tag, or 8+ char OID prefix). Adding `-m <msg>` creates an annotated tag storing tagger and UTC timestamp. `--force` replaces an existing tag. `--delete <name>...` removes tags. |
+| `checkout` | `--tag`, `--create` | Switches to a branch, tag, or commit OID/prefix. Checking out a tag or OID detaches `HEAD` at that commit. `--create` creates a new branch at the current commit and switches to it. Refuses when the index is non-empty or the worktree does not match `HEAD`. |
 | `merge` | `--tag` | Merges `--tag` into the current branch. A fast-forward moves the branch pointer and prints `fast-forward`. Other merges stage the result and print `merge staged; commit to finish`, or write conflict markers and print `conflicts:`. |
-| `checkout_commit` | `--oid` | Writes that commit's tree into the worktree. Does not move the branch. Destructive. |
+| `checkout_commit` | `--oid` | Writes that commit's tree into the worktree. Accepts `HEAD`, branch, tag, or 8+ char OID prefix. Does not move the branch. Destructive. |
 | `roll_back_file` | `--fileandpath`, `--oid` | Writes one historical OID of a tracked file. Destructive. |
 | `show_oid_history` | `--fileandpath` | Prints the OID list stored for that path. |
 | `set_remote` | `--remotename`, `--remoteorigin` | Saves a remote name mapped to a local `.Forrest` directory path. |
@@ -56,7 +60,8 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `authorName`, `authorEmail`, `timestamp` (RFC 3339 UTC), `commitContent`, `changes`, `parents`. Older objects may omit the author fields or be a JSON array without `parents`; those load with empty author, email, timestamp, and parents |
 | `.Forrest/commits/<oid>` | legacy uncompressed commit |
 | `.Forrest/branches/branches.json` | branch name to commit OID. The initial branch comes from `core.defaultBranch` and starts empty |
-| `.Forrest/HEAD` | current branch name |
+| `.Forrest/tags/tags.json` | tag name to `TagObj` (`oid`, `annotated`, `message`, `tagger`, `timestamp`) |
+| `.Forrest/HEAD` | current branch name, or a 64-character commit OID when `HEAD` is detached |
 | `.Forrest/config.json` | local config. Overrides the global file per key |
 | `.Forrest/serialized/Forrest.json` | path to ordered file OIDs. Keys are `./relative/path` with `/` |
 | `.Forrest/serialized/index.json` | staged `IndexEntry` rows |

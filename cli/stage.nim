@@ -14,12 +14,12 @@ proc require_repo(): string =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc stage_add(repo: string, index: var Table[string, IndexEntry], key: string) =
+proc stage_add*(repo: string, index: var Table[string, IndexEntry], key: string) =
     let native = fs(repo, key)
     let oid = data.hash_object(native, repo)
     index[key] = IndexEntry(action: actionAdd, oid: oid)
 
-proc stage_delete(index: var Table[string, IndexEntry], key: string) =
+proc stage_delete*(index: var Table[string, IndexEntry], key: string) =
     index[key] = IndexEntry(action: actionDelete, oid: "")
 
 proc stage_missing_tracked(repo: string, index: var Table[string, IndexEntry], objectMap: Table[string, seq[string]], deleted: seq[string], dirKey: string) =
@@ -194,7 +194,9 @@ proc show_status*() =
         let workOid = hash_file_contents_for_OID(native)
         if index.hasKey(path):
             let entry = index[path]
-            if entry.action == actionDelete or entry.oid != workOid:
+            if entry.action == actionDelete:
+                untracked.add(path)
+            elif entry.oid != workOid:
                 unstagedModified.add(path)
         elif objectMap.hasKey(path) and path notin deleted:
             if latest_oid(objectMap[path]) != workOid:
@@ -229,7 +231,7 @@ proc show_status*() =
     echo "Untracked:"
     echo_plain(untracked)
 
-proc rfc3339_utc_now(): string =
+proc rfc3339_utc_now*(): string =
     now().utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'")
 
 proc copy_snapshot(source: Table[string, seq[string]]): Table[string, seq[string]] =
@@ -254,6 +256,8 @@ proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[s
         elif entry.action == actionAdd:
             var history = if snapshot.hasKey(path): snapshot[path] else: @[]
             let wasAbsent = not snapshot.hasKey(path)
+            if wasAbsent and objectMap.hasKey(path) and objectMap[path].len > 0:
+                history = objectMap[path]
             if history.len == 0 or history[^1] != entry.oid:
                 history.add(entry.oid)
                 snapshot[path] = history
@@ -263,7 +267,7 @@ proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[s
                 changes[path] = @[entry.oid]
             if not objectMap.hasKey(path):
                 objectMap[path] = @[entry.oid]
-            elif objectMap[path][^1] != entry.oid:
+            elif objectMap[path].len == 0 or objectMap[path][^1] != entry.oid:
                 objectMap[path].add(entry.oid)
 
     if parents.len >= 2:
@@ -293,6 +297,6 @@ proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[s
         changes: changes,
         parents: parents)
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
-    point_branch(read_head(repo), oid, repo)
+    update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     oid

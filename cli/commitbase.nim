@@ -1,4 +1,4 @@
-import std/[os, strutils, tables]
+import std/[algorithm, os, strutils, tables]
 
 import jsony
 
@@ -13,13 +13,35 @@ proc read_tree_commit(repo: string, commitContent: Table[string, seq[string]]) =
             continue
         base.write_worktree_file(repo, key, data.get_object(history[^1], repo))
 
-proc looks_like_oid(value: string): bool =
-    if value.len != 64:
+proc is_hex_prefix(value: string): bool =
+    if value.len < 8 or value.len >= 64:
         return false
     for c in value:
         if c notin {'0' .. '9', 'a' .. 'f'}:
             return false
     true
+
+proc find_commits_by_prefix(prefix, repoDir: string): seq[string] =
+    result = @[]
+    let commitsDir = resolve_repo_dir(repoDir) / "commits"
+    if not dirExists(commitsDir):
+        return
+    let bucket = prefix[0 .. 1]
+    let shardDir = commitsDir / bucket
+    if dirExists(shardDir):
+        for kind, path in walkDir(shardDir):
+            if kind != pcFile:
+                continue
+            let oid = bucket & extractFilename(path)
+            if is_oid_hex(oid) and oid.startsWith(prefix) and oid notin result:
+                result.add(oid)
+    for kind, path in walkDir(commitsDir):
+        if kind != pcFile:
+            continue
+        let oid = extractFilename(path)
+        if is_oid_hex(oid) and oid.startsWith(prefix) and oid notin result:
+            result.add(oid)
+    result.sort()
 
 proc unresolved_conflicts(repo: string): bool =
     let index = return_index_as_table(repo)
@@ -63,22 +85,37 @@ proc open_repo*(): string =
         echo "not a Forrest repository"
         quit(QuitFailure)
 
-proc resolve_commit_ref*(name, repoDir: string): tuple[oid: string, error: string] =
-    ## Resolves `HEAD`, a branch name, or a full OID. Empty `name` means `HEAD`.
+proc resolve_ref_or_oid*(name, repoDir: string): tuple[oid: string, error: string] =
+    ## Resolves `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix.
+    ## Empty `name` means `HEAD`.
     let wanted = name.strip()
-    let branches = return_branches_as_table(repoDir)
     if wanted.len == 0 or wanted == "HEAD":
         let oid = current_commit_oid(repoDir)
         if oid.len == 0:
             return ("", "no commits")
         return (oid, "")
+    let branches = return_branches_as_table(repoDir)
     if branches.hasKey(wanted):
         if branches[wanted].len == 0:
             return ("", "no commits")
         return (branches[wanted], "")
-    if looks_like_oid(wanted):
+    let tags = return_tags_as_table(repoDir)
+    if tags.hasKey(wanted):
+        if tags[wanted].oid.len == 0:
+            return ("", "no commits")
+        return (tags[wanted].oid, "")
+    if is_oid_hex(wanted):
         return (wanted, "")
+    if is_hex_prefix(wanted):
+        let matches = find_commits_by_prefix(wanted, repoDir)
+        if matches.len == 1:
+            return (matches[0], "")
+        if matches.len > 1:
+            return ("", "ambiguous oid prefix: " & wanted)
     ("", "ref not found: " & wanted)
+
+proc resolve_commit_ref*(name, repoDir: string): tuple[oid: string, error: string] =
+    resolve_ref_or_oid(name, repoDir)
 
 proc load_commit*(oid, repoDir: string): tuple[commit: COMMIT, error: string] =
     try:
@@ -87,13 +124,31 @@ proc load_commit*(oid, repoDir: string): tuple[commit: COMMIT, error: string] =
         (COMMIT(), "commit not found: " & oid)
 
 proc load_ref*(name, repoDir: string): tuple[oid: string, commit: COMMIT, error: string] =
-    let resolved = resolve_commit_ref(name, repoDir)
+    let resolved = resolve_ref_or_oid(name, repoDir)
     if resolved.error.len > 0:
         return ("", COMMIT(), resolved.error)
     let loaded = load_commit(resolved.oid, repoDir)
     if loaded.error.len > 0:
         return (resolved.oid, COMMIT(), loaded.error)
     (resolved.oid, loaded.commit, "")
+
+proc ancestors*(repo, oid: string): seq[string] =
+    result = @[]
+    var pending = @[oid]
+    while pending.len > 0:
+        let current = pending.pop()
+        if current.len == 0 or current in result:
+            continue
+        result.add(current)
+        for parent in get_commit(current, repo).parents:
+            pending.add(parent)
+
+proc is_ancestor*(repo, older, newer: string): bool =
+    if older.len == 0:
+        return true
+    if newer.len == 0:
+        return false
+    older in ancestors(repo, newer)
 
 proc commit*(message: string, repoDir: string = ""): string =
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
@@ -106,11 +161,14 @@ proc commit*(message: string, repoDir: string = ""): string =
     if headOid.len > 0:
         baseSnapshot = get_commit(headOid, repo).commitContent
     let oid = stage.commit_staged(message, parents_for_next_commit(repo), baseSnapshot, repo)
-    if looks_like_oid(oid):
+    if is_oid_hex(oid):
         clear_merge_state(repo)
     oid
 
 proc checkout_commit*(oid: string, repoDir: string = "") =
-    let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
-    let objectMapAtTimeOfCommit = get_commit(oid, repo)
-    read_tree_commit(repo, objectMapAtTimeOfCommit.commitContent)
+    let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: open_repo()
+    let loaded = load_ref(oid, repo)
+    if loaded.error.len > 0:
+        echo loaded.error
+        quit(QuitFailure)
+    read_tree_commit(repo, loaded.commit.commitContent)

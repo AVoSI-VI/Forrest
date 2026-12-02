@@ -1,6 +1,7 @@
 import std/[os, sets, strutils, tables]
 
 import serializeinteractions
+import ../TYPEDEFS/indexObj
 
 type
     Rule = object
@@ -118,9 +119,19 @@ proc load_rules(path: string): seq[Rule] =
 proc load_clearing*(repoDir: string): ClearingMatcher =
     ## One matcher for one repository. No process-wide cache, so callers stay thread-safe.
     result.tracked = initHashSet[string]()
+    let deleted = return_deleted(repoDir)
+    let index = return_index_as_table(repoDir)
     for key in return_forrest_as_table(repoDir).keys():
+        if key in deleted:
+            continue
+        if index.hasKey(key) and index[key].action == actionDelete:
+            continue
         result.tracked.incl(key)
         result.tracked.incl(strip_dot_slash(key))
+    for key, entry in index.pairs:
+        if entry.action == actionAdd:
+            result.tracked.incl(key)
+            result.tracked.incl(strip_dot_slash(key))
     result.rules = load_rules(parentDir(repoDir) / ".clearing")
 
 proc class_matches(pat: string, start: int, ch: char): tuple[parsed: bool, matched: bool, next: int] =

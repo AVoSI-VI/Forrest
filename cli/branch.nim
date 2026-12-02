@@ -3,10 +3,9 @@ import std/[algorithm, os, tables]
 import data, base, commitbase
 import ../lib/[filehasher, repopath, serializeinteractions]
 
-proc require_repo(): string =
-    result = find_repo_dir()
-    if result.len == 0:
-        echo "not a Forrest repository"
+proc fail(message: string) =
+    echo message
+    quit(QuitFailure)
 
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
@@ -56,51 +55,139 @@ proc switch_to_commit*(oid, previousOid: string, repoDir: string = "") =
     serialize_and_write_deleted(deleted_for_snapshot(repo, target), repo)
 
 proc list_branches*() =
-    let repo = require_repo()
-    if repo.len == 0:
-        quit(QuitFailure)
+    let repo = open_repo()
+    let detached = is_detached_head(repo)
     let current = read_head(repo)
+    if detached:
+        echo "* (HEAD detached at " & current[0 .. 7] & ")"
     var names: seq[string] = @[]
     for name in return_branches_as_table(repo).keys():
         names.add(name)
-    if current notin names:
+    if (not detached) and current notin names:
         names.add(current)
     names.sort()
     for name in names:
-        if name == current:
+        if (not detached) and name == current:
             echo "* " & name
         else:
             echo "  " & name
 
-proc checkout_branch*(tag: string, create: bool = false) =
-    let repo = require_repo()
-    if repo.len == 0:
-        quit(QuitFailure)
+proc delete_branch*(name: string, force: bool = false, repoDir: string = ""): string =
+    let repo = resolve_repo_dir(repoDir)
     var branches = return_branches_as_table(repo)
-    if (not create) and branches.hasKey(tag) and read_head(repo) == tag:
+    if not branches.hasKey(name):
+        return "branch does not exist: " & name
+    if (not is_detached_head(repo)) and read_head(repo) == name:
+        return "cannot delete the current branch: " & name
+    if not force:
+        let targetOid = branches[name]
+        let headOid = current_commit_oid(repo)
+        if targetOid.len > 0 and not commitbase.is_ancestor(repo, targetOid, headOid):
+            return "branch is not fully merged: " & name & " (use --forceDelete to delete anyway)"
+    branches.del(name)
+    serialize_and_write_branch(branches, repo)
+    ""
+
+proc rename_branch*(oldName, newName: string, repoDir: string = ""): string =
+    let repo = resolve_repo_dir(repoDir)
+    if not is_valid_ref_name(newName):
+        return "invalid branch name: " & newName
+    var branches = return_branches_as_table(repo)
+    if not branches.hasKey(oldName):
+        return "branch does not exist: " & oldName
+    if branches.hasKey(newName):
+        return "branch already exists: " & newName
+    let oid = branches[oldName]
+    branches.del(oldName)
+    branches[newName] = oid
+    serialize_and_write_branch(branches, repo)
+    if (not is_detached_head(repo)) and read_head(repo) == oldName:
+        write_head(newName, repo)
+    ""
+
+proc run_branch*(args: seq[string], delete: bool = false, forceDelete: bool = false, move: bool = false) =
+    var modes = 0
+    if delete: inc modes
+    if forceDelete: inc modes
+    if move: inc modes
+    if modes > 1:
+        fail("choose one of --delete, --forceDelete, or --move")
+    let repo = open_repo()
+    if delete or forceDelete:
+        if args.len == 0:
+            fail("requires a branch name")
+        for name in args:
+            let err = delete_branch(name, force = forceDelete, repoDir = repo)
+            if err.len > 0:
+                fail(err)
+            echo "deleted branch " & name
+        return
+    if move:
+        var oldName, newName: string
+        if args.len == 1:
+            if is_detached_head(repo):
+                fail("cannot rename detached HEAD")
+            oldName = read_head(repo)
+            newName = args[0]
+        elif args.len == 2:
+            oldName = args[0]
+            newName = args[1]
+        else:
+            fail("--move requires [old-branch] <new-branch>")
+        let err = rename_branch(oldName, newName, repo)
+        if err.len > 0:
+            fail(err)
+        echo "renamed branch " & oldName & " to " & newName
+        return
+    if args.len == 0:
+        list_branches()
+        return
+    if args.len == 1:
+        let name = args[0]
+        if not is_valid_ref_name(name):
+            fail("invalid branch name: " & name)
+        var branches = return_branches_as_table(repo)
+        if branches.hasKey(name):
+            fail("branch already exists: " & name)
+        branches[name] = current_commit_oid(repo)
+        serialize_and_write_branch(branches, repo)
+        echo "created branch " & name
+        return
+    fail("too many arguments")
+
+proc checkout_branch*(tag: string, create: bool = false) =
+    let repo = open_repo()
+    var branches = return_branches_as_table(repo)
+    if (not create) and (not is_detached_head(repo)) and branches.hasKey(tag) and read_head(repo) == tag:
         echo "already on " & tag
         return
     let blocked = worktree_block(repo)
     if blocked.len > 0:
-        echo blocked
-        return
+        fail(blocked)
     if create:
+        if not is_valid_ref_name(tag):
+            fail("invalid branch name: " & tag)
         if branches.hasKey(tag):
-            echo "branch already exists: " & tag
-            return
+            fail("branch already exists: " & tag)
         branches[tag] = current_commit_oid(repo)
         serialize_and_write_branch(branches, repo)
         write_head(tag, repo)
         echo "switched to new branch " & tag
         return
-    if not branches.hasKey(tag):
-        echo "branch does not exist: " & tag
-        return
-    let previous = current_commit_oid(repo)
-    let target = branches[tag]
-    write_head(tag, repo)
-    if target.len == 0:
+    if branches.hasKey(tag):
+        let previous = current_commit_oid(repo)
+        let target = branches[tag]
+        write_head(tag, repo)
+        if target.len == 0:
+            echo "switched to " & tag
+            return
+        switch_to_commit(target, previous, repo)
         echo "switched to " & tag
         return
-    switch_to_commit(target, previous, repo)
-    echo "switched to " & tag
+    let loaded = commitbase.load_ref(tag, repo)
+    if loaded.error.len > 0:
+        fail(loaded.error)
+    let previous = current_commit_oid(repo)
+    switch_to_commit(loaded.oid, previous, repo)
+    write_head(loaded.oid, repo)
+    echo "HEAD is now at " & loaded.oid[0 .. 7] & " (" & tag & ")"
