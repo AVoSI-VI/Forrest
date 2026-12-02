@@ -48,6 +48,20 @@ proc effective_value*(key: string, repoDir: string = "", globalOnly: bool = fals
         return glob.values[key]
     default_config_value(key)
 
+proc author_name*(repoDir: string): string =
+    ## `FORREST_AUTHOR_NAME` when set, otherwise `user.name`.
+    let override = getEnv("FORREST_AUTHOR_NAME")
+    if override.len > 0:
+        return override
+    effective_value(configUserName, repoDir)
+
+proc author_email*(repoDir: string): string =
+    ## `FORREST_AUTHOR_EMAIL` when set, otherwise `user.email`.
+    let override = getEnv("FORREST_AUTHOR_EMAIL")
+    if override.len > 0:
+        return override
+    effective_value(configUserEmail, repoDir)
+
 proc compression_enabled*(repoDir: string = ""): bool =
     let dir = if repoDir.len > 0: repoDir else: find_repo_dir()
     compression_from_value(effective_value(configCompress, dir, globalOnly = false))

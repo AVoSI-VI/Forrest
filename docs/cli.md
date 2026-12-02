@@ -26,8 +26,10 @@ Two binaries share this command list:
 | `add` | paths | Stages files or directories. A missing tracked file is staged for deletion. `.` stages the worktree. A path matching `.clearing` is not staged. |
 | `unstage` | paths | Removes paths from the index. `.` clears the index. A directory removes staged paths under it. Does not change the worktree. |
 | `status` | | Prints `Staged:` (`new`, `modified`, `deleted`), `Unstaged:` (`modified`, `deleted`), and `Untracked:`. |
-| `commit` | `--message` | Writes a commit from the index. Prints the commit OID. An empty index prints `nothing to commit` and does not write a commit. Outside a repo, prints `not a Forrest repository`. |
-| `log` | `--oid` | Prints that commit's change map, message, and parents. |
+| `commit` | `--message` | Writes a commit from the index. Stores `authorName`, `authorEmail`, and `timestamp` (RFC 3339 UTC). The author is `FORREST_AUTHOR_NAME` / `FORREST_AUTHOR_EMAIL` when set, otherwise `user.name` / `user.email`. Prints the commit OID. An empty index prints `nothing to commit` and does not write a commit. Outside a repo, prints `not a Forrest repository`. |
+| `log` | `--oid`, `--limit`, `--oneline`, `--stat`, `--path` | Walks commits reachable from `--oid` (default `HEAD`). A commit is printed only after every descendant in that walk, and the newest timestamp is chosen when several commits are ready. Prints the OID, author, date, parents, and message. `--oneline` prints an 8-character OID and the subject. `--stat` adds a diffstat against the first parent. `--path` keeps commits whose changes include that path. `--limit N` stops after N printed commits. An unknown ref prints `ref not found:` and exits 1. No commits prints `no commits`. |
+| `diff` | `--staged`, `--from`, `--to`, paths | Unified diff. With no flags, compares the worktree to the index. `--staged` compares the index to `HEAD`. `--from` and `--to` compare two commits (`HEAD`, a branch name, or a full OID). `--from` alone compares that commit to the worktree. `--to` alone compares `HEAD` to that commit. Paths limit the files. A NUL in the first 8000 bytes prints `Binary files`. A missing side prints `new file` or `deleted file`. `--staged` with `--from` or `--to` exits 1. |
+| `show` | `--oid` | Prints one commit (default `HEAD`) and the unified diff against its first parent. Accepts `HEAD`, a branch name, or a full OID. The diff is the same format as `diff`. |
 | `branch` | | Lists branches. The current branch is prefixed with `* `. |
 | `checkout` | `--tag`, `--create` | Switches to `--tag`. `--create` creates the branch at the current commit. Refuses when the index is non-empty or the worktree does not match `HEAD`. |
 | `merge` | `--tag` | Merges `--tag` into the current branch. A fast-forward moves the branch pointer and prints `fast-forward`. Other merges stage the result and print `merge staged; commit to finish`, or write conflict markers and print `conflicts:`. |
@@ -51,7 +53,7 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | --- | --- |
 | `.Forrest/objects/<aa>/<rest>` | new blob. `FRZ1` plus zlib when `storage.compress` is true (the default); raw bytes when it is false |
 | `.Forrest/objects/<oid>` | legacy uncompressed blob, still read when the sharded file is absent |
-| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `commitContent`, `changes`, `parents` |
+| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `authorName`, `authorEmail`, `timestamp` (RFC 3339 UTC), `commitContent`, `changes`, `parents`. Older objects may omit the author fields or be a JSON array without `parents`; those load with empty author, email, timestamp, and parents |
 | `.Forrest/commits/<oid>` | legacy uncompressed commit |
 | `.Forrest/branches/branches.json` | branch name to commit OID. The initial branch comes from `core.defaultBranch` and starts empty |
 | `.Forrest/HEAD` | current branch name |

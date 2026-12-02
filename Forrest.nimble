@@ -22,3 +22,4 @@ task test, "Build both binaries and run the CLI test suites":
   exec "nim c --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim"
   exec "nim c -r --hints:off tests/test_all.nim"
   exec "nim c -r --hints:off tests/test_storage_config.nim"
+  exec "nim c -r --hints:off tests/test_diff_log.nim"

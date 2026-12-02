@@ -19,3 +19,4 @@ forrest-data/
 tests/test_all
 tests/test_package
 tests/test_storage_config
+tests/test_diff_log

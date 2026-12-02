@@ -1,8 +1,8 @@
-import std/[algorithm, os, tables]
+import std/[algorithm, os, tables, times]
 
 import jsony
 
-import data
+import data, configcmd
 import ../lib/[clearing, filehasher, repopath, serializeinteractions]
 import ../TYPEDEFS/[indexObj, commitObj]
 
@@ -229,6 +229,9 @@ proc show_status*() =
     echo "Untracked:"
     echo_plain(untracked)
 
+proc rfc3339_utc_now(): string =
+    now().utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'")
+
 proc copy_snapshot(source: Table[string, seq[string]]): Table[string, seq[string]] =
     result = initTable[string, seq[string]]()
     for path, history in source.pairs:
@@ -281,7 +284,14 @@ proc commit_staged*(message: string, parents: seq[string], baseSnapshot: Table[s
 
     serialize_and_write_forrest(objectMap, repo)
     serialize_and_write_deleted(deleted, repo)
-    let commitRecord = COMMIT(commitMessage: message, commitContent: snapshot, changes: changes, parents: parents)
+    let commitRecord = COMMIT(
+        commitMessage: message,
+        authorName: author_name(repo),
+        authorEmail: author_email(repo),
+        timestamp: rfc3339_utc_now(),
+        commitContent: snapshot,
+        changes: changes,
+        parents: parents)
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
     point_branch(read_head(repo), oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)

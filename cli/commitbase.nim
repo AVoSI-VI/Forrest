@@ -40,11 +40,60 @@ proc parents_for_next_commit(repo: string): seq[string] =
         result.add(headOid)
 
 proc get_commit*(oid: string, repoDir: string = ""): COMMIT =
+    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, and
+    ## `parents` stay empty so commits written before those fields existed still load.
     let raw = data.get_commit_objects(oid, repoDir).strip()
-    if raw.len > 0 and raw[0] == '[':
+    if raw.len == 0:
+        raise newException(ValueError, "commit not found: " & oid)
+    if raw[0] == '[':
         let old = raw.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
-        return COMMIT(commitMessage: old.commitMessage, commitContent: old.commitContent, changes: old.changes, parents: @[])
+        return COMMIT(
+            commitMessage: old.commitMessage,
+            authorName: "",
+            authorEmail: "",
+            timestamp: "",
+            commitContent: old.commitContent,
+            changes: old.changes,
+            parents: @[])
     raw.fromJson(COMMIT)
+
+proc open_repo*(): string =
+    result = find_repo_dir()
+    if result.len == 0:
+        echo "not a Forrest repository"
+        quit(QuitFailure)
+
+proc resolve_commit_ref*(name, repoDir: string): tuple[oid: string, error: string] =
+    ## Resolves `HEAD`, a branch name, or a full OID. Empty `name` means `HEAD`.
+    let wanted = name.strip()
+    let branches = return_branches_as_table(repoDir)
+    if wanted.len == 0 or wanted == "HEAD":
+        let oid = current_commit_oid(repoDir)
+        if oid.len == 0:
+            return ("", "no commits")
+        return (oid, "")
+    if branches.hasKey(wanted):
+        if branches[wanted].len == 0:
+            return ("", "no commits")
+        return (branches[wanted], "")
+    if looks_like_oid(wanted):
+        return (wanted, "")
+    ("", "ref not found: " & wanted)
+
+proc load_commit*(oid, repoDir: string): tuple[commit: COMMIT, error: string] =
+    try:
+        (get_commit(oid, repoDir), "")
+    except CatchableError:
+        (COMMIT(), "commit not found: " & oid)
+
+proc load_ref*(name, repoDir: string): tuple[oid: string, commit: COMMIT, error: string] =
+    let resolved = resolve_commit_ref(name, repoDir)
+    if resolved.error.len > 0:
+        return ("", COMMIT(), resolved.error)
+    let loaded = load_commit(resolved.oid, repoDir)
+    if loaded.error.len > 0:
+        return (resolved.oid, COMMIT(), loaded.error)
+    (resolved.oid, loaded.commit, "")
 
 proc commit*(message: string, repoDir: string = ""): string =
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()

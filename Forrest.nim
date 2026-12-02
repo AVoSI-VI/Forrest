@@ -3,7 +3,7 @@
 
 import std/tables
 
-import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd]
+import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd]
 
 when defined(forrestWeb):
   import server/stub_serve
@@ -59,25 +59,27 @@ proc commit(message: string)=
     ## writes a commit from the staged index with a provided message
     echo commitbase.commit(message)
 
-proc log(oid: string)=
-    ## writes to the console the changes made in a provided commit along with the commit message
-    let commit = commitbase.get_commit(oid)
-    echo "Changes:"
-    for path, oids in commit.changes.pairs:
-        if oids.len == 0:
-            echo path & ": deleted"
-        else:
-            echo path & ": " & $oids
-    echo ""
-    echo "Commit Message:"
-    echo commit.commitMessage
-    echo ""
-    echo "Parents:"
-    if commit.parents.len == 0:
-        echo "(none)"
-    else:
-        for parent in commit.parents:
-            echo parent
+proc log(oid: string = "", limit: int = 0, oneline: bool = false, stat: bool = false, path: string = "")=
+    ## walks commits from a ref or OID, printing children before their parents
+    ##
+    ## --oid defaults to HEAD. --oneline prints a short OID and the subject.
+    ##
+    ## --stat adds a diffstat against the first parent. --path keeps commits that change that path
+    logcmd.run_log(oid, limit, oneline, stat, path)
+
+proc show(oid: string = "")=
+    ## prints one commit and the unified diff against its first parent
+    ##
+    ## defaults to HEAD. accepts HEAD, a branch name, or a full OID
+    logcmd.run_show(oid)
+
+proc diff(paths: seq[string], staged: bool = false, `from`: string = "", to: string = "")=
+    ## prints a unified diff
+    ##
+    ## with no flags, compares the worktree to the index
+    ##
+    ## --staged compares the index to HEAD. --from and --to compare two commits
+    diffcmd.run_diff(paths, staged, `from`, to)
 
 proc checkout(tag: string, create: bool = false)=
     ## switches to a branch
@@ -168,7 +170,18 @@ when isMainModule:
       [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
       [Forrest.write_tree],
       [Forrest.read_tree],
-      [Forrest.log, help={"oid": "requires an oid of the commit to print out the log"}],
+      [Forrest.log, help={
+        "oid": "commit, branch, or HEAD; defaults to HEAD",
+        "limit": "stop after this many commits; 0 walks the whole history",
+        "oneline": "print a short OID and the subject",
+        "stat": "print a diffstat against the first parent",
+        "path": "only commits that change this path"}],
+      [Forrest.show, help={"oid": "commit, branch, or HEAD; defaults to HEAD"}],
+      [Forrest.diff, help={
+        "paths": "optional paths to limit the diff",
+        "staged": "compare the index to HEAD",
+        "from": "start commit, branch, or HEAD",
+        "to": "end commit, branch, or HEAD"}],
       [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
       [Forrest.list_branches, cmdName="branch"],
       [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],
@@ -198,7 +211,18 @@ when isMainModule:
       [Forrest.cat_file, help={"oid": "requires the oid of the file"}],
       [Forrest.write_tree],
       [Forrest.read_tree],
-      [Forrest.log, help={"oid": "requires an oid of the commit to print out the log"}],
+      [Forrest.log, help={
+        "oid": "commit, branch, or HEAD; defaults to HEAD",
+        "limit": "stop after this many commits; 0 walks the whole history",
+        "oneline": "print a short OID and the subject",
+        "stat": "print a diffstat against the first parent",
+        "path": "only commits that change this path"}],
+      [Forrest.show, help={"oid": "commit, branch, or HEAD; defaults to HEAD"}],
+      [Forrest.diff, help={
+        "paths": "optional paths to limit the diff",
+        "staged": "compare the index to HEAD",
+        "from": "start commit, branch, or HEAD",
+        "to": "end commit, branch, or HEAD"}],
       [Forrest.checkout, help={"tag": "required tagged name of branch to checkout", "create":"add this switch to your command to create a branch with the passed in tag name"}],
       [Forrest.list_branches, cmdName="branch"],
       [Forrest.merge_branch, cmdName="merge", help={"tag": "branch to merge into the current branch"}],

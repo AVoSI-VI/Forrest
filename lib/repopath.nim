@@ -117,6 +117,26 @@ proc worktree_file*(worktree, key: string): string =
             return ""
         result = result / part
 
+proc user_path_key*(raw, worktree: string): tuple[key, error: string] =
+    ## Maps one CLI path to a repo key. An empty raw path is no filter.
+    if raw.len == 0:
+        return ("", "")
+    let classed = classify_repo_path(raw, worktree)
+    if classed.kind == pathInvalid:
+        return ("", "path is invalid: " & raw)
+    if classed.kind == pathOutside:
+        return ("", "path is outside the repository: " & raw)
+    (classed.key, "")
+
+proc user_path_keys*(raws: seq[string], worktree: string): tuple[keys: seq[string], error: string] =
+    result.keys = @[]
+    for raw in raws:
+        let one = user_path_key(raw, worktree)
+        if one.error.len > 0:
+            return (@[], one.error)
+        if one.key.len > 0:
+            result.keys.add(one.key)
+
 proc path_is_under*(dir, path: string): bool =
     if dir == "." or dir == "./":
         return true
