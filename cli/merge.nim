@@ -13,26 +13,8 @@ proc fs(repo, key: string): string =
     let native = worktree_file(worktree_root(repo), key)
     native
 
-proc ancestors(repo, oid: string): seq[string] =
-    result = @[]
-    var pending = @[oid]
-    while pending.len > 0:
-        let current = pending.pop()
-        if current.len == 0 or current in result:
-            continue
-        result.add(current)
-        for parent in commitbase.get_commit(current, repo).parents:
-            pending.add(parent)
-
-proc is_ancestor(repo, older, newer: string): bool =
-    if older.len == 0:
-        return true
-    if newer.len == 0:
-        return false
-    older in ancestors(repo, newer)
-
 proc merge_base(repo, ours, theirs: string): string =
-    let oursAncestors = ancestors(repo, ours)
+    let oursAncestors = commitbase.ancestors(repo, ours)
     var pending = @[theirs]
     var seen: seq[string] = @[]
     while pending.len > 0:
@@ -99,12 +81,12 @@ proc merge_branch*(tag: string) =
         echo blocked
         return
     let ourOid = current_commit_oid(repo)
-    if is_ancestor(repo, theirOid, ourOid):
+    if commitbase.is_ancestor(repo, theirOid, ourOid):
         echo "already up to date"
         return
-    if is_ancestor(repo, ourOid, theirOid):
+    if commitbase.is_ancestor(repo, ourOid, theirOid):
         branch.switch_to_commit(theirOid, ourOid, repo)
-        point_branch(read_head(repo), theirOid, repo)
+        update_head_oid(theirOid, repo)
         echo "fast-forward"
         return
     let baseOid = merge_base(repo, ourOid, theirOid)

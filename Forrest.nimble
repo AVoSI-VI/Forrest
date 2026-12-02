@@ -23,3 +23,4 @@ task test, "Build both binaries and run the CLI test suites":
   exec "nim c -r --hints:off tests/test_all.nim"
   exec "nim c -r --hints:off tests/test_storage_config.nim"
   exec "nim c -r --hints:off tests/test_diff_log.nim"
+  exec "nim c -r --hints:off tests/test_refs_worktree.nim"

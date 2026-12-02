@@ -84,8 +84,22 @@ proc init_bare_or_work_repo*(repoDir: string, bare: bool = false) =
     createDir(repoDir / "serialized")
     createDir(repoDir / "commits")
     createDir(repoDir / "branches")
+    createDir(repoDir / "tags")
     if bare:
         writeFile(repoDir / "bare", "\n")
+
+proc is_valid_ref_name*(name: string): bool =
+    ## Rejects empty names, whitespace, control characters, path traversal, and `HEAD`.
+    if name.len == 0 or name == "HEAD":
+        return false
+    if name[0] in {'-', '/', '.'} or name[^1] in {'/', '.'}:
+        return false
+    if ".." in name or "//" in name or "\\" in name or "@{" in name:
+        return false
+    for ch in name:
+        if ord(ch) <= 32 or ord(ch) == 127 or ch in {'~', '^', ':', '?', '*', '['}:
+            return false
+    true
 
 proc is_bare_repo*(repoDir: string): bool =
     fileExists(resolve_repo_dir(repoDir) / "bare")

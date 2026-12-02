@@ -1,8 +1,8 @@
 import std/[algorithm, sets, strutils, tables]
 
 import diffcmd, commitbase
-import ../lib/repopath
-import ../TYPEDEFS/commitObj
+import ../lib/[repopath, serializeinteractions]
+import ../TYPEDEFS/[commitObj, tagObj]
 
 type
     WalkNode = object
@@ -157,11 +157,22 @@ proc run_log*(oid: string, limit: int, oneline, stat: bool, path: string) =
                 stdout.write(rendered.stat)
                 stdout.write("\n")
 
+proc format_tag_header(name: string, tag: TagObj): string =
+    result = "tag " & name & "\n"
+    result.add("Tagger: " & tag.tagger & "\n")
+    result.add("Date:   " & tag.timestamp & "\n\n")
+    result.add(format_message(tag.message))
+
 proc run_show*(oid: string) =
     let repo = open_repo()
     let loaded = load_ref(oid, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
+    let trimmed = oid.strip()
+    if trimmed.len > 0:
+        let tags = return_tags_as_table(repo)
+        if tags.hasKey(trimmed) and tags[trimmed].annotated:
+            stdout.write(format_tag_header(trimmed, tags[trimmed]))
     stdout.write(format_header(loaded.oid, loaded.commit))
     let rendered = render_commit(repo, loaded.commit, @[])
     if rendered.body.len > 0:

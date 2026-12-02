@@ -2,7 +2,7 @@ import std/[os, strutils, tables]
 
 import jsony
 
-import ../TYPEDEFS/indexObj
+import ../TYPEDEFS/[indexObj, tagObj]
 import repopath
 
 proc repo_file(repoDir, tail: string): string =
@@ -64,6 +64,20 @@ proc return_branches_as_table*(repoDir: string = ""): Table[string, string] =
 proc serialize_and_write_branch*(branchMap: Table[string, string], repoDir: string = "") =
     write_json(repo_file(repoDir, "branches" / "branches.json"), branchMap, "branches.json file")
 
+proc return_tags_as_table*(repoDir: string = ""): Table[string, TagObj] =
+    read_json_table(repo_file(repoDir, "tags" / "tags.json"), initTable[string, TagObj]())
+
+proc serialize_and_write_tags*(tagMap: Table[string, TagObj], repoDir: string = "") =
+    write_json(repo_file(repoDir, "tags" / "tags.json"), tagMap, "tags.json file")
+
+proc is_oid_hex*(value: string): bool =
+    if value.len != 64:
+        return false
+    for c in value:
+        if c notin {'0' .. '9', 'a' .. 'f'}:
+            return false
+    true
+
 proc read_head*(repoDir: string = ""): string =
     let path = repo_file(repoDir, "HEAD")
     if fileExists(path):
@@ -74,6 +88,12 @@ proc read_head*(repoDir: string = ""): string =
 
 proc write_head*(name: string, repoDir: string = "") =
     writeFile(repo_file(repoDir, "HEAD"), name & "\n")
+
+proc is_detached_head*(repoDir: string = ""): bool =
+    let dir = resolve_repo_dir(repoDir)
+    let branches = return_branches_as_table(dir)
+    let name = read_head(dir)
+    (not branches.hasKey(name)) and is_oid_hex(name)
 
 proc ensure_head_and_main*(repoDir: string = "", branchName: string = "main") =
     let dir = resolve_repo_dir(repoDir)
@@ -90,6 +110,8 @@ proc current_commit_oid*(repoDir: string = ""): string =
     let name = read_head(dir)
     if branches.hasKey(name):
         return branches[name]
+    if is_oid_hex(name):
+        return name
     ""
 
 proc point_branch*(name, oid: string, repoDir: string = "") =
@@ -97,6 +119,14 @@ proc point_branch*(name, oid: string, repoDir: string = "") =
     var branches = return_branches_as_table(dir)
     branches[name] = oid
     serialize_and_write_branch(branches, dir)
+
+proc update_head_oid*(oid: string, repoDir: string = "") =
+    ## Advances the current branch pointer, or updates detached HEAD directly.
+    let dir = resolve_repo_dir(repoDir)
+    if is_detached_head(dir):
+        write_head(oid, dir)
+    else:
+        point_branch(read_head(dir), oid, dir)
 
 proc read_merge_head*(repoDir: string = ""): string =
     let path = repo_file(repoDir, "MERGE_HEAD")
