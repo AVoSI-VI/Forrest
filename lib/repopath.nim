@@ -227,6 +227,27 @@ type
         path*: string
         isDir*: bool
 
+proc remove_empty_parents*(worktree, filePath: string) =
+    ## Removes empty parent directories of `filePath` strictly inside `worktree`.
+    let root = canonical_path(worktree)
+    var dir = parentDir(canonical_path(filePath))
+    while dir.len > 0 and dir != root and isRelativeTo(dir, root):
+        if not dirExists(dir):
+            break
+        var hasEntry = false
+        for kind, path in walkDir(dir):
+            discard kind
+            discard path
+            hasEntry = true
+            break
+        if hasEntry:
+            break
+        try:
+            removeDir(dir)
+        except CatchableError:
+            break
+        dir = parentDir(dir)
+
 proc walk_worktree*(root: string): tuple[files, dirs: seq[string]] =
     ## Files and directories under `root`, not descending into `.Forrest` or `.git`.
     var pending = @[root]

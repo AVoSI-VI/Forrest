@@ -3,7 +3,7 @@
 
 import std/tables
 
-import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops]
+import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops, reflog, undo, stash]
 
 when defined(forrestWeb):
   import server/stub_serve
@@ -55,9 +55,44 @@ proc status()=
     ## shows staged, unstaged, and untracked paths
     stage.show_status()
 
-proc commit(message: string)=
+proc commit(message: string = "", amend: bool = false)=
     ## writes a commit from the staged index with a provided message
-    echo commitbase.commit(message)
+    ##
+    ## pass --amend to replace the tip commit (reusing its message when -m is omitted)
+    let res = commitbase.commit(message, amend)
+    echo res
+    if res in ["nothing to amend", "commit requires --message"]:
+        quit(QuitFailure)
+
+proc reflog_cmd(limit: int = 0)=
+    ## prints local HEAD and branch pointer movement history
+    ##
+    ## --limit N stops after N most recent entries (0 prints all)
+    reflog.run_reflog(limit)
+
+proc restore(paths: seq[string], staged: bool = false, worktree: bool = false, source: string = "")=
+    ## restores worktree files and/or staged index entries per path
+    ##
+    ## defaults to restoring the worktree; --staged restores the index; --source picks a ref/OID
+    undo.run_restore(paths, staged, worktree, source)
+
+proc reset(args: seq[string], soft: bool = false, mixed: bool = false, hard: bool = false)=
+    ## moves HEAD (and current branch) to a ref or OID
+    ##
+    ## defaults to --mixed; --soft keeps staged changes; --hard resets index and worktree
+    undo.run_reset(args, soft, mixed, hard)
+
+proc revert(args: seq[string], noCommit: bool = false)=
+    ## creates a new commit reversing the changes of the target commit
+    ##
+    ## writes conflict markers and stops when the inverse change conflicts with HEAD
+    undo.run_revert(args, noCommit)
+
+proc stash_cmd(args: seq[string], message: string = "", includeUntracked: bool = false)=
+    ## saves and restores dirty worktree and index state (push, list, apply, pop, drop)
+    ##
+    ## pass --includeUntracked (-u) with push to include untracked files
+    stash.run_stash(args, message, includeUntracked)
 
 proc log(oid: string = "", limit: int = 0, oneline: bool = false, stat: bool = false, path: string = "")=
     ## walks commits from a ref or OID, printing children before their parents
@@ -252,7 +287,33 @@ when isMainModule:
           "dirs": "also remove untracked directories",
           "ignored": "also remove paths ignored by .clearing"}],
       [Forrest.status],
-      [Forrest.commit, help={"message": "requires a commit message"}],
+      [Forrest.commit, help={
+        "message": "commit message (optional when --amend reuses the previous message)",
+        "amend": "replace the tip commit while keeping its parents"}],
+      [Forrest.reflog_cmd, cmdName="reflog", help={"limit": "stop after this many entries; 0 prints all"}],
+      [Forrest.restore,
+        short={"staged": 'S', "worktree": 'W', "source": 's'},
+        help={
+          "paths": "files or directories to restore",
+          "staged": "restore the index instead of the worktree",
+          "worktree": "restore the worktree (default when --staged is omitted)",
+          "source": "ref or OID to restore from"}],
+      [Forrest.reset, help={
+        "args": "optional target ref or OID (defaults to HEAD)",
+        "soft": "move HEAD only and preserve staged changes",
+        "mixed": "move HEAD and clear the index (default)",
+        "hard": "move HEAD, clear the index, and reset tracked files"}],
+      [Forrest.revert,
+        short={"noCommit": 'n'},
+        help={
+          "args": "commit ref or OID to revert",
+          "noCommit": "stage the inverse changes without creating a commit"}],
+      [Forrest.stash_cmd, cmdName="stash",
+        short={"message": 'm', "includeUntracked": 'u'},
+        help={
+          "args": "push (default), list, apply [n], pop [n], or drop [n]",
+          "message": "custom stash message for push",
+          "includeUntracked": "also stash untracked non-ignored files"}],
       [config, help={
         "args": "key, or a key and value with --set",
         "get": "print the effective value of one key",
@@ -326,7 +387,33 @@ when isMainModule:
           "dirs": "also remove untracked directories",
           "ignored": "also remove paths ignored by .clearing"}],
       [Forrest.status],
-      [Forrest.commit, help={"message": "requires a commit message"}],
+      [Forrest.commit, help={
+        "message": "commit message (optional when --amend reuses the previous message)",
+        "amend": "replace the tip commit while keeping its parents"}],
+      [Forrest.reflog_cmd, cmdName="reflog", help={"limit": "stop after this many entries; 0 prints all"}],
+      [Forrest.restore,
+        short={"staged": 'S', "worktree": 'W', "source": 's'},
+        help={
+          "paths": "files or directories to restore",
+          "staged": "restore the index instead of the worktree",
+          "worktree": "restore the worktree (default when --staged is omitted)",
+          "source": "ref or OID to restore from"}],
+      [Forrest.reset, help={
+        "args": "optional target ref or OID (defaults to HEAD)",
+        "soft": "move HEAD only and preserve staged changes",
+        "mixed": "move HEAD and clear the index (default)",
+        "hard": "move HEAD, clear the index, and reset tracked files"}],
+      [Forrest.revert,
+        short={"noCommit": 'n'},
+        help={
+          "args": "commit ref or OID to revert",
+          "noCommit": "stage the inverse changes without creating a commit"}],
+      [Forrest.stash_cmd, cmdName="stash",
+        short={"message": 'm', "includeUntracked": 'u'},
+        help={
+          "args": "push (default), list, apply [n], pop [n], or drop [n]",
+          "message": "custom stash message for push",
+          "includeUntracked": "also stash untracked non-ignored files"}],
       [config, help={
         "args": "key, or a key and value with --set",
         "get": "print the effective value of one key",

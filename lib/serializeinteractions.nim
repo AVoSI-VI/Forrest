@@ -2,7 +2,7 @@ import std/[os, strutils, tables]
 
 import jsony
 
-import ../TYPEDEFS/[indexObj, tagObj]
+import ../TYPEDEFS/[indexObj, stashObj, tagObj]
 import repopath
 
 proc repo_file(repoDir, tail: string): string =
@@ -70,6 +70,12 @@ proc return_tags_as_table*(repoDir: string = ""): Table[string, TagObj] =
 proc serialize_and_write_tags*(tagMap: Table[string, TagObj], repoDir: string = "") =
     write_json(repo_file(repoDir, "tags" / "tags.json"), tagMap, "tags.json file")
 
+proc return_stashes*(repoDir: string = ""): seq[StashObj] =
+    read_json_table(repo_file(repoDir, "stashes" / "stashes.json"), newSeq[StashObj]())
+
+proc serialize_and_write_stashes*(stashes: seq[StashObj], repoDir: string = "") =
+    write_json(repo_file(repoDir, "stashes" / "stashes.json"), stashes, "stashes.json file")
+
 proc is_oid_hex*(value: string): bool =
     if value.len != 64:
         return false
@@ -94,6 +100,12 @@ proc is_detached_head*(repoDir: string = ""): bool =
     let branches = return_branches_as_table(dir)
     let name = read_head(dir)
     (not branches.hasKey(name)) and is_oid_hex(name)
+
+proc current_ref_label*(repoDir: string = ""): string =
+    let dir = resolve_repo_dir(repoDir)
+    if is_detached_head(dir):
+        return "HEAD"
+    read_head(dir)
 
 proc ensure_head_and_main*(repoDir: string = "", branchName: string = "main") =
     let dir = resolve_repo_dir(repoDir)

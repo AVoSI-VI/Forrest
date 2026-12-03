@@ -1,8 +1,6 @@
 import std/[algorithm, os, strutils, tables]
 
-import jsony
-
-import data, base, stage
+import data, base, stage, reflog
 import ../lib/[repopath, serializeinteractions]
 import ../TYPEDEFS/commitObj
 
@@ -62,22 +60,8 @@ proc parents_for_next_commit(repo: string): seq[string] =
         result.add(headOid)
 
 proc get_commit*(oid: string, repoDir: string = ""): COMMIT =
-    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, and
-    ## `parents` stay empty so commits written before those fields existed still load.
-    let raw = data.get_commit_objects(oid, repoDir).strip()
-    if raw.len == 0:
-        raise newException(ValueError, "commit not found: " & oid)
-    if raw[0] == '[':
-        let old = raw.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
-        return COMMIT(
-            commitMessage: old.commitMessage,
-            authorName: "",
-            authorEmail: "",
-            timestamp: "",
-            commitContent: old.commitContent,
-            changes: old.changes,
-            parents: @[])
-    raw.fromJson(COMMIT)
+    ## Loads a commit via `data.load_commit_obj`.
+    data.load_commit_obj(oid, repoDir)
 
 proc open_repo*(): string =
     result = find_repo_dir()
@@ -85,15 +69,14 @@ proc open_repo*(): string =
         echo "not a Forrest repository"
         quit(QuitFailure)
 
-proc resolve_ref_or_oid*(name, repoDir: string): tuple[oid: string, error: string] =
-    ## Resolves `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix.
-    ## Empty `name` means `HEAD`.
-    let wanted = name.strip()
+proc resolve_base_ref(wanted, repoDir: string): tuple[oid: string, error: string] =
     if wanted.len == 0 or wanted == "HEAD":
         let oid = current_commit_oid(repoDir)
         if oid.len == 0:
             return ("", "no commits")
         return (oid, "")
+    if wanted.startsWith("HEAD@{") and wanted.endsWith("}"):
+        return resolve_reflog_index(wanted, repoDir)
     let branches = return_branches_as_table(repoDir)
     if branches.hasKey(wanted):
         if branches[wanted].len == 0:
@@ -113,6 +96,54 @@ proc resolve_ref_or_oid*(name, repoDir: string): tuple[oid: string, error: strin
         if matches.len > 1:
             return ("", "ambiguous oid prefix: " & wanted)
     ("", "ref not found: " & wanted)
+
+proc walk_first_parent(startOid: string, steps: int, repoDir: string): tuple[oid: string, error: string] =
+    var cur = startOid
+    for i in 0 ..< steps:
+        discard i
+        try:
+            let c = get_commit(cur, repoDir)
+            if c.parents.len == 0 or c.parents[0].len == 0:
+                return ("", "parent not found for: " & cur)
+            cur = c.parents[0]
+        except CatchableError:
+            return ("", "commit not found: " & cur)
+    (cur, "")
+
+proc resolve_ref_or_oid*(name, repoDir: string): tuple[oid: string, error: string] =
+    ## Resolves `HEAD`, `HEAD@{n}`, branch/tag names, full OIDs, 8+ char OID prefixes,
+    ## and optional `~N` / `^` first-parent suffixes. Empty `name` means `HEAD`.
+    let wanted = name.strip()
+    if wanted.len == 0:
+        return resolve_base_ref("", repoDir)
+    if '~' in wanted:
+        let idx = wanted.find('~')
+        let baseName = wanted[0 ..< idx]
+        let suffix = wanted[idx + 1 .. ^1]
+        var steps = 1
+        if suffix.len > 0:
+            try:
+                steps = parseInt(suffix)
+            except ValueError:
+                return ("", "ref not found: " & wanted)
+        if steps < 0:
+            return ("", "ref not found: " & wanted)
+        let baseRes = resolve_base_ref(baseName, repoDir)
+        if baseRes.error.len > 0:
+            return baseRes
+        return walk_first_parent(baseRes.oid, steps, repoDir)
+    if wanted.endsWith("^"):
+        var count = 0
+        var endIdx = wanted.len - 1
+        while endIdx >= 0 and wanted[endIdx] == '^':
+            inc count
+            dec endIdx
+        let baseName = if endIdx >= 0: wanted[0 .. endIdx] else: ""
+        let baseRes = resolve_base_ref(baseName, repoDir)
+        if baseRes.error.len > 0:
+            return baseRes
+        return walk_first_parent(baseRes.oid, count, repoDir)
+    resolve_base_ref(wanted, repoDir)
 
 proc resolve_commit_ref*(name, repoDir: string): tuple[oid: string, error: string] =
     resolve_ref_or_oid(name, repoDir)
@@ -150,19 +181,57 @@ proc is_ancestor*(repo, older, newer: string): bool =
         return false
     older in ancestors(repo, newer)
 
-proc commit*(message: string, repoDir: string = ""): string =
+proc snapshot_tips*(snapshot: Table[string, seq[string]]): Table[string, string] =
+    result = initTable[string, string]()
+    for path, history in snapshot.pairs:
+        if history.len > 0:
+            result[path] = history[^1]
+
+proc commit_subject*(message: string): string =
+    let trimmed = message.strip()
+    if trimmed.len == 0:
+        return ""
+    trimmed.splitLines()[0].strip()
+
+proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): string =
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     if repo.len == 0 or not dirExists(repo):
         return "not a Forrest repository"
     if unresolved_conflicts(repo):
         return "resolve merge conflicts and add them before committing"
     let headOid = current_commit_oid(repo)
+    let refLabel = current_ref_label(repo)
+    if amend:
+        if headOid.len == 0:
+            return "nothing to amend"
+        let prev = get_commit(headOid, repo)
+        let finalMsg = if message.len > 0: message else: prev.commitMessage
+        var diffBase = initTable[string, seq[string]]()
+        if prev.parents.len > 0 and prev.parents[0].len > 0:
+            diffBase = get_commit(prev.parents[0], repo).commitContent
+        let oid = stage.commit_staged(
+            finalMsg,
+            prev.parents,
+            prev.commitContent,
+            repo,
+            allowEmpty = true,
+            useDiffBase = true,
+            diffBaseSnapshot = diffBase)
+        if is_oid_hex(oid):
+            clear_merge_state(repo)
+            record_reflog(headOid, oid, refLabel, "commit (amend): " & commit_subject(finalMsg), repo)
+        return oid
+    if message.len == 0:
+        return "commit requires --message"
     var baseSnapshot = initTable[string, seq[string]]()
     if headOid.len > 0:
         baseSnapshot = get_commit(headOid, repo).commitContent
+    let merging = read_merge_head(repo).len > 0
     let oid = stage.commit_staged(message, parents_for_next_commit(repo), baseSnapshot, repo)
     if is_oid_hex(oid):
         clear_merge_state(repo)
+        let actionPrefix = if merging: "commit (merge): " else: "commit: "
+        record_reflog(headOid, oid, refLabel, actionPrefix & commit_subject(message), repo)
     oid
 
 proc checkout_commit*(oid: string, repoDir: string = "") =

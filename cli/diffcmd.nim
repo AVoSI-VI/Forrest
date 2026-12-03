@@ -4,12 +4,6 @@ import commitbase, data
 import ../lib/[diffengine, filehasher, repopath, serializeinteractions]
 import ../TYPEDEFS/[commitObj, indexObj]
 
-proc tips_from(content: Table[string, seq[string]]): Table[string, string] =
-    result = initTable[string, string]()
-    for path, history in content.pairs:
-        if history.len > 0:
-            result[path] = history[^1]
-
 proc path_selected(path: string, keys: seq[string]): bool =
     if keys.len == 0:
         return true
@@ -100,7 +94,7 @@ proc head_tips(repo: string): Table[string, string] =
     if loaded.error.len > 0:
         echo loaded.error
         quit(QuitFailure)
-    result = tips_from(loaded.commit.commitContent)
+    result = snapshot_tips(loaded.commit.commitContent)
 
 proc staged_tips(repo: string, head: Table[string, string]): Table[string, string] =
     result = initTable[string, string]()
@@ -120,8 +114,8 @@ proc render_commit*(repo: string, commit: COMMIT, keys: seq[string]): tuple[body
         let parent = load_commit(commit.parents[0], repo)
         if parent.error.len > 0:
             return ("missing commit " & commit.parents[0] & "\n", "")
-        oldTips = tips_from(parent.commit.commitContent)
-    diff_tips(repo, oldTips, tips_from(commit.commitContent), keys)
+        oldTips = snapshot_tips(parent.commit.commitContent)
+    diff_tips(repo, oldTips, snapshot_tips(commit.commitContent), keys)
 
 proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
     let head = head_tips(repo)
@@ -179,7 +173,7 @@ proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string]
     finish(parts, rows)
 
 proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
-    let tips = tips_from(commit.commitContent)
+    let tips = snapshot_tips(commit.commitContent)
     let index = return_index_as_table(repo)
     var paths: seq[string] = @[]
     for path in tips.keys:
@@ -227,7 +221,7 @@ proc run_diff*(paths: seq[string], staged: bool, fromRef, toRef: string) =
     elif fromRef.len > 0 or toRef.len > 0:
         let left = must_ref(if fromRef.len > 0: fromRef else: "HEAD", repo)
         let right = must_ref(if toRef.len > 0: toRef else: "HEAD", repo)
-        rendered = diff_tips(repo, tips_from(left.commit.commitContent), tips_from(right.commit.commitContent), selected.keys)
+        rendered = diff_tips(repo, snapshot_tips(left.commit.commitContent), snapshot_tips(right.commit.commitContent), selected.keys)
     elif staged:
         rendered = render_staged(repo, selected.keys)
     else:

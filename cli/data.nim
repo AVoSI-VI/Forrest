@@ -1,6 +1,9 @@
-import std/[os, strutils]
+import std/[os, strutils, tables]
+
+import jsony
 
 import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
+import ../TYPEDEFS/commitObj
 import configcmd
 
 proc repo_exists*(repoDir: string = ""): bool =
@@ -73,3 +76,21 @@ proc write_commit_objects*(data: string, repoDir: string = ""): string =
 
 proc get_commit_objects*(oid: string, repoDir: string = ""): string =
     read_kind(repoDir, "commits", oid)
+
+proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT =
+    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, and
+    ## `parents` stay empty so commits written before those fields existed still load.
+    let raw = get_commit_objects(oid, repoDir).strip()
+    if raw.len == 0:
+        raise newException(ValueError, "commit not found: " & oid)
+    if raw[0] == '[':
+        let old = raw.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
+        return COMMIT(
+            commitMessage: old.commitMessage,
+            authorName: "",
+            authorEmail: "",
+            timestamp: "",
+            commitContent: old.commitContent,
+            changes: old.changes,
+            parents: @[])
+    raw.fromJson(COMMIT)
