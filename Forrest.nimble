@@ -31,3 +31,4 @@ task test, "Build both binaries and run the CLI and web test suites":
   exec "nim c -r --hints:off tests/test_inspect_rewrite_hooks.nim"
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_store_contract.nim"
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_web_auth_repos.nim"
+  exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_web_repo_browser.nim"

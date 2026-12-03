@@ -3,7 +3,7 @@ import std/[locks, os, strutils]
 import jsony, mummy, mummy/routers
 
 import ../lib/repopath
-import config, errors, middleware, routes_auth, routes_repos_meta, views_layout
+import config, errors, middleware, routes_auth, routes_repos_code, routes_repos_meta, views_layout
 import store/[mem_store, sqlite_store, store_iface]
 
 type
@@ -116,6 +116,15 @@ proc buildRouter*(state: AppState): Router =
   router.put("/api/v1/repos/@owner/@repo/collaborators/@username", wrap(handleApiPutCollaborator))
   router.delete("/api/v1/repos/@owner/@repo/collaborators/@username", wrap(handleApiDeleteCollaborator))
 
+  # Repository code browsing API
+  router.get("/api/v1/repos/@owner/@repo/tree", wrap(handleApiTree))
+  router.get("/api/v1/repos/@owner/@repo/blob", wrap(handleApiBlob))
+  router.get("/api/v1/repos/@owner/@repo/raw", wrap(handleApiRaw))
+  router.get("/api/v1/repos/@owner/@repo/commits", wrap(handleApiCommits))
+  router.get("/api/v1/repos/@owner/@repo/commits/@oid", wrap(handleApiCommitDetail))
+  router.get("/api/v1/repos/@owner/@repo/blame", wrap(handleApiBlame))
+  router.get("/api/v1/repos/@owner/@repo/grep", wrap(handleApiGrep))
+
   # HTML pages
   router.get("/", wrap(handleGetExplore))
   router.get("/explore", wrap(handleGetExplore))
@@ -129,7 +138,15 @@ proc buildRouter*(state: AppState): Router =
   router.post("/settings/tokens/@id/delete", wrap(handlePostDeleteTokenPage))
   router.get("/new", wrap(handleGetNewRepo))
   router.post("/new", wrap(handlePostNewRepo))
-  router.get("/@owner/@repo", wrap(handleGetRepoPage))
+  router.get("/@owner/@repo", wrap(handleGetRepoTreePage))
+  router.get("/@owner/@repo/tree", wrap(handleGetRepoTreePage))
+  router.get("/@owner/@repo/blob", wrap(handleGetRepoBlobPage))
+  router.get("/@owner/@repo/raw", wrap(handleGetRepoRawPage))
+  router.get("/@owner/@repo/blame", wrap(handleGetRepoBlamePage))
+  router.get("/@owner/@repo/commits", wrap(handleGetRepoCommitsPage))
+  router.get("/@owner/@repo/commits/@oid", wrap(handleGetRepoCommitDetailPage))
+  router.get("/@owner/@repo/branches", wrap(handleGetRepoRefsPage))
+  router.get("/@owner/@repo/search", wrap(handleGetRepoSearchPage))
   router.get("/@owner/@repo/settings", wrap(handleGetRepoSettings))
   router.post("/@owner/@repo/settings", wrap(handlePostRepoSettings))
   router.post("/@owner/@repo/settings/collaborators", wrap(handlePostAddCollaborator))

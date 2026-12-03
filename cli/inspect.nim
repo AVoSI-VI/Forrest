@@ -133,9 +133,11 @@ proc get_blame*(repoDir, rawPath, refName: string): BlameResult =
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     if repo.len == 0 or not dirExists(repo):
         return BlameResult(error: "not a Forrest repository")
-    let selected = user_path_key(rawPath, worktree_root(repo))
+    let selected = repo_path_key(rawPath, repo)
     if selected.error.len > 0:
         return BlameResult(error: selected.error)
+    if selected.key.len == 0 or selected.key == ".":
+        return BlameResult(error: "path is invalid: " & rawPath)
     let loaded = load_ref(refName, repo)
     if loaded.error.len > 0:
         return BlameResult(error: loaded.error)
@@ -214,7 +216,7 @@ proc run_grep*(repoDir, pattern, refName: string, paths: seq[string] = @[],
     result.refOid = loaded.oid
     var filters: seq[string] = @[]
     if paths.len > 0:
-        let selected = user_path_keys(paths, worktree_root(repo))
+        let selected = repo_path_keys(paths, repo)
         if selected.error.len > 0:
             return GrepResult(error: selected.error)
         filters = selected.keys

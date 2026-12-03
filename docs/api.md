@@ -31,13 +31,13 @@ Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form 
 | `GET /api/v1/repos/:owner/:repo/collaborators` | repo-owner or admin | | `200 {items: [{username, permission, added_at}]}` |
 | `PUT /api/v1/repos/:owner/:repo/collaborators/:username` | repo-owner or admin | `{permission}` (`read`, `write`, `admin`) | `200 {username, permission, added_at}` |
 | `DELETE /api/v1/repos/:owner/:repo/collaborators/:username` | repo-owner or admin | | `204` |
-| `GET /api/v1/repos/:owner/:repo/tree` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, entries}` |
-| `GET /api/v1/repos/:owner/:repo/blob` | repo-read | `?ref=&path=` | `200 {oid, path, size, is_binary, content, history}` |
-| `GET /api/v1/repos/:owner/:repo/raw` | repo-read, gated by `features.allow_raw_download` | `?ref=&path=` | `200` raw bytes, `Content-Disposition: inline` |
-| `GET /api/v1/repos/:owner/:repo/commits` | repo-read | `?ref=&path=&limit=&offset=` | `200 {items: [CommitSummary]}` |
-| `GET /api/v1/repos/:owner/:repo/commits/:oid` | repo-read | | `200 CommitDetail` with unified diffs |
-| `GET /api/v1/repos/:owner/:repo/blame` | repo-read | `?ref=&path=` | `200 {lines: [BlameLine]}` |
-| `GET /api/v1/repos/:owner/:repo/grep` | repo-read, gated by `features.enable_code_search` | `?ref=&q=` | `200 {matches: [GrepMatch]}` |
+| `GET /api/v1/repos/:owner/:repo/tree` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, path, empty, entries, readme_name}` |
+| `GET /api/v1/repos/:owner/:repo/blob` | repo-read | `?ref=&path=&oid=` | `200 {ref, commit_oid, oid, path, size, is_binary, truncated, content, history}` |
+| `GET /api/v1/repos/:owner/:repo/raw` | repo-read, gated by `features.allow_raw_download` | `?ref=&path=&oid=` | `200` raw bytes, `Content-Disposition: inline`, `Content-Security-Policy: default-src 'none'; sandbox` |
+| `GET /api/v1/repos/:owner/:repo/commits` | repo-read | `?ref=&path=&limit=&offset=` | `200 {ref, commit_oid, path, items: [CommitSummary], has_more}` |
+| `GET /api/v1/repos/:owner/:repo/commits/:oid` | repo-read | | `200 CommitDetail` with stats and per-file unified diffs |
+| `GET /api/v1/repos/:owner/:repo/blame` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, path, is_binary, lines: [BlameLine]}` |
+| `GET /api/v1/repos/:owner/:repo/grep` | repo-read, gated by `features.enable_code_search` | `?ref=&q=&path=&ignore_case=&literal=` | `200 {ref, commit_oid, query, matches: [GrepMatch], binary_paths, truncated}` |
 | `GET /api/v1/repos/:owner/:repo/sync/refs` | repo-read | `?paths=` optional sparse filter | `200 {head, branches, tags, sparse_oids}` |
 | `POST /api/v1/repos/:owner/:repo/sync/missing` | repo-read | `{want_commits, want_blobs}` | `200 {commits, blobs}` base64 plus zlib |
 | `POST /api/v1/repos/:owner/:repo/sync/push` | repo-write | `{branch, old_oid, new_oid, commits, blobs}` | `200 {updated_ref, new_oid}` |
@@ -51,7 +51,111 @@ Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form 
 | `POST /api/v1/repos/:owner/:repo/pulls/:num/merge` | repo-write | `{message}` | `200 {merged: true, merge_commit_oid}` |
 | `POST /api/v1/reports` | required | `{target_type, target_id, reason}` | `201 ModerationReport` |
 
-HTML pages: `/`, `/explore`, `/login`, `/register`, `/settings/tokens`, `/new`, `/:owner/:repo`, `/:owner/:repo/settings`, `/admin`, `/admin/switches`. Static assets: `GET /assets/css/*`, `GET /assets/js/*`. Theme stylesheet: `GET /assets/switches.css`.
+HTML pages: `/`, `/explore`, `/login`, `/register`, `/settings/tokens`, `/new`, `/:owner/:repo`, `/:owner/:repo/tree`, `/:owner/:repo/blob`, `/:owner/:repo/raw`, `/:owner/:repo/blame`, `/:owner/:repo/commits`, `/:owner/:repo/commits/:oid`, `/:owner/:repo/branches`, `/:owner/:repo/search`, `/:owner/:repo/settings`, `/admin`, `/admin/switches`. Static assets: `GET /assets/css/*`, `GET /assets/js/*`. Theme stylesheet: `GET /assets/switches.css`.
+
+## Repository code browsing response shapes
+
+All code browsing endpoints accept `ref` (branch name, tag name, full commit OID, or 8+ char OID prefix; defaults to the repository default branch) and return `404 repo.not_found` for private repositories when the caller lacks read access (or `403 auth.forbidden` when a PAT lacks `repo:read`). Invalid paths (`..`, leading `/`, drive letters, `\0`, `.Forrest`, `.git`) return `400 path.invalid`.
+
+`GET /api/v1/repos/:owner/:repo/tree?ref=main&path=src`
+
+```json
+{
+  "ref": "main",
+  "commit_oid": "9a3f...64hex",
+  "path": "src",
+  "empty": false,
+  "entries": [
+    {"name": "app.nim", "path": "src/app.nim", "kind": "file", "oid": "4b1c...64hex", "size": 48, "oid_count": 2}
+  ],
+  "readme_name": ""
+}
+```
+
+`GET /api/v1/repos/:owner/:repo/blob?ref=main&path=src/app.nim` (optional `&oid=<oid>` selects a historical revision from the file's OID timeline; binary blobs return `is_binary: true` and `content: ""`):
+
+```json
+{
+  "ref": "main",
+  "commit_oid": "9a3f...64hex",
+  "oid": "4b1c...64hex",
+  "path": "src/app.nim",
+  "size": 48,
+  "is_binary": false,
+  "truncated": false,
+  "content": "echo \"hello\"\n",
+  "history": [
+    {"revision": 2, "oid": "4b1c...64hex", "size": 48, "is_binary": false, "commit_oid": "9a3f...64hex", "commit_subject": "Update app", "author_name": "Bea", "timestamp": "2026-12-03T15:00:00Z"},
+    {"revision": 1, "oid": "1d8e...64hex", "size": 28, "is_binary": false, "commit_oid": "7c2a...64hex", "commit_subject": "Initial commit", "author_name": "Ada", "timestamp": "2026-12-03T14:55:00Z"}
+  ]
+}
+```
+
+`GET /api/v1/repos/:owner/:repo/raw?ref=main&path=src/app.nim` returns raw bytes with `Content-Type: text/plain; charset=utf-8` (for text) or `application/octet-stream` (for binary), `Content-Disposition: inline; filename="..."`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'; sandbox`.
+
+`GET /api/v1/repos/:owner/:repo/commits?ref=main&path=&limit=30&offset=0`
+
+```json
+{
+  "ref": "main",
+  "commit_oid": "9a3f...64hex",
+  "path": "",
+  "items": [
+    {"oid": "9a3f...64hex", "short_oid": "9a3f1234", "subject": "Update app", "message": "Update app", "author_name": "Bea", "author_email": "bea@example.com", "timestamp": "2026-12-03T15:00:00Z", "parents": ["7c2a...64hex"], "changed_files": 2}
+  ],
+  "has_more": false
+}
+```
+
+`GET /api/v1/repos/:owner/:repo/commits/:oid`
+
+```json
+{
+  "oid": "9a3f...64hex",
+  "short_oid": "9a3f1234",
+  "subject": "Update app",
+  "message": "Update app",
+  "author_name": "Bea",
+  "author_email": "bea@example.com",
+  "timestamp": "2026-12-03T15:00:00Z",
+  "parents": ["7c2a...64hex"],
+  "files_changed": 1,
+  "additions": 2,
+  "deletions": 1,
+  "files": [
+    {"path": "src/app.nim", "status": "modified", "old_oid": "1d8e...64hex", "new_oid": "4b1c...64hex", "additions": 2, "deletions": 1, "binary": false, "patch": "diff --forrest a/./src/app.nim b/./src/app.nim\n..."}
+  ]
+}
+```
+
+`GET /api/v1/repos/:owner/:repo/blame?ref=main&path=src/app.nim`
+
+```json
+{
+  "ref": "main",
+  "commit_oid": "9a3f...64hex",
+  "path": "src/app.nim",
+  "is_binary": false,
+  "lines": [
+    {"commit_oid": "7c2a...64hex", "short_oid": "7c2a1234", "author_name": "Ada", "author_email": "ada@example.com", "timestamp": "2026-12-03T14:55:00Z", "line_no": 1, "text": "echo \"hello\""}
+  ]
+}
+```
+
+`GET /api/v1/repos/:owner/:repo/grep?ref=main&q=hello&path=src&ignore_case=0&literal=0`
+
+```json
+{
+  "ref": "main",
+  "commit_oid": "9a3f...64hex",
+  "query": "hello",
+  "matches": [
+    {"path": "src/app.nim", "line_no": 1, "text": "echo \"hello\""}
+  ],
+  "binary_paths": [],
+  "truncated": false
+}
+```
 
 ## Admin routes
 

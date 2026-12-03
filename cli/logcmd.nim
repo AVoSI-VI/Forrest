@@ -43,7 +43,7 @@ proc take_ready(ready: var seq[string], nodes: Table[string, WalkNode]): string 
 proc under_limit(count, limit: int): bool =
     limit == 0 or count < limit
 
-proc walk_commits(start, repo, pathKey: string, limit: int): tuple[items: seq[tuple[oid: string, commit: COMMIT]], error: string] =
+proc walk_commits*(start, repo, pathKey: string, limit: int): tuple[items: seq[tuple[oid: string, commit: COMMIT]], error: string] =
     ## Children before parents. Among ready commits, the newest timestamp is next.
     let graph = load_graph(start, repo)
     if graph.error.len > 0:

@@ -1,10 +1,10 @@
-import std/[algorithm, options, os, strutils, tables]
+import std/[options, os, strutils, tables]
 
 import jsony, mummy
 
 import ../cli/data
 import ../lib/[repopath, serializeinteractions]
-import auth, config, errors, middleware, views_layout
+import auth, config, errors, middleware, vcs_service, views_layout
 import store/store_iface
 
 type
@@ -77,18 +77,19 @@ proc repoDiskPath*(cfg: ServerConfig, ownerName, repoName: string): string {.gcs
     raise errBadRequest("path.invalid", "repository path escapes data directory")
   candidate
 
+proc repoCloneUrl*(state: AppState, req: Request, repo: RepoRecord): string {.gcsafe.} =
+  let hostHdr = req.headers["Host"]
+  let host = if hostHdr.len > 0: hostHdr else: state.config.listenAddr & ":" & $state.config.listenPort
+  let scheme = if state.config.tlsExternal: "https" else: "http"
+  scheme & "://" & host & "/api/v1/repos/" & repo.ownerName & "/" & repo.name
+
 proc readBareRepoStats*(diskPath: string): tuple[branches, tags: seq[string], headOid: string] {.gcsafe.} =
-  if not dirExists(diskPath):
-    return (@[], @[], "")
-  let bTbl = return_branches_as_table(diskPath)
-  for k in bTbl.keys:
-    result.branches.add(k)
-  result.branches.sort()
-  let tTbl = return_tags_as_table(diskPath)
-  for k in tTbl.keys:
-    result.tags.add(k)
-  result.tags.sort()
-  result.headOid = current_commit_oid(diskPath)
+  let refs = listRepoRefs(diskPath)
+  for b in refs.branches:
+    result.branches.add(b.name)
+  for t in refs.tags:
+    result.tags.add(t.name)
+  result.headOid = refs.head_oid
 
 proc createRepoCore*(state: AppState, owner: UserRecord, name, description: string,
     isPrivate: bool): RepoRecord {.gcsafe.} =
@@ -330,18 +331,6 @@ proc handlePostNewRepo*(state: AppState, req: Request) {.gcsafe.} =
     respondRedirect(req, "/" & repo.ownerName & "/" & repo.name)
   except AppError as e:
     respondHtml(req, e.status, renderNewRepoPage(ctx, name, desc, isPriv, e.msg))
-
-proc handleGetRepoPage*(state: AppState, req: Request) {.gcsafe.} =
-  let ctx = resolveAuth(state, req)
-  let repo = loadReadableRepo(state, ctx, req.pathParams["owner"], req.pathParams["repo"])
-  let stats = readBareRepoStats(repo.diskPath)
-  let hostHdr = req.headers["Host"]
-  let host = if hostHdr.len > 0: hostHdr else: state.config.listenAddr & ":" & $state.config.listenPort
-  let scheme = if state.config.tlsExternal: "https" else: "http"
-  let cloneUrl = scheme & "://" & host & "/api/v1/repos/" & repo.ownerName & "/" & repo.name
-  let canManage = canAdminRepo(state.store, repo, ctx.user)
-  respondHtml(req, 200, renderRepoOverviewPage(ctx, repo, stats.branches, stats.tags,
-    stats.headOid, cloneUrl, canManage))
 
 proc handleGetRepoSettings*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)

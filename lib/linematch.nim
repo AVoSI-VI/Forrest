@@ -74,9 +74,9 @@ proc detach_chain(head: Node): seq[Node] =
         cur.nxt = nil
         cur = nxt
 
-proc chain_ends(n: Node, s: string, i: int, eng: var Eng): seq[int]
+proc chain_ends(n: Node, s: string, i: int, eng: var Eng): seq[int] {.gcsafe.}
 
-proc node_ends(n: Node, s: string, i: int, eng: var Eng): seq[int] =
+proc node_ends(n: Node, s: string, i: int, eng: var Eng): seq[int] {.gcsafe.} =
     result = @[]
     if eng.tooFar or not bump(eng):
         return
@@ -135,7 +135,7 @@ proc node_ends(n: Node, s: string, i: int, eng: var Eng): seq[int] =
                 if p notin result:
                     result.add(p)
 
-proc chain_ends(n: Node, s: string, i: int, eng: var Eng): seq[int] =
+proc chain_ends(n: Node, s: string, i: int, eng: var Eng): seq[int] {.gcsafe.} =
     if n == nil:
         return @[i]
     result = @[]
@@ -160,7 +160,7 @@ proc set_error(p: var Parse, msg: string) =
     if p.error.len == 0:
         p.error = "invalid pattern: " & msg
 
-proc parse_alt(p: var Parse): Node
+proc parse_alt(p: var Parse): Node {.gcsafe.}
 
 proc parse_class(p: var Parse): Node =
     inc p.i
@@ -331,7 +331,7 @@ proc parse_concat(p: var Parse): Node =
             nodes.add(detach_chain(wrapped))
     link_nodes(nodes)
 
-proc parse_alt(p: var Parse): Node =
+proc parse_alt(p: var Parse): Node {.gcsafe.} =
     var branches: seq[Node] = @[]
     while true:
         branches.add(parse_concat(p))

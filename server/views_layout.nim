@@ -16,7 +16,7 @@ proc escapeHtml*(s: string): string {.gcsafe.} =
 
 proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
     activeNav: string = "", flashMsg: string = "",
-    flashErr: string = ""): string {.gcsafe.} =
+    flashErr: string = "", extraScripts: seq[string] = @[]): string {.gcsafe.} =
   let safeTitle = escapeHtml(title)
   var csrfMeta = ""
   var navRight = ""
@@ -48,6 +48,10 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
   if flashErr.len > 0:
     alerts.add("<div class=\"alert alert-danger\" role=\"alert\">" & escapeHtml(flashErr) & "</div>")
 
+  var scriptTags = "  <script src=\"/assets/js/app.js\" defer></script>\n"
+  for s in extraScripts:
+    scriptTags.add("  <script src=\"" & escapeHtml(s) & "\" defer></script>\n")
+
   "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n" &
   "  <meta charset=\"utf-8\">\n" &
   "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" &
@@ -68,7 +72,7 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
   alerts & bodyHtml &
   "\n  </main>\n" &
   "  <footer class=\"site-footer\"><div class=\"container\">Forrest &mdash; Per-file object version control</div></footer>\n" &
-  "  <script src=\"/assets/js/app.js\" defer></script>\n" &
+  scriptTags &
   "</body>\n</html>\n"
 
 proc renderExplorePage*(ctx: AuthContext, repos: seq[RepoRecord], total: int64,
@@ -184,32 +188,6 @@ proc renderNewRepoPage*(ctx: AuthContext, name: string = "", desc: string = "",
     checked & "> Private repository</label>" &
     "<button type=\"submit\" class=\"btn btn-primary\">Create repository</button></form></section>"
   renderLayout("New repository", ctx, h, activeNav = "new", flashErr = errorMsg)
-
-proc renderRepoOverviewPage*(ctx: AuthContext, repo: RepoRecord,
-    branches: seq[string], tags: seq[string], headOid: string,
-    cloneUrl: string, canManage: bool): string {.gcsafe.} =
-  let ownerEsc = escapeHtml(repo.ownerName)
-  let nameEsc = escapeHtml(repo.name)
-  let vis = if repo.isPrivate: "<span class=\"badge badge-private\">Private</span>"
-            else: "<span class=\"badge badge-public\">Public</span>"
-  var h = "<section class=\"page-head\"><div><h1>" & ownerEsc & " / " & nameEsc & " " & vis & "</h1>"
-  if repo.description.len > 0:
-    h.add("<p class=\"repo-desc\">" & escapeHtml(repo.description) & "</p>")
-  h.add("</div>")
-  if canManage:
-    h.add("<a href=\"/" & ownerEsc & "/" & nameEsc & "/settings\" class=\"btn\">Settings</a>")
-  h.add("</section>")
-  h.add("<section class=\"card\"><div class=\"repo-meta-grid\">" &
-    "<div><span class=\"muted\">Default branch</span><div><code>" & escapeHtml(repo.defaultBranch) & "</code></div></div>" &
-    "<div><span class=\"muted\">Branches</span><div>" & $branches.len & "</div></div>" &
-    "<div><span class=\"muted\">Tags</span><div>" & $tags.len & "</div></div>" &
-    "<div><span class=\"muted\">HEAD</span><div><code>" &
-    (if headOid.len >= 8: escapeHtml(headOid[0 .. 7]) else: "empty") & "</code></div></div>" &
-    "</div><div class=\"copy-row\"><code id=\"repo-clone-url\">" & escapeHtml(cloneUrl) &
-    "</code><button type=\"button\" class=\"btn btn-sm\" data-copy-target=\"repo-clone-url\">Copy URL</button></div></section>")
-  h.add("<section class=\"card\"><h2>Repository metadata</h2><p class=\"muted\">Bare Forrest store initialized at <code>" &
-    escapeHtml(repo.ownerName & "/" & repo.name & ".Forrest") & "</code>. Code browsing and HTTP sync arrive in Phases 8 and 9.</p></section>")
-  renderLayout(repo.ownerName & "/" & repo.name, ctx, h)
 
 proc renderRepoSettingsPage*(ctx: AuthContext, repo: RepoRecord,
     collabs: seq[CollaboratorRecord], flashMsg: string = "",

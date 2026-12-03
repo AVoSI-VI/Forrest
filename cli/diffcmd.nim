@@ -107,15 +107,65 @@ proc staged_tips(repo: string, head: Table[string, string]): Table[string, strin
         else:
             result[path] = entry.oid
 
-proc render_commit*(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
-    ## Unified diff and diffstat of `commit` against its first parent.
+type
+    CommitFileDiff* = object
+        path*: string
+        status*: string
+        oldOid*: string
+        newOid*: string
+        additions*: int
+        deletions*: int
+        binary*: bool
+        patch*: string
+
+proc diff_commit_files*(repo: string, commit: COMMIT, keys: seq[string] = @[]): tuple[files: seq[CommitFileDiff], error: string] =
+    ## Per-file diffs of `commit` against its first parent (pure read, zero worktree access).
     var oldTips = initTable[string, string]()
     if commit.parents.len > 0 and commit.parents[0].len > 0:
         let parent = load_commit(commit.parents[0], repo)
         if parent.error.len > 0:
-            return ("missing commit " & commit.parents[0] & "\n", "")
+            return (@[], "missing commit " & commit.parents[0])
         oldTips = snapshot_tips(parent.commit.commitContent)
-    diff_tips(repo, oldTips, snapshot_tips(commit.commitContent), keys)
+    let newTips = snapshot_tips(commit.commitContent)
+    for path in sorted_union(oldTips, newTips):
+        if not path_selected(path, keys):
+            continue
+        let oldPresent = oldTips.hasKey(path)
+        let newPresent = newTips.hasKey(path)
+        let oldOid = if oldPresent: oldTips[path] else: ""
+        let newOid = if newPresent: newTips[path] else: ""
+        if oldPresent and newPresent and oldOid == newOid:
+            continue
+        let compared = emit_pair(path,
+            side_from_oid(repo, oldOid, oldPresent),
+            side_from_oid(repo, newOid, newPresent))
+        if compared.changed:
+            let st =
+                if not oldPresent: "added"
+                elif not newPresent: "deleted"
+                else: "modified"
+            result.files.add(CommitFileDiff(
+                path: path,
+                status: st,
+                oldOid: oldOid,
+                newOid: newOid,
+                additions: compared.row.additions,
+                deletions: compared.row.deletions,
+                binary: compared.row.binary,
+                patch: compared.body
+            ))
+
+proc render_commit*(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
+    ## Unified diff and diffstat of `commit` against its first parent.
+    let diffed = diff_commit_files(repo, commit, keys)
+    if diffed.error.len > 0:
+        return (diffed.error & "\n", "")
+    var parts: seq[string] = @[]
+    var rows: seq[StatRow] = @[]
+    for f in diffed.files:
+        parts.add(f.patch)
+        rows.add(StatRow(path: f.path, additions: f.additions, deletions: f.deletions, binary: f.binary))
+    finish(parts, rows)
 
 proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
     let head = head_tips(repo)
