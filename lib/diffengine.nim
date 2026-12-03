@@ -234,6 +234,27 @@ proc insert_phrase(n: int): string =
 proc delete_phrase(n: int): string =
     if n == 1: "1 deletion(-)" else: $n & " deletions(-)"
 
+type
+    LineChangeKind* = enum
+        lineSame
+        lineAdded
+        lineRemoved
+
+    LineChange* = object
+        kind*: LineChangeKind
+        text*: string
+
+proc diff_lines*(oldText, newText: string): seq[LineChange] =
+    ## Line edit script shared by unified diff and blame. `text` omits the line ending.
+    let edits = myers_lines(split_src(oldText), split_src(newText))
+    for edit in edits:
+        var kind: LineChangeKind
+        case edit.op
+        of opEqual: kind = lineSame
+        of opInsert: kind = lineAdded
+        of opDelete: kind = lineRemoved
+        result.add(LineChange(kind: kind, text: edit.text))
+
 proc render_stat*(rows: seq[StatRow]): string =
     if rows.len == 0:
         return ""

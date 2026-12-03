@@ -1,6 +1,6 @@
 import std/[algorithm, os, strutils, tables]
 
-import data, base, stage, reflog
+import data, base, hooks, stage, reflog
 import ../lib/[repopath, serializeinteractions]
 import ../TYPEDEFS/commitObj
 
@@ -205,7 +205,10 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
         if headOid.len == 0:
             return "nothing to amend"
         let prev = get_commit(headOid, repo)
-        let finalMsg = if message.len > 0: message else: prev.commitMessage
+        var finalMsg = if message.len > 0: message else: prev.commitMessage
+        let hookErr = prepare_commit_message(repo, finalMsg)
+        if hookErr.len > 0:
+            return hookErr
         var diffBase = initTable[string, seq[string]]()
         if prev.parents.len > 0 and prev.parents[0].len > 0:
             diffBase = get_commit(prev.parents[0], repo).commitContent
@@ -223,15 +226,21 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
         return oid
     if message.len == 0:
         return "commit requires --message"
+    let merging = read_merge_head(repo).len > 0
+    if return_index_as_table(repo).len == 0 and not merging:
+        return "nothing to commit"
+    var finalMsg = message
+    let hookErr = prepare_commit_message(repo, finalMsg)
+    if hookErr.len > 0:
+        return hookErr
     var baseSnapshot = initTable[string, seq[string]]()
     if headOid.len > 0:
         baseSnapshot = get_commit(headOid, repo).commitContent
-    let merging = read_merge_head(repo).len > 0
-    let oid = stage.commit_staged(message, parents_for_next_commit(repo), baseSnapshot, repo)
+    let oid = stage.commit_staged(finalMsg, parents_for_next_commit(repo), baseSnapshot, repo)
     if is_oid_hex(oid):
         clear_merge_state(repo)
         let actionPrefix = if merging: "commit (merge): " else: "commit: "
-        record_reflog(headOid, oid, refLabel, actionPrefix & commit_subject(message), repo)
+        record_reflog(headOid, oid, refLabel, actionPrefix & commit_subject(finalMsg), repo)
     oid
 
 proc checkout_commit*(oid: string, repoDir: string = "") =

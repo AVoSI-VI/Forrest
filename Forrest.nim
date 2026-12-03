@@ -3,7 +3,7 @@
 
 import std/tables
 
-import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops, reflog, undo, stash]
+import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops, reflog, undo, stash, inspect, rewrite]
 
 when defined(forrestWeb):
   import server/stub_serve
@@ -61,7 +61,10 @@ proc commit(message: string = "", amend: bool = false)=
     ## pass --amend to replace the tip commit (reusing its message when -m is omitted)
     let res = commitbase.commit(message, amend)
     echo res
-    if res in ["nothing to amend", "commit requires --message"]:
+    if res in ["nothing to amend", "commit requires --message",
+            "pre-commit hook failed", "commit-msg hook failed",
+            "commit message is empty", "unable to write commit message",
+            "unable to read commit message"]:
         quit(QuitFailure)
 
 proc reflog_cmd(limit: int = 0)=
@@ -93,6 +96,22 @@ proc stash_cmd(args: seq[string], message: string = "", includeUntracked: bool =
     ##
     ## pass --includeUntracked (-u) with push to include untracked files
     stash.run_stash(args, message, includeUntracked)
+
+proc blame(args: seq[string], `ref`: string = "")=
+    ## attributes each line of a tracked file to the commit that introduced it
+    inspect.run_blame(args, `ref`)
+
+proc grep(args: seq[string], ignoreCase: bool = false, lineNumbers: bool = false, `ref`: string = "", literal: bool = false)=
+    ## searches tracked files at a commit
+    inspect.run_grep_cli(args, ignoreCase, lineNumbers, `ref`, literal)
+
+proc cherry_pick(args: seq[string])=
+    ## copies one commit onto HEAD as a new commit
+    rewrite.run_cherry_pick(args)
+
+proc rebase(args: seq[string], onto: string = "", `continue`: bool = false, abort: bool = false)=
+    ## replays commits from the current branch onto another ref
+    rewrite.run_rebase(args, onto, `continue`, abort)
 
 proc log(oid: string = "", limit: int = 0, oneline: bool = false, stat: bool = false, path: string = "")=
     ## walks commits from a ref or OID, printing children before their parents
@@ -314,6 +333,23 @@ when isMainModule:
           "args": "push (default), list, apply [n], pop [n], or drop [n]",
           "message": "custom stash message for push",
           "includeUntracked": "also stash untracked non-ignored files"}],
+      [Forrest.blame, help={
+        "args": "tracked path to annotate",
+        "ref": "commit, branch, tag, prefix, or HEAD; defaults to HEAD"}],
+      [Forrest.grep,
+        short={"ignoreCase": 'i', "lineNumbers": 'n', "literal": '\0', "ref": '\0'},
+        help={
+          "args": "pattern, then optional paths",
+          "ignoreCase": "match without case",
+          "lineNumbers": "print the line number",
+          "ref": "commit, branch, tag, prefix, or HEAD; defaults to HEAD",
+          "literal": "treat the pattern as literal text"}],
+      [Forrest.cherry_pick, help={"args": "commit ref or OID to copy onto HEAD"}],
+      [Forrest.rebase, help={
+        "args": "upstream ref and optional branch",
+        "onto": "replay onto this ref instead of upstream",
+        "continue": "resume after resolving conflicts",
+        "abort": "restore HEAD from before the rebase"}],
       [config, help={
         "args": "key, or a key and value with --set",
         "get": "print the effective value of one key",
@@ -414,6 +450,23 @@ when isMainModule:
           "args": "push (default), list, apply [n], pop [n], or drop [n]",
           "message": "custom stash message for push",
           "includeUntracked": "also stash untracked non-ignored files"}],
+      [Forrest.blame, help={
+        "args": "tracked path to annotate",
+        "ref": "commit, branch, tag, prefix, or HEAD; defaults to HEAD"}],
+      [Forrest.grep,
+        short={"ignoreCase": 'i', "lineNumbers": 'n', "literal": '\0', "ref": '\0'},
+        help={
+          "args": "pattern, then optional paths",
+          "ignoreCase": "match without case",
+          "lineNumbers": "print the line number",
+          "ref": "commit, branch, tag, prefix, or HEAD; defaults to HEAD",
+          "literal": "treat the pattern as literal text"}],
+      [Forrest.cherry_pick, help={"args": "commit ref or OID to copy onto HEAD"}],
+      [Forrest.rebase, help={
+        "args": "upstream ref and optional branch",
+        "onto": "replay onto this ref instead of upstream",
+        "continue": "resume after resolving conflicts",
+        "abort": "restore HEAD from before the rebase"}],
       [config, help={
         "args": "key, or a key and value with --set",
         "get": "print the effective value of one key",

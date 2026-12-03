@@ -74,6 +74,39 @@ proc take_delete(repo: string, index: var Table[string, IndexEntry], path: strin
         removeFile(native)
     index[path] = IndexEntry(action: actionDelete, oid: "")
 
+type
+    ComputedMerge* = object
+        snapshot*: Table[string, seq[string]]
+        updates*: ThreeWayResult
+        error*: string
+
+proc copy_history(history: seq[string]): seq[string] =
+    result = @[]
+    for oid in history:
+        result.add(oid)
+
+proc apply_updates_to_snapshot(ourSnap: Table[string, seq[string]], updates: ThreeWayResult): Table[string, seq[string]] =
+    ## Ours, plus clean adds and deletes. Conflicted paths keep our history.
+    result = initTable[string, seq[string]]()
+    for path, history in ourSnap.pairs:
+        result[path] = copy_history(history)
+    for path, oid in updates.adds.pairs:
+        var history = if result.hasKey(path): result[path] else: @[]
+        if history.len == 0 or history[^1] != oid:
+            history.add(oid)
+        result[path] = history
+    for path in updates.deletes:
+        if result.hasKey(path):
+            result.del(path)
+
+proc snapshot_of(repo, oid: string): tuple[snap: Table[string, seq[string]], error: string] =
+    if oid.len == 0:
+        return (initTable[string, seq[string]](), "")
+    let loaded = commitbase.load_commit(oid, repo)
+    if loaded.error.len > 0:
+        return (initTable[string, seq[string]](), loaded.error)
+    (loaded.commit.commitContent, "")
+
 proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]]): ThreeWayResult =
     ## Pure 3-way snapshot merge returning adds, deletes, and conflicts without disk I/O.
     result.adds = initTable[string, string]()
@@ -99,6 +132,24 @@ proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]]):
             continue
         else:
             result.conflicts.add(ConflictEntry(path: path, oursOid: ourTip, theirsOid: theirTip))
+
+proc compute_three_way_merge*(repoDir, baseOid, ourOid, theirOid: string): ComputedMerge =
+    ## Pure 3-way merge of three commits. Does not read or write the worktree or index.
+    ## `snapshot` is the merged commit tree when `updates.conflicts` is empty.
+    let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    if repo.len == 0 or not dirExists(repo):
+        return ComputedMerge(error: "not a Forrest repository")
+    let baseSnap = snapshot_of(repo, baseOid)
+    if baseSnap.error.len > 0:
+        return ComputedMerge(error: baseSnap.error)
+    let ourSnap = snapshot_of(repo, ourOid)
+    if ourSnap.error.len > 0:
+        return ComputedMerge(error: ourSnap.error)
+    let theirSnap = snapshot_of(repo, theirOid)
+    if theirSnap.error.len > 0:
+        return ComputedMerge(error: theirSnap.error)
+    result.updates = merge_snapshots(baseSnap.snap, ourSnap.snap, theirSnap.snap)
+    result.snapshot = apply_updates_to_snapshot(ourSnap.snap, result.updates)
 
 proc apply_three_way*(repo: string, res: ThreeWayResult, label: string,
         index: var Table[string, IndexEntry]): seq[string] =
@@ -144,12 +195,12 @@ proc merge_branch*(tag: string) =
     if baseOid.len == 0:
         echo "no common ancestor"
         return
-    let baseSnap = commitbase.get_commit(baseOid, repo).commitContent
-    let ourSnap = commitbase.get_commit(ourOid, repo).commitContent
-    let theirSnap = commitbase.get_commit(theirOid, repo).commitContent
-    let merged = merge_snapshots(baseSnap, ourSnap, theirSnap)
+    let merged = compute_three_way_merge(repo, baseOid, ourOid, theirOid)
+    if merged.error.len > 0:
+        echo merged.error
+        return
     var index = return_index_as_table(repo)
-    let conflicts = apply_three_way(repo, merged, tag, index)
+    let conflicts = apply_three_way(repo, merged.updates, tag, index)
     serialize_and_write_index(index, repo)
     write_merge_head(theirOid, repo)
     if conflicts.len > 0:

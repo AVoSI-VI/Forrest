@@ -256,7 +256,9 @@ proc commit_staged*(message: string, parents: seq[string],
         baseSnapshot: Table[string, seq[string]], repoDir: string = "",
         allowEmpty: bool = false,
         useDiffBase: bool = false,
-        diffBaseSnapshot: Table[string, seq[string]] = initTable[string, seq[string]]()): string =
+        diffBaseSnapshot: Table[string, seq[string]] = initTable[string, seq[string]](),
+        authorName: string = "",
+        authorEmail: string = ""): string =
     let repo = resolve_repo_dir(repoDir)
     let index = return_index_as_table(repo)
     if index.len == 0 and parents.len < 2 and not allowEmpty:
@@ -317,8 +319,8 @@ proc commit_staged*(message: string, parents: seq[string],
     serialize_and_write_deleted(deleted, repo)
     let commitRecord = COMMIT(
         commitMessage: message,
-        authorName: author_name(repo),
-        authorEmail: author_email(repo),
+        authorName: if authorName.len > 0: authorName else: author_name(repo),
+        authorEmail: if authorEmail.len > 0: authorEmail else: author_email(repo),
         timestamp: rfc3339_utc_now(),
         commitContent: snapshot,
         changes: changes,
