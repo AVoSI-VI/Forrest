@@ -25,3 +25,4 @@ tests/test_inspect_rewrite_hooks
 tests/test_store_contract
 tests/test_web_auth_repos
 tests/test_web_repo_browser
+tests/test_http_sync

@@ -2,7 +2,7 @@ import std/[locks, options, strutils, tables, times, uri]
 
 import mummy
 
-import auth, config, errors
+import auth, config, errors, vcs_types
 import store/store_iface
 
 type
@@ -24,6 +24,7 @@ type
     config*: ServerConfig
     store*: Store
     rateLimiter*: RateLimiter
+    repoLocks*: RepoLockPool
     bootstrapLock*: Lock
     bootstrapUsed*: bool
 

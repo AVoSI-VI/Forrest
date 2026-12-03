@@ -74,7 +74,8 @@ proc run_hook*(repoDir, hookName: string, args: seq[string] = @[], input: string
     let path = repo / "hooks" / hookName
     if not hook_executable(path):
         return
-    let work = worktree_root(repo)
+    let bare = is_bare_repo(repo)
+    let work = if bare: repo else: worktree_root(repo)
     var program = path
     var argv = args
     when defined(windows):
@@ -85,7 +86,7 @@ proc run_hook*(repoDir, hookName: string, args: seq[string] = @[], input: string
             argv.add(args)
     try:
         var p = startProcess(program, workingDir = work, args = argv,
-            env = child_env(repo, work), options = {poStdErrToStdOut})
+            env = child_env(repo, if bare: "" else: work), options = {poStdErrToStdOut})
         if input.len > 0:
             p.inputStream.write(input)
         p.inputStream.close()
@@ -97,6 +98,22 @@ proc run_hook*(repoDir, hookName: string, args: seq[string] = @[], input: string
         result.ran = true
         result.code = 1
         result.output = e.msg
+
+proc zero_oid_if_empty(oid: string): string =
+    if oid.len > 0: oid else: repeat('0', 64)
+
+proc run_pre_push_hook*(repoDir, remoteName, remoteUrl, branch,
+        localOid, remoteOid: string): HookResult =
+    ## Runs `.Forrest/hooks/pre-push <remoteName> <remoteUrl>` with standard ref update line on stdin.
+    let line = "refs/heads/" & branch & " " & zero_oid_if_empty(localOid) &
+        " refs/heads/" & branch & " " & zero_oid_if_empty(remoteOid) & "\n"
+    run_hook(repoDir, "pre-push", @[remoteName, remoteUrl], input = line)
+
+proc run_post_receive_hook*(repoDir, branch, oldOid, newOid: string): HookResult =
+    ## Runs `<repoDir>/hooks/post-receive` with `<oldOid> <newOid> refs/heads/<branch>\n` on stdin.
+    let line = zero_oid_if_empty(oldOid) & " " & zero_oid_if_empty(newOid) &
+        " refs/heads/" & branch & "\n"
+    run_hook(repoDir, "post-receive", @[], input = line)
 
 proc normalize_message(raw: string): string =
     result = raw

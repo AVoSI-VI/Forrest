@@ -3,7 +3,7 @@ import std/[locks, os, strutils]
 import jsony, mummy, mummy/routers
 
 import ../lib/repopath
-import config, errors, middleware, routes_auth, routes_repos_code, routes_repos_meta, views_layout
+import config, errors, middleware, routes_auth, routes_repos_code, routes_repos_meta, routes_sync, vcs_service, views_layout
 import store/[mem_store, sqlite_store, store_iface]
 
 type
@@ -29,6 +29,7 @@ proc newAppState*(cfg: ServerConfig, store: Store = nil): AppState =
     config: cfg,
     store: activeStore,
     rateLimiter: newRateLimiter(cfg.rateLimitRpm),
+    repoLocks: newRepoLockPool(),
     bootstrapUsed: false
   )
   initLock(result.bootstrapLock)
@@ -124,6 +125,11 @@ proc buildRouter*(state: AppState): Router =
   router.get("/api/v1/repos/@owner/@repo/commits/@oid", wrap(handleApiCommitDetail))
   router.get("/api/v1/repos/@owner/@repo/blame", wrap(handleApiBlame))
   router.get("/api/v1/repos/@owner/@repo/grep", wrap(handleApiGrep))
+
+  # Repository HTTP sync API
+  router.get("/api/v1/repos/@owner/@repo/sync/refs", wrap(handleApiSyncRefs))
+  router.post("/api/v1/repos/@owner/@repo/sync/missing", wrap(handleApiSyncMissing))
+  router.post("/api/v1/repos/@owner/@repo/sync/push", wrap(handleApiSyncPush))
 
   # HTML pages
   router.get("/", wrap(handleGetExplore))

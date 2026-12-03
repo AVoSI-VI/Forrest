@@ -5,7 +5,8 @@ const
     configUserEmail* = "user.email"
     configCompress* = "storage.compress"
     configDefaultBranch* = "core.defaultBranch"
-    configKeys* = [configUserName, configUserEmail, configCompress, configDefaultBranch]
+    configAuthToken* = "auth.token"
+    configKeys* = [configUserName, configUserEmail, configCompress, configDefaultBranch, configAuthToken]
 
 proc is_config_key*(key: string): bool =
     key in configKeys

@@ -1,4 +1,12 @@
+import std/locks
+
+const
+  RepoLockStripes* = 64
+
 type
+  RepoLockPool* {.acyclic.} = ref object
+    locks*: array[RepoLockStripes, Lock]
+
   BranchInfo* = object
     name*: string
     oid*: string

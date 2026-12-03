@@ -87,6 +87,16 @@ proc resolve_base_ref(wanted, repoDir: string): tuple[oid: string, error: string
         if tags[wanted].oid.len == 0:
             return ("", "no commits")
         return (tags[wanted].oid, "")
+    if '/' in wanted:
+        let remoteRefs = return_remote_refs_as_table(repoDir)
+        for rName, rBranches in remoteRefs.pairs:
+            let prefix = rName & "/"
+            if wanted.startsWith(prefix):
+                let bName = wanted[prefix.len .. ^1]
+                if rBranches.hasKey(bName):
+                    if rBranches[bName].len == 0:
+                        return ("", "no commits")
+                    return (rBranches[bName], "")
     if is_oid_hex(wanted):
         return (wanted, "")
     if is_hex_prefix(wanted):

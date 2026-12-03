@@ -23,7 +23,7 @@ proc require_repo(): string =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc merge_base(repo, ours, theirs: string): string =
+proc merge_base*(repo, ours, theirs: string): string =
     let oursAncestors = commitbase.ancestors(repo, ours)
     var pending = @[theirs]
     var seen: seq[string] = @[]

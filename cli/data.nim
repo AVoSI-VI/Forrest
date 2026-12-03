@@ -65,6 +65,25 @@ proc hash_object*(filename: string, repoDir: string = ""): string =
     except CatchableError as e:
         echo e.msg
 
+proc has_kind(repoDir, kind, oid: string): bool =
+    if oid.len == 0:
+        return false
+    let dir = resolve_repo_dir(repoDir)
+    let paths = kind_paths(dir, kind, oid)
+    (paths.sharded.len > 0 and fileExists(paths.sharded)) or fileExists(paths.legacy)
+
+proc has_object*(oid: string, repoDir: string = ""): bool =
+    has_kind(repoDir, "objects", oid)
+
+proc has_commit*(oid: string, repoDir: string = ""): bool =
+    has_kind(repoDir, "commits", oid)
+
+proc write_object_raw*(oid, raw: string, repoDir: string = "") =
+    write_kind(repoDir, "objects", oid, raw)
+
+proc write_commit_raw*(oid, raw: string, repoDir: string = "") =
+    write_kind(repoDir, "commits", oid, raw)
+
 proc get_object*(oid: string, repoDir: string = ""): string =
     read_kind(repoDir, "objects", oid)
 

@@ -36,8 +36,31 @@ proc return_remotes_as_table*(repoDir: string = ""): Table[string, string] =
 proc serialize_and_write_forrest*(objectMap: Table[string, seq[string]], repoDir: string = "") =
     write_json(repo_file(repoDir, "serialized" / "Forrest.json"), objectMap, "Forrest.json file")
 
+proc merge_forrest_histories*(repoDir: string, snapshot: Table[string, seq[string]]) =
+    ## Merges per-file OID histories from `snapshot` into `serialized/Forrest.json` without dropping existing OIDs.
+    var objectMap = return_forrest_as_table(repoDir)
+    for path, history in snapshot.pairs:
+        if history.len == 0:
+            continue
+        if not objectMap.hasKey(path):
+            objectMap[path] = history
+        else:
+            var cur = objectMap[path]
+            for oid in history:
+                if oid notin cur:
+                    cur.add(oid)
+            objectMap[path] = cur
+    serialize_and_write_forrest(objectMap, repoDir)
+
 proc serialize_and_write_remote*(remoteMap: Table[string, string], repoDir: string = "") =
     write_json(repo_file(repoDir, "serialized" / "remotes.json"), remoteMap, "remotes.json file")
+
+proc return_remote_refs_as_table*(repoDir: string = ""): Table[string, Table[string, string]] =
+    read_json_table(repo_file(repoDir, "serialized" / "remote_refs.json"),
+        initTable[string, Table[string, string]]())
+
+proc serialize_and_write_remote_refs*(refs: Table[string, Table[string, string]], repoDir: string = "") =
+    write_json(repo_file(repoDir, "serialized" / "remote_refs.json"), refs, "remote_refs.json file")
 
 proc return_index_as_table*(repoDir: string = ""): Table[string, IndexEntry] =
     read_json_table(repo_file(repoDir, "serialized" / "index.json"), initTable[string, IndexEntry]())

@@ -11,8 +11,6 @@ Two binaries share this command list:
 
 `Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are relative to the current directory; stored keys use `./relative/path` and forward slashes. Commands find `.Forrest` by walking upward from the current directory, so `add`, `status`, and `commit` work from nested directories. `\` is a separator on every OS and is stored as `/`.
 
-`clone_file_sparse` is not a dispatch command yet.
-
 ## Commands
 
 | command | flags | what it does |
@@ -20,7 +18,7 @@ Two binaries share this command list:
 | `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`, `tags`), `HEAD`, and empty `branches.json`. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
 | `hash_object` | `--filename` | Hashes the file (SHA3-256 plus the fixed salt) and writes a sharded object when that OID is missing. Prints the OID. |
 | `cat_file` | `--oid` | Prints the object bytes for `--oid`. Reads a sharded object first, then a legacy flat object, and decompresses an `FRZ1` payload. |
-| `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), and `core.defaultBranch`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
+| `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), `core.defaultBranch`, and `auth.token`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
 | `write_tree` | | Hashes the worktree, skipping `.clearing` matches, and writes `serialized/Forrest.json`. Does not read or update the index. Prints the change map. |
 | `read_tree` | | Writes the newest OID of each path in `Forrest.json` into the worktree. Destructive. |
 | `add` | paths | Stages files or directories. A missing tracked file is staged for deletion. `.` stages the worktree. A path matching `.clearing` is not staged. |
@@ -49,11 +47,18 @@ Two binaries share this command list:
 | `checkout_commit` | `--oid` | Writes that commit's tree into the worktree. Accepts `HEAD`, branch, tag, or 8+ char OID prefix. Does not move the branch. Destructive. |
 | `roll_back_file` | `--fileandpath`, `--oid` | Writes one historical OID of a tracked file. Destructive. |
 | `show_oid_history` | `--fileandpath` | Prints the OID list stored for that path. |
-| `set_remote` | `--remotename`, `--remoteorigin` | Saves a remote name mapped to a local `.Forrest` directory path. |
+| `set_remote` | `--remotename`, `--remoteorigin` | Saves a remote name mapped to a local `.Forrest` directory path or `http(s)://` repository URL. |
 | `list_remotes` | | Prints the remote table. |
-| `clone_repo` | `--remoterepotag` | Copies that remote's `.Forrest` directory onto `./.Forrest`, then reads the tree. Destructive. |
-| `clone_file_full` | `--remoterepotag`, `--fileandpath` | Copies the remote `.Forrest` and writes one file. Records remote `parent`. Destructive. |
-| `clone_file_multi` | `--remoterepotag`, `--filesandpaths` | Copies the remote `.Forrest` and writes a comma-separated file list. Records remote `parent`. Destructive. |
+| `remove_remote` | `--remotename`, args | Removes a configured remote and its cached remote-tracking refs. |
+| `rename_remote` | `--oldname`, `--newname`, args | Renames a configured remote and migrates its cached remote-tracking refs. |
+| `set_remote_url` | `--remotename`, `--remoteorigin`, args | Updates the local path or `http(s)://` URL of an existing remote. |
+| `clone_repo` | `--remoterepotag`, `--token` | Clones from a configured remote, local `.Forrest` path, or `http(s)://` URL (initializing `.Forrest/` if run in an empty directory), then materializes the tree. Destructive. |
+| `clone_file_full` | `--remoterepotag`, `--fileandpath`, `--token` | Clones the remote repository (local or HTTP) and writes one specified file to the worktree. Records remote `parent`. Destructive. |
+| `clone_file_multi` | `--remoterepotag`, `--filesandpaths`, `--token` | Clones the remote repository (local or HTTP) and writes a comma-separated list of files to the worktree. Records remote `parent`. Destructive. |
+| `clone_file_sparse` | `--remoterepotag`, `--fileandpath`, `--token` | Sparsely clones only the specified file(s) (single path or comma-separated list) and their OID histories without downloading unrelated blobs or commit history. Works over both local paths and `http(s)://` URLs. |
+| `fetch` | `--remote`, `--branch`, `--token`, args | Downloads missing commits, blobs, and refs from a remote (`origin` by default) into `.Forrest/serialized/remote_refs.json` (`<remote>/<branch>`) and merges remote tags without modifying the worktree. |
+| `pull` | `--remote`, `--branch`, `--token`, args | Fetches from a remote and fast-forwards or performs a 3-way merge into the current branch. Clean 3-way merges auto-commit; conflicts write markers, set `MERGE_HEAD`/`MERGE_CONFLICTS`, and exit 1. |
+| `push` | `--remote`, `--branch`, `--force` (`-f`), `--tags`, `--token`, args | Runs `pre-push`, then uploads missing commits and compressed blobs (and optional `--tags`) to the remote using `FORREST_TOKEN`, `--token`, or `auth.token` config. Rejects non-fast-forward updates unless `--force` is permitted. |
 | `serve` | `--listenAddr`, `--port` | Web binary only (`-d:forrestWeb`). Starts the multi-repository `mummy` HTTP server described in `docs/deploy.md` and `docs/api.md`. Optional flags override `FORREST_LISTEN_ADDR` and `FORREST_LISTEN_PORT`. |
 
 ## `.clearing`
@@ -76,14 +81,15 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | `.Forrest/COMMIT_EDITMSG` | commit message file passed to the `commit-msg` hook. A successful hook may rewrite it |
 | `.Forrest/hooks/pre-commit` | executable run before a commit object is written. A non-zero exit aborts the commit |
 | `.Forrest/hooks/commit-msg` | executable; argv is the message file path. A non-zero exit aborts the commit |
-| `.Forrest/hooks/pre-push` | executable reserved for `push`. Not invoked until HTTP sync |
-| `.Forrest/hooks/post-receive` | executable reserved for the server side of `push`. Not invoked until HTTP sync |
+| `.Forrest/hooks/pre-push` | executable run by `push` with `<remote> <url>` argv and `<localRef> <localOid> <remoteRef> <remoteOid>` on stdin. Non-zero exit aborts the push |
+| `.Forrest/hooks/post-receive` | executable run on the destination/server repository after a push updates a branch, receiving `<oldOid> <newOid> refs/heads/<branch>` on stdin |
 | `.Forrest/HEAD` | current branch name, or a 64-character commit OID when `HEAD` is detached |
 | `.Forrest/config.json` | local config. Overrides the global file per key |
 | `.Forrest/serialized/Forrest.json` | path to ordered file OIDs. Keys are `./relative/path` with `/` |
 | `.Forrest/serialized/index.json` | staged `IndexEntry` rows |
 | `.Forrest/serialized/deleted.json` | deleted tracked paths |
-| `.Forrest/serialized/remotes.json` | remote name to path |
+| `.Forrest/serialized/remotes.json` | remote name to local path or `http(s)://` URL |
+| `.Forrest/serialized/remote_refs.json` | cached remote-tracking branch tips (`remote -> branch -> oid`) resolvable as `<remote>/<branch>` |
 | `~/.forrestconfig.json` | global config. `FORREST_GLOBAL_CONFIG`, when set, is that file's path instead |
 
 `add` refuses a path that resolves outside the worktree, and a path that contains a NUL, a `..` segment, or a `.git` or `.Forrest` segment. Those commands exit 1.
@@ -92,4 +98,4 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 
 `.Forrest/hooks/` may contain `pre-commit`, `commit-msg`, `pre-push`, and `post-receive`. A missing hook, or a hook without the executable bit, is skipped. Each hook is started as a process with the hook path as the program and any extra values as argv. The command string is not passed through a shell. The worktree is the working directory. `FORREST_DIR` is the `.Forrest` directory and `FORREST_WORK_TREE` is the worktree.
 
-`commit` (including `--amend`), `cherry_pick`, and `rebase` run `pre-commit` and then `commit-msg`. `commit-msg` receives the path to `.Forrest/COMMIT_EDITMSG`. A non-zero exit aborts before the commit object is written. `rebase` keeps `REBASE_STATE.json` so `--continue` can retry after the hook succeeds. `pre-push` and `post-receive` use the same runner. Local commands do not call them yet.
+`commit` (including `--amend`), `cherry_pick`, and `rebase` run `pre-commit` and then `commit-msg`. `commit-msg` receives the path to `.Forrest/COMMIT_EDITMSG`. A non-zero exit aborts before the commit object is written. `rebase` keeps `REBASE_STATE.json` so `--continue` can retry after the hook succeeds. `push` runs `pre-push` with `[remoteName, remoteUrl]` as argv and `refs/heads/<branch> <localOid> refs/heads/<branch> <remoteOid>\n` on stdin, aborting before upload on a non-zero exit. After updating a branch, both local remotes and `Forrest serve` bare repositories invoke `post-receive` with `<oldOid> <newOid> refs/heads/<branch>\n` on stdin.

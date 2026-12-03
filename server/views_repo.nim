@@ -209,7 +209,8 @@ proc renderRepoTreePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     h.add("<section class=\"card empty-state\"><h2>This repository is empty</h2>" &
       "<p class=\"muted\">Bare Forrest storage is initialized on branch <code>" &
       escapeHtml(tree.ref_name) & "</code>. Push commits from your Forrest CLI or seed commits to start browsing files.</p>" &
-      "<p><code>Forrest remote add origin " & escapeHtml(cloneUrl) & "</code></p></section>")
+      "<p><code>Forrest set_remote --remotename=origin --remoteorigin=" & escapeHtml(cloneUrl) &
+      " &amp;&amp; Forrest push origin " & escapeHtml(tree.ref_name) & "</code></p></section>")
     return renderLayout(repo.ownerName & "/" & repo.name, ctx, h, extraScripts = @["/assets/js/repo.js"])
 
   if tree.has_latest_commit:

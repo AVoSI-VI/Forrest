@@ -1,4 +1,4 @@
-import std/[algorithm, os, sets, strutils, tables]
+import std/[algorithm, hashes, locks, os, sets, strutils, tables]
 
 import ../cli/[commitbase, data, diffcmd, inspect, logcmd, tagcmd]
 import ../lib/[diffengine, repopath, serializeinteractions]
@@ -19,6 +19,19 @@ type
     commitOid: string
     commit: COMMIT
     empty: bool
+
+proc newRepoLockPool*(): RepoLockPool =
+  result = RepoLockPool()
+  for i in 0 ..< RepoLockStripes:
+    initLock(result.locks[i])
+
+proc repoLockStripe*(repoKey: string): int {.gcsafe.} =
+  int(uint(hash(repoKey)) and uint(RepoLockStripes - 1))
+
+template withRepoWriteLock*(pool: RepoLockPool, repoKey: string, body: untyped) =
+  let stripeIdx = repoLockStripe(repoKey)
+  withLock pool.locks[stripeIdx]:
+    body
 
 proc shortOid*(oid: string): string {.gcsafe.} =
   if oid.len >= 8: oid[0 .. 7] else: oid
