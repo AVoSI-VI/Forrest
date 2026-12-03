@@ -10,6 +10,9 @@ requires "cligen >= 1.8.9"
 requires "jsony >= 1.1.5"
 requires "checksums >= 0.2.1"
 requires "zippy >= 0.10.16"
+requires "mummy >= 0.4.8"
+requires "tiny_sqlite >= 0.2.0"
+requires "nimcrypto >= 0.6.2"
 
 task buildCli, "Build the CLI-only Forrest binary":
   exec "nim c --hints:off -o:Forrest Forrest.nim"
@@ -17,7 +20,7 @@ task buildCli, "Build the CLI-only Forrest binary":
 task buildWeb, "Build the web-enabled Forrest binary":
   exec "nim c --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim"
 
-task test, "Build both binaries and run the CLI test suites":
+task test, "Build both binaries and run the CLI and web test suites":
   exec "nim c --hints:off -o:Forrest Forrest.nim"
   exec "nim c --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim"
   exec "nim c -r --hints:off tests/test_all.nim"
@@ -26,3 +29,5 @@ task test, "Build both binaries and run the CLI test suites":
   exec "nim c -r --hints:off tests/test_refs_worktree.nim"
   exec "nim c -r --hints:off tests/test_undo_stash.nim"
   exec "nim c -r --hints:off tests/test_inspect_rewrite_hooks.nim"
+  exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_store_contract.nim"
+  exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_web_auth_repos.nim"

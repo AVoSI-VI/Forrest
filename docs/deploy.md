@@ -7,7 +7,7 @@
 | `Forrest` | `nimble buildCli` | CLI only. `nim c -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
 | `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
 
-Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, and `tests/test_diff_log.nim`.
+Requires Nim `>= 2.2.4`. `nimble test` builds both binaries and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, `tests/test_diff_log.nim`, `tests/test_refs_worktree.nim`, `tests/test_undo_stash.nim`, `tests/test_inspect_rewrite_hooks.nim`, `tests/test_store_contract.nim`, and `tests/test_web_auth_repos.nim`.
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
@@ -21,7 +21,7 @@ Requires Nim `>= 2.2.4`. `nimble test` builds both and runs `tests/test_all.nim`
 | `dist/Forrest-web-<slug>[.exe]` | `nim c -d:release --opt:speed -d:forrestWeb --threads:on`. Includes `serve`. |
 | `dist/SHA256SUMS.txt` | SHA-256 of those two files, GNU `sha256sum` format (`hash  filename`). |
 
-The script checks `--help` (`serve` absent on the CLI binary, present on the web binary), checks that the serve stub string is only in the web binary, runs `init` and `status` with each binary in a temp directory, and checks the checksum file. `nim c -r tests/test_package.nim` runs that script for the host slug and checks the same outputs again.
+The script checks `--help` (`serve` absent on the CLI binary, present on the web binary), verifies that web server symbols (`FORREST_LISTEN_ADDR`) are present only in the web binary, checks `Forrest-web serve --help`, runs `init` and `status` with each binary in a temp directory, and checks the checksum file. `nim c -r tests/test_package.nim` runs that script for the host slug and checks the same outputs again.
 
 ```sh
 ./scripts/package-release.sh linux-amd64
@@ -47,9 +47,9 @@ After downloading a release, `sha256sum -c SHA256SUMS.txt` checks every file.
 
 ## `Forrest serve`
 
-`Forrest-web serve` listens on `127.0.0.1:7070` by default. Put a TLS reverse proxy in front when exposing it. Static files come from `FORREST_WEB_DIR`. Repository data lives at `<FORREST_DATA_DIR>/repos/<owner>/<repo>.Forrest`. The SQLite file is `<FORREST_DATA_DIR>/forrest.db`.
+`Forrest-web serve` starts the embedded `mummy` HTTP server on `127.0.0.1:7070` by default (optional `--listenAddr` and `--port` flags override env values). Put a TLS reverse proxy in front when exposing it. Static files come from `FORREST_WEB_DIR`. Repository data lives at `<FORREST_DATA_DIR>/repos/<owner>/<repo>.Forrest` in bare mode. The SQLite file is `<FORREST_DATA_DIR>/forrest.db` (opened in `WAL` mode with `busy_timeout = 5000` and `foreign_keys = ON`).
 
-This revision registers `serve` and exits 1 with `Forrest serve is not implemented yet`. The variables below are the host contract for the server implementation.
+For local development, run `./scripts/dev-serve.sh` (which builds `Forrest-web`, supplies a local dev secret key, and starts `Forrest-web serve`). The first user registered on an empty instance is promoted to `admin`; alternatively, set `FORREST_ADMIN_BOOTSTRAP_TOKEN` to allow one additional account to claim `admin` during registration.
 
 | variable | default | meaning |
 | --- | --- | --- |

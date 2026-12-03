@@ -10,11 +10,12 @@ proc repo_exists*(repoDir: string = ""): bool =
     let dir = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     dir.len > 0 and dirExists(dir)
 
-proc initialize_repo*(repoDir: string = "") =
+proc initialize_repo*(repoDir: string = "", bare: bool = false, defaultBranch: string = "") =
     let dir = if repoDir.len > 0: absolutePath(repoDir) else: absolutePath(getCurrentDir()) / ".Forrest"
-    let branch = default_branch_name(dir)
-    init_bare_or_work_repo(dir, bare = false)
-    ensure_staging_files(dir)
+    let branch = if defaultBranch.len > 0: defaultBranch else: default_branch_name(dir)
+    init_bare_or_work_repo(dir, bare = bare)
+    if not bare:
+        ensure_staging_files(dir)
     ensure_head_and_main(dir, branch)
 
 proc kind_paths(repoDir, kind, oid: string): tuple[sharded, legacy: string] =

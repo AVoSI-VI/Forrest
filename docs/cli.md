@@ -54,7 +54,7 @@ Two binaries share this command list:
 | `clone_repo` | `--remoterepotag` | Copies that remote's `.Forrest` directory onto `./.Forrest`, then reads the tree. Destructive. |
 | `clone_file_full` | `--remoterepotag`, `--fileandpath` | Copies the remote `.Forrest` and writes one file. Records remote `parent`. Destructive. |
 | `clone_file_multi` | `--remoterepotag`, `--filesandpaths` | Copies the remote `.Forrest` and writes a comma-separated file list. Records remote `parent`. Destructive. |
-| `serve` | | Web binary only. Starts the multi-repository server described in `docs/deploy.md` and `docs/api.md`. This revision prints `Forrest serve is not implemented yet` and exits 1. |
+| `serve` | `--listenAddr`, `--port` | Web binary only (`-d:forrestWeb`). Starts the multi-repository `mummy` HTTP server described in `docs/deploy.md` and `docs/api.md`. Optional flags override `FORREST_LISTEN_ADDR` and `FORREST_LISTEN_PORT`. |
 
 ## `.clearing`
 

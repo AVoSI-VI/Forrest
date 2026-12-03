@@ -6,7 +6,7 @@ import std/tables
 import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops, reflog, undo, stash, inspect, rewrite]
 
 when defined(forrestWeb):
-  import server/stub_serve
+  import server/http_app
 
 proc init()=
     ## initiallizes an empty Forrest repository under .Forrest/

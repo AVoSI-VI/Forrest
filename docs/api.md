@@ -16,16 +16,21 @@ Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form 
 | --- | --- | --- | --- |
 | `GET /healthz` | none | | `200 {"ok": true, "version": "..."}` |
 | `GET /api/v1/switches` | none | | `200 {"switches": {...}}` public subset |
-| `POST /api/v1/auth/register` | none, gated by `features.allow_registration` | `{username, email, password}` | `201 User` and session cookie |
-| `POST /api/v1/auth/login` | none | `{username_or_email, password}` | `200 User`, session cookie, CSRF token |
+| `POST /api/v1/auth/register` | none, gated by `features.allow_registration` | `{username, email, password, bootstrap_token?}` (or `X-Admin-Bootstrap-Token`) | `201 {user, csrf_token}` and session cookie (first user or valid one-time bootstrap token becomes `admin`) |
+| `POST /api/v1/auth/login` | none | `{username_or_email, password}` | `200 {user, csrf_token}` and session cookie |
 | `POST /api/v1/auth/logout` | session | CSRF token | `204` |
-| `POST /api/v1/auth/tokens` | session | `{name, scopes, expires_days}` | `201 {id, token, scopes}` |
-| `DELETE /api/v1/auth/tokens/:id` | session | | `204` |
+| `GET /api/v1/auth/me` | required | | `200 {user, csrf_token}` |
+| `GET /api/v1/auth/tokens` | required | | `200 {items: [TokenMeta]}` |
+| `POST /api/v1/auth/tokens` | session or token | `{name, scopes, expires_days}` | `201 {id, name, token, scopes, expires_at, created_at}` |
+| `DELETE /api/v1/auth/tokens/:id` | session or token | | `204` |
 | `GET /api/v1/repos` | optional | `?q=&owner=&page=&per_page=` | `200 {items: [Repo], total}` |
-| `POST /api/v1/repos` | required | `{name, description, is_private}` | `201 Repo` |
-| `GET /api/v1/repos/:owner/:repo` | repo-read | | `200 RepoDetail` |
+| `POST /api/v1/repos` | required | `{name, description, is_private}` | `201 Repo` (initializes bare `.Forrest` storage) |
+| `GET /api/v1/repos/:owner/:repo` | repo-read (private returns `404` to non-collaborators) | | `200 RepoDetail` (`head_oid`, `branches`, `tags`) |
 | `PATCH /api/v1/repos/:owner/:repo` | repo-owner or admin | `{description, is_private, default_branch}` | `200 Repo` |
-| `DELETE /api/v1/repos/:owner/:repo` | repo-owner or admin | | `204` |
+| `DELETE /api/v1/repos/:owner/:repo` | repo-owner or admin | | `204` (removes DB row and bare `.Forrest`) |
+| `GET /api/v1/repos/:owner/:repo/collaborators` | repo-owner or admin | | `200 {items: [{username, permission, added_at}]}` |
+| `PUT /api/v1/repos/:owner/:repo/collaborators/:username` | repo-owner or admin | `{permission}` (`read`, `write`, `admin`) | `200 {username, permission, added_at}` |
+| `DELETE /api/v1/repos/:owner/:repo/collaborators/:username` | repo-owner or admin | | `204` |
 | `GET /api/v1/repos/:owner/:repo/tree` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, entries}` |
 | `GET /api/v1/repos/:owner/:repo/blob` | repo-read | `?ref=&path=` | `200 {oid, path, size, is_binary, content, history}` |
 | `GET /api/v1/repos/:owner/:repo/raw` | repo-read, gated by `features.allow_raw_download` | `?ref=&path=` | `200` raw bytes, `Content-Disposition: inline` |
@@ -46,7 +51,7 @@ Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form 
 | `POST /api/v1/repos/:owner/:repo/pulls/:num/merge` | repo-write | `{message}` | `200 {merged: true, merge_commit_oid}` |
 | `POST /api/v1/reports` | required | `{target_type, target_id, reason}` | `201 ModerationReport` |
 
-HTML pages: `/`, `/explore`, `/:owner/:repo/...`, `/admin`, `/admin/switches`. Theme stylesheet: `GET /assets/switches.css`.
+HTML pages: `/`, `/explore`, `/login`, `/register`, `/settings/tokens`, `/new`, `/:owner/:repo`, `/:owner/:repo/settings`, `/admin`, `/admin/switches`. Static assets: `GET /assets/css/*`, `GET /assets/js/*`. Theme stylesheet: `GET /assets/switches.css`.
 
 ## Admin routes
 

@@ -1,0 +1,187 @@
+import std/[locks, os, strutils]
+
+import jsony, mummy, mummy/routers
+
+import ../lib/repopath
+import config, errors, middleware, routes_auth, routes_repos_meta, views_layout
+import store/[mem_store, sqlite_store, store_iface]
+
+type
+  HealthDto = object
+    ok: bool
+    version: string
+
+proc openStoreForConfig*(cfg: ServerConfig): Store =
+  case cfg.storeKind
+  of "mem":
+    Store(newMemStore())
+  of "sqlite":
+    let dbPath = absolutePath(cfg.dataDir) / "forrest.db"
+    Store(newSqliteStore(dbPath))
+  else:
+    raise newException(ValueError, "unsupported FORREST_STORE: " & cfg.storeKind)
+
+proc newAppState*(cfg: ServerConfig, store: Store = nil): AppState =
+  validateConfig(cfg)
+  let activeStore = if store != nil: store else: openStoreForConfig(cfg)
+  discard activeStore.sweepExpiredSessions(cfg.nowIso())
+  result = AppState(
+    config: cfg,
+    store: activeStore,
+    rateLimiter: newRateLimiter(cfg.rateLimitRpm),
+    bootstrapUsed: false
+  )
+  initLock(result.bootstrapLock)
+
+proc assetContentType(path: string): string {.gcsafe.} =
+  if path.endsWith(".css"): "text/css; charset=utf-8"
+  elif path.endsWith(".js"): "application/javascript; charset=utf-8"
+  elif path.endsWith(".svg"): "image/svg+xml"
+  else: "application/octet-stream"
+
+proc handleStaticAsset(state: AppState, req: Request, subdir: string) {.gcsafe.} =
+  let name = req.pathParams["file"]
+  if name.len == 0 or '\0' in name or '/' in name or '\\' in name or ".." in name:
+    raise errBadRequest("path.invalid", "invalid asset path")
+  let webRoot = canonical_path(absolutePath(state.config.webDir))
+  let target = canonical_path(webRoot / subdir / name)
+  if not isRelativeTo(target, webRoot) or not fileExists(target):
+    raise errNotFound("route.not_found", "asset not found")
+  var headers: HttpHeaders
+  headers["Content-Type"] = assetContentType(target)
+  headers["Cache-Control"] = "public, max-age=300"
+  securityHeaders(headers)
+  req.respond(200, headers, readFile(target))
+
+proc handleError(state: AppState, req: Request, e: ref Exception) {.gcsafe.} =
+  if e of AppError:
+    let ae = cast[ref AppError](e)
+    if wantsJson(req):
+      respondError(req, ae.status, ae.code, ae.msg)
+    else:
+      var ctx = AuthContext()
+      try:
+        ctx = resolveAuth(state, req)
+      except CatchableError:
+        discard
+      let body = "<section class=\"card\"><h1>" & $ae.status & " &mdash; " &
+        escapeHtml(ae.code) & "</h1><p>" & escapeHtml(ae.msg) & "</p>" &
+        "<p><a href=\"/explore\" class=\"btn\">Back to Explore</a></p></section>"
+      respondHtml(req, ae.status, renderLayout("Error", ctx, body))
+    return
+  if e of StoreError:
+    let se = cast[ref StoreError](e)
+    if se.kind == seConflict:
+      respondError(req, 409, "input.invalid", se.msg)
+      return
+    respondError(req, 503, "store.unavailable", "database error")
+    return
+  respondError(req, 500, "server.error", "internal server error")
+
+proc buildRouter*(state: AppState): Router =
+  var router: Router
+  template wrap(fn: untyped): RequestHandler =
+    proc(req: Request) {.gcsafe.} =
+      fn(state, req)
+
+  # Health
+  router.get("/healthz", proc(req: Request) {.gcsafe.} =
+    respondJson(req, 200, HealthDto(ok: true, version: ForrestVersion).toJson())
+  )
+
+  # Static assets
+  router.get("/assets/css/@file", proc(req: Request) {.gcsafe.} =
+    handleStaticAsset(state, req, "css")
+  )
+  router.get("/assets/js/@file", proc(req: Request) {.gcsafe.} =
+    handleStaticAsset(state, req, "js")
+  )
+
+  # Auth & token API
+  router.post("/api/v1/auth/register", wrap(handleApiRegister))
+  router.post("/api/v1/auth/login", wrap(handleApiLogin))
+  router.post("/api/v1/auth/logout", wrap(handleApiLogout))
+  router.get("/api/v1/auth/me", wrap(handleApiMe))
+  router.get("/api/v1/auth/tokens", wrap(handleApiListTokens))
+  router.post("/api/v1/auth/tokens", wrap(handleApiCreateToken))
+  router.delete("/api/v1/auth/tokens/@id", wrap(handleApiDeleteToken))
+
+  # Repository & collaborator API
+  router.get("/api/v1/repos", wrap(handleApiListRepos))
+  router.post("/api/v1/repos", wrap(handleApiCreateRepo))
+  router.get("/api/v1/repos/@owner/@repo", wrap(handleApiGetRepo))
+  router.patch("/api/v1/repos/@owner/@repo", wrap(handleApiPatchRepo))
+  router.delete("/api/v1/repos/@owner/@repo", wrap(handleApiDeleteRepo))
+  router.get("/api/v1/repos/@owner/@repo/collaborators", wrap(handleApiListCollaborators))
+  router.put("/api/v1/repos/@owner/@repo/collaborators/@username", wrap(handleApiPutCollaborator))
+  router.delete("/api/v1/repos/@owner/@repo/collaborators/@username", wrap(handleApiDeleteCollaborator))
+
+  # HTML pages
+  router.get("/", wrap(handleGetExplore))
+  router.get("/explore", wrap(handleGetExplore))
+  router.get("/login", wrap(handleGetLogin))
+  router.post("/login", wrap(handlePostLogin))
+  router.get("/register", wrap(handleGetRegister))
+  router.post("/register", wrap(handlePostRegister))
+  router.post("/logout", wrap(handlePostLogout))
+  router.get("/settings/tokens", wrap(handleGetTokensPage))
+  router.post("/settings/tokens", wrap(handlePostTokensPage))
+  router.post("/settings/tokens/@id/delete", wrap(handlePostDeleteTokenPage))
+  router.get("/new", wrap(handleGetNewRepo))
+  router.post("/new", wrap(handlePostNewRepo))
+  router.get("/@owner/@repo", wrap(handleGetRepoPage))
+  router.get("/@owner/@repo/settings", wrap(handleGetRepoSettings))
+  router.post("/@owner/@repo/settings", wrap(handlePostRepoSettings))
+  router.post("/@owner/@repo/settings/collaborators", wrap(handlePostAddCollaborator))
+  router.post("/@owner/@repo/settings/collaborators/@username/delete", wrap(handlePostRemoveCollaborator))
+  router.post("/@owner/@repo/settings/delete", wrap(handlePostDeleteRepo))
+
+  router.notFoundHandler = proc(req: Request) {.gcsafe.} =
+    if wantsJson(req):
+      respondError(req, 404, "route.not_found", "route not found")
+    else:
+      var ctx = AuthContext()
+      try:
+        ctx = resolveAuth(state, req)
+      except CatchableError:
+        discard
+      let body = "<section class=\"card\"><h1>404 &mdash; Not Found</h1>" &
+        "<p class=\"muted\">The requested page could not be found.</p>" &
+        "<p><a href=\"/explore\" class=\"btn\">Explore repositories</a></p></section>"
+      respondHtml(req, 404, renderLayout("Not Found", ctx, body))
+
+  router.methodNotAllowedHandler = proc(req: Request) {.gcsafe.} =
+    respondError(req, 405, "route.not_found", "method not allowed")
+
+  router.errorHandler = proc(req: Request, e: ref Exception) {.gcsafe.} =
+    handleError(state, req, e)
+
+  router
+
+proc createHttpServer*(state: AppState, workerThreads: int = 4): Server =
+  let router = buildRouter(state)
+  let handler = router.toHandler()
+  # Allow slightly larger body into mummy so checkBodyLimit returns JSON 413 payload.too_large.
+  let mummyCap = state.config.maxBodyBytes + 65_536
+  newServer(handler, workerThreads = workerThreads, maxBodyLen = mummyCap)
+
+proc serve*(listenAddr: string = "", port: int = 0) =
+  ## start the multi-repository Forrest web server
+  var cfg: ServerConfig
+  try:
+    cfg = loadConfigFromEnv()
+    if listenAddr.len > 0:
+      cfg.listenAddr = listenAddr
+    if port > 0:
+      cfg.listenPort = port
+    validateConfig(cfg)
+  except CatchableError as e:
+    stderr.writeLine("configuration error: " & e.msg)
+    quit(QuitFailure)
+
+  let state = newAppState(cfg)
+  defer: state.store.closeStore()
+  let server = createHttpServer(state)
+  echo "Forrest serve listening on http://" & cfg.listenAddr & ":" & $cfg.listenPort &
+    " (store=" & cfg.storeKind & ", data=" & absolutePath(cfg.dataDir) & ")"
+  server.serve(Port(cfg.listenPort), cfg.listenAddr)
