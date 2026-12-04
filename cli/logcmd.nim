@@ -43,7 +43,7 @@ proc take_ready(ready: var seq[string], nodes: Table[string, WalkNode]): string 
 proc under_limit(count, limit: int): bool =
     limit == 0 or count < limit
 
-proc walk_commits(start, repo, pathKey: string, limit: int): tuple[items: seq[tuple[oid: string, commit: COMMIT]], error: string] =
+proc walk_commits*(start, repo, pathKey: string, limit: int): tuple[items: seq[tuple[oid: string, commit: COMMIT]], error: string] =
     ## Children before parents. Among ready commits, the newest timestamp is next.
     let graph = load_graph(start, repo)
     if graph.error.len > 0:
@@ -86,17 +86,11 @@ proc walk_commits(start, repo, pathKey: string, limit: int): tuple[items: seq[tu
             if touches(graph.nodes[oid].commit, pathKey):
                 result.items.add((oid, graph.nodes[oid].commit))
 
-proc subject_of(message: string): string =
-    let trimmed = message.strip()
-    if trimmed.len == 0:
-        return ""
-    trimmed.splitLines()[0].strip()
-
 proc short_oid(oid: string): string =
     if oid.len > 8: oid[0 .. 7] else: oid
 
 proc oneline_line(oid: string, commit: COMMIT): string =
-    let subject = subject_of(commit.commitMessage)
+    let subject = commit_subject(commit.commitMessage)
     if subject.len == 0:
         short_oid(oid) & "\n"
     else:

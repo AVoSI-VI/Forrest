@@ -12,16 +12,13 @@ proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
 proc head_tips(repo: string): Table[string, string] =
-    result = initTable[string, string]()
     let oid = current_commit_oid(repo)
     if oid.len == 0:
-        return
+        return initTable[string, string]()
     let loaded = load_commit(oid, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
-    for path, history in loaded.commit.commitContent.pairs:
-        if history.len > 0:
-            result[path] = history[^1]
+    snapshot_tips(loaded.commit.commitContent)
 
 proc is_tracked_key(key: string, headTips: Table[string, string],
         objectMap: Table[string, seq[string]], deleted: seq[string],
@@ -48,26 +45,6 @@ proc all_tracked_keys(headTips: Table[string, string],
     for k in seen:
         result.add(k)
     result.sort()
-
-proc remove_empty_parents(worktree, filePath: string) =
-    let root = canonical_path(worktree)
-    var dir = parentDir(canonical_path(filePath))
-    while dir.len > 0 and dir != root and isRelativeTo(dir, root):
-        if not dirExists(dir):
-            break
-        var hasEntry = false
-        for kind, path in walkDir(dir):
-            discard kind
-            discard path
-            hasEntry = true
-            break
-        if hasEntry:
-            break
-        try:
-            removeDir(dir)
-        except CatchableError:
-            break
-        dir = parentDir(dir)
 
 proc join_repo_key(baseKey, relSuffix: string): string =
     let cleanRel = relSuffix.replace('\\', '/').strip(chars = {'/'})

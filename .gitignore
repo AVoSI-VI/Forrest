@@ -20,3 +20,12 @@ tests/test_package
 tests/test_storage_config
 tests/test_diff_log
 tests/test_refs_worktree
+tests/test_undo_stash
+tests/test_inspect_rewrite_hooks
+tests/test_store_contract
+tests/test_web_auth_repos
+tests/test_web_repo_browser
+tests/test_http_sync
+tests/test_web_issues_pulls
+tests/test_web_admin
+tests/test_switches

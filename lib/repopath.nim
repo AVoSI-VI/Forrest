@@ -178,6 +178,28 @@ proc worktree_file*(worktree, key: string): string =
             return ""
         result = result / part
 
+proc normalize_bare_repo_path*(raw: string): tuple[kind: PathClass, key: string] =
+    ## Pure, CWD-independent repo-relative path validator for bare repos and HTTP APIs.
+    ## Rejects NUL bytes, absolute prefixes, drive letters, `..`, `.Forrest`, and `.git`.
+    if '\0' in raw:
+        return (pathInvalid, "")
+    let unified = raw.replace('\\', '/')
+    if unified.len == 0 or unified == "." or unified == "./":
+        return (pathOk, ".")
+    if unified[0] == '/' or drive_prefix(unified).len > 0:
+        return (pathInvalid, "")
+    var parts: seq[string] = @[]
+    for seg in unified.split('/'):
+        if seg.len == 0 or seg == ".":
+            continue
+        let low = seg.toLowerAscii
+        if seg == ".." or low == ".forrest" or low == ".git":
+            return (pathInvalid, "")
+        parts.add(seg)
+    if parts.len == 0:
+        return (pathOk, ".")
+    (pathOk, "./" & parts.join("/"))
+
 proc user_path_key*(raw, worktree: string): tuple[key, error: string] =
     ## Maps one CLI path to a repo key. An empty raw path is no filter.
     if raw.len == 0:
@@ -189,10 +211,30 @@ proc user_path_key*(raw, worktree: string): tuple[key, error: string] =
         return ("", "path is outside the repository: " & raw)
     (classed.key, "")
 
+proc repo_path_key*(raw, repoDir: string): tuple[key, error: string] =
+    ## Maps a path to a repo key using bare-relative rules for bare repos and worktree rules otherwise.
+    if raw.len == 0:
+        return ("", "")
+    if is_bare_repo(repoDir):
+        let classed = normalize_bare_repo_path(raw)
+        if classed.kind != pathOk:
+            return ("", "path is invalid: " & raw)
+        return (classed.key, "")
+    user_path_key(raw, worktree_root(repoDir))
+
 proc user_path_keys*(raws: seq[string], worktree: string): tuple[keys: seq[string], error: string] =
     result.keys = @[]
     for raw in raws:
         let one = user_path_key(raw, worktree)
+        if one.error.len > 0:
+            return (@[], one.error)
+        if one.key.len > 0:
+            result.keys.add(one.key)
+
+proc repo_path_keys*(raws: seq[string], repoDir: string): tuple[keys: seq[string], error: string] =
+    result.keys = @[]
+    for raw in raws:
+        let one = repo_path_key(raw, repoDir)
         if one.error.len > 0:
             return (@[], one.error)
         if one.key.len > 0:
@@ -226,6 +268,27 @@ type
     WalkItem* = object
         path*: string
         isDir*: bool
+
+proc remove_empty_parents*(worktree, filePath: string) =
+    ## Removes empty parent directories of `filePath` strictly inside `worktree`.
+    let root = canonical_path(worktree)
+    var dir = parentDir(canonical_path(filePath))
+    while dir.len > 0 and dir != root and isRelativeTo(dir, root):
+        if not dirExists(dir):
+            break
+        var hasEntry = false
+        for kind, path in walkDir(dir):
+            discard kind
+            discard path
+            hasEntry = true
+            break
+        if hasEntry:
+            break
+        try:
+            removeDir(dir)
+        except CatchableError:
+            break
+        dir = parentDir(dir)
 
 proc walk_worktree*(root: string): tuple[files, dirs: seq[string]] =
     ## Files and directories under `root`, not descending into `.Forrest` or `.git`.
