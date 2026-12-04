@@ -19,7 +19,7 @@ type
     clock*: ClockProc
 
 const
-  ForrestVersion* = "0.2.0"
+  ForrestVersion* = "1.0.0"
   DefaultPbkdf2Iterations* = 210_000
 
 proc defaultClock*(): Time {.gcsafe.} =

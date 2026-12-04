@@ -5,6 +5,8 @@ import std/[macros, tables]
 
 import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops, reflog, undo, stash, inspect, rewrite, sync]
 
+const ForrestCliVersion* = "1.0.0"
+
 when defined(forrestWeb):
   import server/http_app
 
@@ -258,6 +260,7 @@ macro dispatchForrest(cmds: varargs[untyped]): untyped =
 
 when isMainModule:
   import cligen
+  clCfg.version = ForrestCliVersion
   dispatchForrest(
     [init],
     [Forrest.hash_object, help={"filename": "requires a filename to hash"}],
