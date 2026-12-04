@@ -163,10 +163,18 @@ proc mergePullCore(state: AppState, repo: RepoRecord, user: UserRecord,
       repo.defaultBranch, nowStr)
     return (mergeRes, updatedPr)
 
+proc loadPullReadableRepo(state: AppState, req: Request,
+    ctx: AuthContext): RepoRecord {.gcsafe.} =
+  loadCollabReadableRepo(state, req, ctx, ctx.switches.pullsEnabled, "pull requests are disabled")
+
+proc loadPullWritableRepo(state: AppState, req: Request, ctx: AuthContext,
+    formCsrf: string = ""): RepoRecord {.gcsafe.} =
+  loadCollabWritableRepo(state, req, ctx, formCsrf, ctx.switches.pullsEnabled, "pull requests are disabled")
+
 # JSON API handlers
 proc handleApiCompare*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadPullReadableRepo(state, req, ctx)
   let src = req.queryParams["source"].strip()
   let tgtRaw = req.queryParams["target"].strip()
   let tgt = if tgtRaw.len > 0: tgtRaw else: repo.defaultBranch
@@ -177,7 +185,7 @@ proc handleApiCompare*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleApiListPulls*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadPullReadableRepo(state, req, ctx)
   let st = req.queryParams["state"].strip().toLowerAscii
   if st.len > 0 and st notin ["open", "merged", "closed", "all"]:
     raise errBadRequest("input.invalid", "state must be open, merged, closed, or all")
@@ -195,7 +203,7 @@ proc handleApiCreatePull*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadPullWritableRepo(state, req, ctx)
   var body: CreatePullBody
   try:
     body = req.body.fromJson(CreatePullBody)
@@ -239,7 +247,7 @@ proc respondPullDetailHtml(state: AppState, req: Request, ctx: AuthContext,
 
 proc handleApiGetPull*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadPullReadableRepo(state, req, ctx)
   let pr = loadPrOrNotFound(state, repo.id, req.pathParams["num"])
   let preview = buildPreviewForPr(repo, pr)
   var cDtos: seq[PrCommentDto] = @[]
@@ -263,7 +271,7 @@ proc handleApiPatchPull*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadPullWritableRepo(state, req, ctx)
   let pr = loadPrOrNotFound(state, repo.id, req.pathParams["num"])
   let canMod = canModerateRepo(state.store, repo, ctx.user)
   let isAuthor = ctx.user.get().id == pr.authorId
@@ -301,7 +309,7 @@ proc handleApiCreatePrComment*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadPullWritableRepo(state, req, ctx)
   let pr = loadPrOrNotFound(state, repo.id, req.pathParams["num"])
   if pr.isLocked:
     raise errLocked("thread.locked", "pull request conversation is locked")
@@ -320,7 +328,7 @@ proc handleApiMergePull*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadPullWritableRepo(state, req, ctx)
   let num = parseCollabNumber(req.pathParams["num"], "pull.not_found")
   var msg = ""
   if req.body.strip().len > 0:
@@ -340,7 +348,7 @@ proc handleApiMergePull*(state: AppState, req: Request) {.gcsafe.} =
 # HTML page handlers
 proc handleGetPullsPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadPullReadableRepo(state, req, ctx)
   let refs = listRepoRefs(repo.diskPath)
   var st = req.queryParams["state"].strip().toLowerAscii
   if st notin ["open", "merged", "closed", "all"]:
@@ -373,7 +381,7 @@ proc handleGetNewPullPage*(state: AppState, req: Request) {.gcsafe.} =
   if not ctx.authenticated:
     respondRedirect(req, "/login")
     return
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadPullReadableRepo(state, req, ctx)
   if repo.isArchived:
     raise errForbidden("repo.archived", "repository is archived")
   let refs = listRepoRefs(repo.diskPath)
@@ -393,7 +401,7 @@ template requireHtmlPost(state: AppState, req: Request, ctxSym, formSym, repoSym
     respondRedirect(req, "/login")
     return
   let formSym = parseFormBody(req.body)
-  let repoSym = loadCollabWritableRepo(state, req, ctxSym, formSym.getOrDefault("_csrf"))
+  let repoSym = loadPullWritableRepo(state, req, ctxSym, formSym.getOrDefault("_csrf"))
 
 proc handlePostNewPullPage*(state: AppState, req: Request) {.gcsafe.} =
   requireHtmlPost(state, req, ctx, form, repo)
@@ -417,12 +425,13 @@ proc handlePostNewPullPage*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleGetPullDetailPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadPullReadableRepo(state, req, ctx)
   let pr = loadPrOrNotFound(state, repo.id, req.pathParams["num"])
   var tab = req.queryParams["tab"].strip().toLowerAscii
   if tab notin ["conversation", "commits", "files"]:
     tab = "conversation"
-  let diffMode = if req.queryParams["diff"].strip().toLowerAscii == "split": "split" else: "unified"
+  let diffParam = req.queryParams["diff"].strip().toLowerAscii
+  let diffMode = if diffParam in ["unified", "split"]: diffParam else: ctx.switches.diffStyle
   respondPullDetailHtml(state, req, ctx, repo, pr, tab, diffMode)
 
 proc handlePostPrCommentPage*(state: AppState, req: Request) {.gcsafe.} =

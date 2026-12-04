@@ -266,9 +266,11 @@ Merging a non-open, already-up-to-date, unrelated, or conflicting pull request r
 | `PATCH /api/v1/admin/reports/:id` | admin or mod | `{status?, resolution_note?, action?}` | `200 ModerationReport` |
 | `DELETE /api/v1/admin/comments/:kind/:id` | admin or mod | `{reason?}` (`kind`: `issue` or `pr`) | `204` (scrubs body and sets `is_redacted=true`) |
 | `GET /api/v1/admin/audit` | admin | `?actor=&action=&page=&per_page=` | `200 {items: [AuditEntry], total}` |
-| `GET /api/v1/admin/switches` | admin | | `200 {categories, switches: [SwitchDefWithValue]}` |
-| `PATCH /api/v1/admin/switches` | admin | `{updates: {key: value}}` | `200 {updated: [SwitchDefWithValue]}` |
-| `POST /api/v1/admin/switches/reset` | admin | `{keys: [...]}` empty resets all | `200 {switches: [SwitchDefWithValue]}` |
+| `GET /api/v1/admin/switches` | admin | | `200 {revision, categories, switches: [SwitchDefWithValue]}` |
+| `PATCH /api/v1/admin/switches` | admin | `{updates: {key: value}}` | `200 {revision, updated: [SwitchDefWithValue], switches: [SwitchDefWithValue]}` |
+| `POST /api/v1/admin/switches/reset` | admin | `{keys: [...]}` empty resets all | `200 {revision, switches: [SwitchDefWithValue]}` |
+| `GET /api/v1/admin/switches/export` | admin | | `200 {format, revision, switches: {key: value}}` (`Content-Disposition: attachment`) |
+| `POST /api/v1/admin/switches/import` | admin | `{switches: {key: value}}` | `200 {revision, updated: [SwitchDefWithValue], switches: [SwitchDefWithValue]}` |
 
 `POST /api/v1/reports` accepts `target_type` in `user`, `repo`, `issue`, `pull_request`, `issue_comment`, or `pr_comment`, numeric `target_id`, and `reason` (`1..2000` chars); private repository targets that the caller cannot read return `404 repo.not_found`. `PATCH /api/v1/admin/reports/:id` supports optional `action` values `none`, `lock_thread`, `redact_comment`, `redact_and_lock`, and `suspend_user` (the `suspend_user` action requires `admin` role and returns `403 auth.forbidden` for moderators).
 

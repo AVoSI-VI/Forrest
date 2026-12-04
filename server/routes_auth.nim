@@ -84,6 +84,8 @@ proc issueSession*(state: AppState, req: Request,
 
 proc registerUserCore*(state: AppState, req: Request,
     username, email, password, bootstrapToken: string): tuple[user: UserRecord, cookieHeader, csrfToken: string] {.gcsafe.} =
+  requireFeature(state.switches.snapshot().allowRegistration,
+    "user registration is currently disabled")
   let u = username.strip()
   let em = email.strip()
   if not isValidIdentifier(u):
@@ -280,6 +282,7 @@ proc handleGetRegister*(state: AppState, req: Request) {.gcsafe.} =
   if ctx.authenticated:
     respondRedirect(req, "/explore")
     return
+  requireFeature(ctx.switches.allowRegistration, "user registration is currently disabled")
   respondHtml(req, 200, renderRegisterPage(ctx))
 
 proc handlePostRegister*(state: AppState, req: Request) {.gcsafe.} =

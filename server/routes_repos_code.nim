@@ -104,6 +104,7 @@ proc handleApiBlob*(state: AppState, req: Request) {.gcsafe.} =
   let repo = loadReadableCodeRepo(state, req, ctx).repo
   let blob = getRepoBlob(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
     req.queryParams["oid"], repo.defaultBranch)
+  let historyItems = if ctx.switches.showOidTimeline: blob.history else: @[]
   let dto = ApiBlobDto(
     `ref`: blob.ref_name,
     commit_oid: blob.commit_oid,
@@ -113,12 +114,13 @@ proc handleApiBlob*(state: AppState, req: Request) {.gcsafe.} =
     is_binary: blob.is_binary,
     truncated: blob.truncated,
     content: blob.content,
-    history: blob.history
+    history: historyItems
   )
   respondJson(req, 200, dto.toJson())
 
 proc handleApiRaw*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
+  requireFeature(ctx.switches.allowRawDownload, "raw file downloads are disabled")
   let repo = loadReadableCodeRepo(state, req, ctx).repo
   let raw = getRepoRawBlob(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
     req.queryParams["oid"], repo.defaultBranch)
@@ -127,10 +129,13 @@ proc handleApiRaw*(state: AppState, req: Request) {.gcsafe.} =
 proc handleApiCommits*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
   let repo = loadReadableCodeRepo(state, req, ctx).repo
-  let limit = parseIntParam(req.queryParams["limit"], 30, 1, 100)
+  let limit = parseIntParam(req.queryParams["limit"], ctx.switches.commitPageSize, 1, 100)
   let offset = parseIntParam(req.queryParams["offset"], 0, 0, 100_000)
-  let res = getRepoCommits(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
+  var res = getRepoCommits(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
     repo.defaultBranch, limit, offset)
+  if not ctx.switches.showCommitEmails:
+    for i in 0 ..< res.items.len:
+      res.items[i].author_email = ""
   let dto = ApiCommitsDto(
     `ref`: res.ref_name,
     commit_oid: res.commit_oid,
@@ -143,14 +148,19 @@ proc handleApiCommits*(state: AppState, req: Request) {.gcsafe.} =
 proc handleApiCommitDetail*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
   let repo = loadReadableCodeRepo(state, req, ctx).repo
-  let detail = getRepoCommitDetail(repo.diskPath, req.pathParams["oid"])
+  var detail = getRepoCommitDetail(repo.diskPath, req.pathParams["oid"])
+  if not ctx.switches.showCommitEmails:
+    detail.author_email = ""
   respondJson(req, 200, detail.toJson())
 
 proc handleApiBlame*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
   let repo = loadReadableCodeRepo(state, req, ctx).repo
-  let blamed = getRepoBlame(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
+  var blamed = getRepoBlame(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
     repo.defaultBranch)
+  if not ctx.switches.showCommitEmails:
+    for i in 0 ..< blamed.lines.len:
+      blamed.lines[i].author_email = ""
   let dto = ApiBlameDto(
     `ref`: blamed.ref_name,
     commit_oid: blamed.commit_oid,
@@ -162,6 +172,7 @@ proc handleApiBlame*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleApiGrep*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
+  requireFeature(ctx.switches.enableCodeSearch, "code search is disabled")
   let repo = loadReadableCodeRepo(state, req, ctx).repo
   let res = getRepoGrep(
     repo.diskPath,
@@ -202,6 +213,8 @@ proc handleGetRepoBlobPage*(state: AppState, req: Request) {.gcsafe.} =
   var tab = req.queryParams["tab"].strip().toLowerAscii
   if tab notin ["code", "blame", "history"]:
     tab = "code"
+  if tab == "history" and not ctx.switches.showOidTimeline:
+    tab = "code"
   let blob = getRepoBlob(repo.diskPath, rawRef, rawPath, reqOid, repo.defaultBranch)
   var blame = BlameView()
   if tab == "blame":
@@ -224,6 +237,7 @@ proc handleGetRepoBlamePage*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleGetRepoRawPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
+  requireFeature(ctx.switches.allowRawDownload, "raw file downloads are disabled")
   let repo = loadReadableCodeRepo(state, req, ctx).repo
   let raw = getRepoRawBlob(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
     req.queryParams["oid"], repo.defaultBranch)
@@ -233,7 +247,7 @@ proc handleGetRepoCommitsPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
   let repo = loadReadableCodeRepo(state, req, ctx).repo
   let refs = listRepoRefs(repo.diskPath)
-  let limit = parseIntParam(req.queryParams["limit"], 30, 1, 100)
+  let limit = parseIntParam(req.queryParams["limit"], ctx.switches.commitPageSize, 1, 100)
   let offset = parseIntParam(req.queryParams["offset"], 0, 0, 100_000)
   let commits = getRepoCommits(repo.diskPath, req.queryParams["ref"], req.queryParams["path"],
     repo.defaultBranch, limit, offset)
@@ -247,7 +261,9 @@ proc handleGetRepoCommitDetailPage*(state: AppState, req: Request) {.gcsafe.} =
   let refs = listRepoRefs(repo.diskPath)
   let detail = getRepoCommitDetail(repo.diskPath, req.pathParams["oid"])
   let diffParam = req.queryParams["diff"].strip().toLowerAscii
-  let diffMode = if diffParam == "split": "split" else: "unified"
+  let diffMode =
+    if diffParam in ["unified", "split"]: diffParam
+    else: ctx.switches.diffStyle
   let cloneUrl = repoCloneUrl(state, req, repo)
   let canManage = canAdminRepo(state.store, repo, ctx.user)
   respondHtml(req, 200, renderRepoCommitDetailPage(ctx, repo, refs, detail, diffMode, cloneUrl, canManage))
@@ -262,6 +278,7 @@ proc handleGetRepoRefsPage*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleGetRepoSearchPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
+  requireFeature(ctx.switches.enableCodeSearch, "code search is disabled")
   let repo = loadReadableCodeRepo(state, req, ctx).repo
   let refs = listRepoRefs(repo.diskPath)
   let rawRef = req.queryParams["ref"].strip()

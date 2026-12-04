@@ -68,7 +68,10 @@ proc canModerateRepo*(store: Store, repo: RepoRecord,
   canWriteRepo(store, repo, user) or isSiteModOrAdmin(user)
 
 proc loadCollabReadableRepo*(state: AppState, req: Request,
-    ctx: AuthContext): RepoRecord {.gcsafe.} =
+    ctx: AuthContext, featureEnabled: bool = true,
+    featureMsg: string = ""): RepoRecord {.gcsafe.} =
+  if featureMsg.len > 0:
+    requireFeature(featureEnabled, featureMsg)
   let repo = loadReadableRepo(state, ctx, req.pathParams["owner"], req.pathParams["repo"])
   if repo.isQuarantined and not isSiteAdmin(ctx.user):
     raise errLocked("repo.quarantined", "repository is quarantined")
@@ -77,7 +80,10 @@ proc loadCollabReadableRepo*(state: AppState, req: Request,
   repo
 
 proc loadCollabWritableRepo*(state: AppState, req: Request, ctx: AuthContext,
-    formCsrf: string = ""): RepoRecord {.gcsafe.} =
+    formCsrf: string = "", featureEnabled: bool = true,
+    featureMsg: string = ""): RepoRecord {.gcsafe.} =
+  if featureMsg.len > 0:
+    requireFeature(featureEnabled, featureMsg)
   requireAuth(ctx)
   requireCsrf(req, ctx, formCsrf)
   requireTokenScope(ctx, "repo:write")
@@ -85,6 +91,14 @@ proc loadCollabWritableRepo*(state: AppState, req: Request, ctx: AuthContext,
   if repo.isArchived:
     raise errForbidden("repo.archived", "repository is archived")
   repo
+
+proc loadIssueReadableRepo(state: AppState, req: Request,
+    ctx: AuthContext): RepoRecord {.gcsafe.} =
+  loadCollabReadableRepo(state, req, ctx, ctx.switches.issuesEnabled, "issues are disabled")
+
+proc loadIssueWritableRepo(state: AppState, req: Request, ctx: AuthContext,
+    formCsrf: string = ""): RepoRecord {.gcsafe.} =
+  loadCollabWritableRepo(state, req, ctx, formCsrf, ctx.switches.issuesEnabled, "issues are disabled")
 
 proc parseCollabNumber*(raw, notFoundCode: string): int64 {.gcsafe.} =
   try:
@@ -169,7 +183,7 @@ proc toIssueCommentDto(c: IssueCommentRecord): IssueCommentDto {.gcsafe.} =
 # JSON API handlers
 proc handleApiListIssues*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadIssueReadableRepo(state, req, ctx)
   let st = req.queryParams["state"].strip().toLowerAscii
   if st.len > 0 and st notin ["open", "closed", "all"]:
     raise errBadRequest("input.invalid", "state must be open, closed, or all")
@@ -188,7 +202,7 @@ proc handleApiCreateIssue*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadIssueWritableRepo(state, req, ctx)
   var body: CreateIssueBody
   try:
     body = req.body.fromJson(CreateIssueBody)
@@ -203,7 +217,7 @@ proc handleApiCreateIssue*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleApiGetIssue*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadIssueReadableRepo(state, req, ctx)
   let num = parseCollabNumber(req.pathParams["num"], "issue.not_found")
   let issOpt = state.store.getIssueByNumber(repo.id, num)
   if issOpt.isNone:
@@ -224,7 +238,7 @@ proc handleApiPatchIssue*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadIssueWritableRepo(state, req, ctx)
   let num = parseCollabNumber(req.pathParams["num"], "issue.not_found")
   let issOpt = state.store.getIssueByNumber(repo.id, num)
   if issOpt.isNone:
@@ -263,7 +277,7 @@ proc handleApiCreateIssueComment*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
   checkBodyLimit(state, req)
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabWritableRepo(state, req, ctx)
+  let repo = loadIssueWritableRepo(state, req, ctx)
   let num = parseCollabNumber(req.pathParams["num"], "issue.not_found")
   let issOpt = state.store.getIssueByNumber(repo.id, num)
   if issOpt.isNone:
@@ -284,7 +298,7 @@ proc handleApiCreateIssueComment*(state: AppState, req: Request) {.gcsafe.} =
 # HTML page handlers
 proc handleGetIssuesPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadIssueReadableRepo(state, req, ctx)
   let refs = listRepoRefs(repo.diskPath)
   var st = req.queryParams["state"].strip().toLowerAscii
   if st notin ["open", "closed", "all"]:
@@ -306,7 +320,7 @@ proc handleGetNewIssuePage*(state: AppState, req: Request) {.gcsafe.} =
   if not ctx.authenticated:
     respondRedirect(req, "/login")
     return
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadIssueReadableRepo(state, req, ctx)
   if repo.isArchived:
     raise errForbidden("repo.archived", "repository is archived")
   let refs = listRepoRefs(repo.diskPath)
@@ -322,7 +336,7 @@ proc handlePostNewIssuePage*(state: AppState, req: Request) {.gcsafe.} =
     respondRedirect(req, "/login")
     return
   let form = parseFormBody(req.body)
-  let repo = loadCollabWritableRepo(state, req, ctx, form.getOrDefault("_csrf"))
+  let repo = loadIssueWritableRepo(state, req, ctx, form.getOrDefault("_csrf"))
   let titleRaw = form.getOrDefault("title")
   let bodyRaw = form.getOrDefault("body")
   let labelsRaw = form.getOrDefault("labels")
@@ -340,7 +354,7 @@ proc handlePostNewIssuePage*(state: AppState, req: Request) {.gcsafe.} =
 
 proc handleGetIssueDetailPage*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
-  let repo = loadCollabReadableRepo(state, req, ctx)
+  let repo = loadIssueReadableRepo(state, req, ctx)
   let num = parseCollabNumber(req.pathParams["num"], "issue.not_found")
   let issOpt = state.store.getIssueByNumber(repo.id, num)
   if issOpt.isNone:
@@ -363,7 +377,7 @@ proc handlePostIssueCommentPage*(state: AppState, req: Request) {.gcsafe.} =
     respondRedirect(req, "/login")
     return
   let form = parseFormBody(req.body)
-  let repo = loadCollabWritableRepo(state, req, ctx, form.getOrDefault("_csrf"))
+  let repo = loadIssueWritableRepo(state, req, ctx, form.getOrDefault("_csrf"))
   let num = parseCollabNumber(req.pathParams["num"], "issue.not_found")
   let issOpt = state.store.getIssueByNumber(repo.id, num)
   if issOpt.isNone:
@@ -383,7 +397,7 @@ proc handlePostIssueStatePage*(state: AppState, req: Request) {.gcsafe.} =
     respondRedirect(req, "/login")
     return
   let form = parseFormBody(req.body)
-  let repo = loadCollabWritableRepo(state, req, ctx, form.getOrDefault("_csrf"))
+  let repo = loadIssueWritableRepo(state, req, ctx, form.getOrDefault("_csrf"))
   let num = parseCollabNumber(req.pathParams["num"], "issue.not_found")
   let issOpt = state.store.getIssueByNumber(repo.id, num)
   if issOpt.isNone:

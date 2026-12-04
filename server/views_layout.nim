@@ -1,6 +1,6 @@
 import std/options
 
-import middleware
+import auth, middleware, switches
 import store/store_iface
 
 proc escapeHtml*(s: string): string {.gcsafe.} =
@@ -14,11 +14,19 @@ proc escapeHtml*(s: string): string {.gcsafe.} =
     of '\'': result.add("&#39;")
     else: result.add(ch)
 
+proc activeSwitches*(ctx: AuthContext): SwitchesSnapshot {.gcsafe.} =
+  if ctx.switches.siteTitle.len == 0:
+    return defaultSwitchesSnapshot()
+  ctx.switches
+
 proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
     activeNav: string = "", flashMsg: string = "",
     flashErr: string = "", extraScripts: seq[string] = @[],
     extraStyles: seq[string] = @[]): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
   let safeTitle = escapeHtml(title)
+  let safeSite = escapeHtml(sw.siteTitle)
+  let revStr = if sw.revision > 0: $sw.revision else: "1"
   var csrfMeta = ""
   var navRight = ""
   if ctx.authenticated and ctx.user.isSome:
@@ -32,8 +40,11 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
     let admLink =
       if u.role in ["admin", "moderator"]: "<a href=\"/admin\"" & admCls & ">Admin</a>"
       else: ""
-    navRight = admLink &
-      "<a href=\"/new\"" & newCls & ">New Repo</a>" &
+    let newRepoLink =
+      if sw.allowUserRepoCreation or u.role == "admin":
+        "<a href=\"/new\"" & newCls & ">New Repo</a>"
+      else: ""
+    navRight = admLink & newRepoLink &
       "<a href=\"/settings/tokens\"" & tokCls & ">Tokens</a>" &
       "<span class=\"nav-user\">" & safeUser &
       (if u.role != "user": " <span class=\"badge badge-role\">" & escapeHtml(u.role) & "</span>" else: "") &
@@ -44,17 +55,39 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
   else:
     let loginCls = if activeNav == "login": " class=\"active\"" else: ""
     let regCls = if activeNav == "register": " class=\"active\"" else: ""
-    navRight = "<a href=\"/login\"" & loginCls & ">Sign in</a>" &
-      "<a href=\"/register\"" & regCls & " class=\"btn btn-primary btn-sm\">Register</a>"
+    let regLink =
+      if sw.allowRegistration:
+        "<a href=\"/register\"" & regCls & " class=\"btn btn-primary btn-sm\">Register</a>"
+      else: ""
+    navRight = "<a href=\"/login\"" & loginCls & ">Sign in</a>" & regLink
 
   let expCls = if activeNav == "explore": " class=\"active\"" else: ""
+  var navLinks = ""
+  if sw.exploreEnabled:
+    navLinks.add("<a href=\"/explore\"" & expCls & ">Explore</a>")
+  if sw.helpUrl.len > 0:
+    navLinks.add("<a href=\"" & escapeHtml(sw.helpUrl) & "\" rel=\"noopener noreferrer\">Help</a>")
+
+  let brandBadge =
+    if sw.navbarBadge.len > 0:
+      " <span class=\"badge badge-role brand-badge\">" & escapeHtml(sw.navbarBadge) & "</span>"
+    else: ""
+
+  var bannerHtml = ""
+  if sw.announcementEnabled and sw.announcementText.len > 0:
+    let lvl = escapeHtml(sw.announcementLevel)
+    bannerHtml = "  <div class=\"site-banner site-banner-" & lvl &
+      "\" role=\"region\" aria-label=\"Announcement\"><div class=\"container\">" &
+      escapeHtml(sw.announcementText) & "</div></div>\n"
+
   var alerts = ""
   if flashMsg.len > 0:
     alerts.add("<div class=\"alert alert-success\" role=\"status\">" & escapeHtml(flashMsg) & "</div>")
   if flashErr.len > 0:
     alerts.add("<div class=\"alert alert-danger\" role=\"alert\">" & escapeHtml(flashErr) & "</div>")
 
-  var styleTags = "  <link rel=\"stylesheet\" href=\"/assets/css/base.css\">\n"
+  var styleTags = "  <link rel=\"stylesheet\" href=\"/assets/css/base.css\">\n" &
+    "  <link rel=\"stylesheet\" href=\"/assets/switches.css?v=" & revStr & "\">\n"
   for st in extraStyles:
     styleTags.add("  <link rel=\"stylesheet\" href=\"" & escapeHtml(st) & "\">\n")
 
@@ -62,34 +95,61 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
   for s in extraScripts:
     scriptTags.add("  <script src=\"" & escapeHtml(s) & "\" defer></script>\n")
 
-  "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n" &
+  let footHelp =
+    if sw.helpUrl.len > 0:
+      " &middot; <a href=\"" & escapeHtml(sw.helpUrl) & "\" rel=\"noopener noreferrer\">Help</a>"
+    else: ""
+
+  "<!DOCTYPE html>\n<html lang=\"en\" data-theme=\"" & escapeHtml(sw.colorScheme) &
+  "\" data-density=\"" & escapeHtml(sw.density) & "\">\n<head>\n" &
   "  <meta charset=\"utf-8\">\n" &
   "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" &
   csrfMeta &
-  "  <title>" & safeTitle & " - Forrest</title>\n" &
+  "  <title>" & safeTitle & " - " & safeSite & "</title>\n" &
   styleTags &
   "</head>\n<body>\n" &
   "  <header class=\"site-header\">\n" &
   "    <div class=\"container header-inner\">\n" &
   "      <div class=\"header-left\">\n" &
-  "        <a href=\"/\" class=\"brand\">Forrest</a>\n" &
-  "        <nav class=\"nav-links\"><a href=\"/explore\"" & expCls & ">Explore</a></nav>\n" &
+  "        <a href=\"/\" class=\"brand\">" & safeSite & brandBadge & "</a>\n" &
+  "        <nav class=\"nav-links\">" & navLinks & "</nav>\n" &
   "      </div>\n" &
   "      <nav class=\"header-right\">" & navRight & "</nav>\n" &
   "    </div>\n" &
   "  </header>\n" &
+  bannerHtml &
   "  <main class=\"container main-content\">\n" &
   alerts & bodyHtml &
   "\n  </main>\n" &
-  "  <footer class=\"site-footer\"><div class=\"container\">Forrest &mdash; Per-file object version control</div></footer>\n" &
+  "  <footer class=\"site-footer\"><div class=\"container\">" & escapeHtml(sw.footerText) & footHelp & "</div></footer>\n" &
   scriptTags &
   "</body>\n</html>\n"
 
+proc renderHomeLandingPage*(ctx: AuthContext): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
+  let heading = if sw.heroHeading.len > 0: sw.heroHeading else: sw.siteTitle
+  var h = "<section class=\"card\"><h1>" & escapeHtml(heading) & "</h1>"
+  if sw.heroSubtitle.len > 0:
+    h.add("<p class=\"muted\">" & escapeHtml(sw.heroSubtitle) & "</p>")
+  if ctx.authenticated:
+    if sw.allowUserRepoCreation or isSiteAdmin(ctx.user):
+      h.add("<p><a href=\"/new\" class=\"btn btn-primary\">New repository</a></p>")
+  else:
+    h.add("<p><a href=\"/login\" class=\"btn btn-primary\">Sign in</a></p>")
+  h.add("</section>")
+  renderLayout("Home", ctx, h)
+
 proc renderExplorePage*(ctx: AuthContext, repos: seq[RepoRecord], total: int64,
     q: string, page: int, perPage: int): string {.gcsafe.} =
-  var h = "<section class=\"page-head\"><div><h1>Repositories</h1>" &
+  let sw = activeSwitches(ctx)
+  let heading = if sw.heroHeading.len > 0: sw.heroHeading else: "Repositories"
+  let subHtml =
+    if sw.heroSubtitle.len > 0:
+      "<p class=\"hero-sub muted\">" & escapeHtml(sw.heroSubtitle) & "</p>"
+    else: ""
+  var h = "<section class=\"page-head\"><div><h1>" & escapeHtml(heading) & "</h1>" & subHtml &
     "<p class=\"muted\">" & $total & " visible repositories</p></div>"
-  if ctx.authenticated:
+  if ctx.authenticated and (sw.allowUserRepoCreation or isSiteAdmin(ctx.user)):
     h.add("<a href=\"/new\" class=\"btn btn-primary\">New repository</a>")
   h.add("</section>")
   h.add("<form method=\"get\" action=\"/explore\" class=\"search-bar\">" &
@@ -128,13 +188,18 @@ proc renderExplorePage*(ctx: AuthContext, repos: seq[RepoRecord], total: int64,
 
 proc renderLoginPage*(ctx: AuthContext, usernameOrEmail: string = "",
     errorMsg: string = ""): string {.gcsafe.} =
-  let h = "<section class=\"auth-card card\"><h1>Sign in to Forrest</h1>" &
+  let sw = activeSwitches(ctx)
+  let regFoot =
+    if sw.allowRegistration:
+      "<p class=\"muted form-foot\">No account yet? <a href=\"/register\">Register</a></p>"
+    else: ""
+  let h = "<section class=\"auth-card card\"><h1>Sign in to " & escapeHtml(sw.siteTitle) & "</h1>" &
     "<form method=\"post\" action=\"/login\" class=\"stack-form\">" &
     "<label>Username or email<input type=\"text\" name=\"username_or_email\" required autocomplete=\"username\" value=\"" &
     escapeHtml(usernameOrEmail) & "\"></label>" &
     "<label>Password<input type=\"password\" name=\"password\" required autocomplete=\"current-password\"></label>" &
     "<button type=\"submit\" class=\"btn btn-primary\">Sign in</button></form>" &
-    "<p class=\"muted form-foot\">No account yet? <a href=\"/register\">Register</a></p></section>"
+    regFoot & "</section>"
   renderLayout("Sign in", ctx, h, activeNav = "login", flashErr = errorMsg)
 
 proc renderRegisterPage*(ctx: AuthContext, username: string = "", email: string = "",
@@ -187,28 +252,39 @@ proc renderTokensPage*(ctx: AuthContext, tokens: seq[ApiTokenRecord],
 
 proc renderNewRepoPage*(ctx: AuthContext, name: string = "", desc: string = "",
     isPriv: bool = false, errorMsg: string = ""): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
   let csrf = escapeHtml(ctx.csrfToken)
   let checked = if isPriv: " checked" else: ""
+  let privRow =
+    if sw.allowPrivateRepos:
+      "<label class=\"checkbox-row\"><input type=\"checkbox\" name=\"is_private\" value=\"1\"" &
+      checked & "> Private repository</label>"
+    else: ""
   let h = "<section class=\"card auth-card\"><h1>Create a new repository</h1>" &
     "<form method=\"post\" action=\"/new\" class=\"stack-form\">" &
     "<input type=\"hidden\" name=\"_csrf\" value=\"" & csrf & "\">" &
     "<label>Repository name<input type=\"text\" name=\"name\" required maxlength=\"39\" value=\"" &
     escapeHtml(name) & "\"></label>" &
     "<label>Description<textarea name=\"description\" rows=\"3\" maxlength=\"500\">" &
-    escapeHtml(desc) & "</textarea></label>" &
-    "<label class=\"checkbox-row\"><input type=\"checkbox\" name=\"is_private\" value=\"1\"" &
-    checked & "> Private repository</label>" &
+    escapeHtml(desc) & "</textarea></label>" & privRow &
     "<button type=\"submit\" class=\"btn btn-primary\">Create repository</button></form></section>"
   renderLayout("New repository", ctx, h, activeNav = "new", flashErr = errorMsg)
 
 proc renderRepoSettingsPage*(ctx: AuthContext, repo: RepoRecord,
     collabs: seq[CollaboratorRecord], flashMsg: string = "",
     flashErr: string = ""): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
   let ownerEsc = escapeHtml(repo.ownerName)
   let nameEsc = escapeHtml(repo.name)
   let baseUrl = "/" & ownerEsc & "/" & nameEsc
   let csrf = escapeHtml(ctx.csrfToken)
   let checked = if repo.isPrivate: " checked" else: ""
+  let privRow =
+    if sw.allowPrivateRepos or repo.isPrivate:
+      "<label class=\"checkbox-row\"><input type=\"checkbox\" name=\"is_private\" value=\"1\"" &
+      checked & "> Private repository</label>"
+    else:
+      "<p class=\"muted\">Private repositories are currently disabled by site switches.</p>"
   var h = "<section class=\"page-head\"><div><h1>Settings &mdash; " & ownerEsc & " / " & nameEsc & "</h1></div>" &
     "<a href=\"" & baseUrl & "\" class=\"btn\">Back to repo</a></section>"
   h.add("<section class=\"card\"><h2>General</h2>" &
@@ -217,9 +293,7 @@ proc renderRepoSettingsPage*(ctx: AuthContext, repo: RepoRecord,
     "<label>Description<textarea name=\"description\" rows=\"3\" maxlength=\"500\">" &
     escapeHtml(repo.description) & "</textarea></label>" &
     "<label>Default branch<input type=\"text\" name=\"default_branch\" required value=\"" &
-    escapeHtml(repo.defaultBranch) & "\"></label>" &
-    "<label class=\"checkbox-row\"><input type=\"checkbox\" name=\"is_private\" value=\"1\"" &
-    checked & "> Private repository</label>" &
+    escapeHtml(repo.defaultBranch) & "\"></label>" & privRow &
     "<button type=\"submit\" class=\"btn btn-primary\">Save changes</button></form></section>")
   h.add("<section class=\"card\"><h2>Collaborators</h2>" &
     "<form method=\"post\" action=\"" & baseUrl & "/settings/collaborators\" class=\"inline-add-form\">" &

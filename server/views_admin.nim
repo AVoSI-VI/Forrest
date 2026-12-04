@@ -50,11 +50,13 @@ proc renderAdminPagination(baseUrl: string, page, perPage: int, total: int64,
     result.add("<a class=\"btn btn-sm\" href=\"" & adminPageHref(baseUrl, page + 1, extra) & "\">Next</a>")
   result.add("</nav>")
 
-proc renderAdminShell(ctx: AuthContext, activeTab, pageTitle, bodyHtml: string,
-    flashMsg: string = "", flashErr: string = ""): string {.gcsafe.} =
+proc renderAdminShell*(ctx: AuthContext, activeTab, pageTitle, bodyHtml: string,
+    flashMsg: string = "", flashErr: string = "",
+    extraScripts: seq[string] = @["/assets/js/admin.js"],
+    extraStyles: seq[string] = @["/assets/css/admin.css"]): string {.gcsafe.} =
   let isAdmin = isSiteAdmin(ctx.user)
   var nav = "<section class=\"page-head\"><div><h1>Admin &amp; Moderation</h1>" &
-    "<p class=\"muted\">Site operations, user &amp; repository moderation, abuse reports, and audit logs.</p></div></section>"
+    "<p class=\"muted\">Site operations, user &amp; repository moderation, abuse reports, switches, and audit logs.</p></div></section>"
   nav.add("<nav class=\"admin-tabs\" aria-label=\"Admin sections\">")
   nav.add("<a href=\"/admin\" class=\"admin-tab" & (if activeTab == "overview": " active" else: "") & "\">Overview</a>")
   nav.add("<a href=\"/admin/users\" class=\"admin-tab" & (if activeTab == "users": " active" else: "") & "\">Users</a>")
@@ -62,13 +64,13 @@ proc renderAdminShell(ctx: AuthContext, activeTab, pageTitle, bodyHtml: string,
   nav.add("<a href=\"/admin/reports\" class=\"admin-tab" & (if activeTab == "reports": " active" else: "") & "\">Moderation Queue</a>")
   if isAdmin:
     nav.add("<a href=\"/admin/audit\" class=\"admin-tab" & (if activeTab == "audit": " active" else: "") & "\">Audit Log</a>")
+    nav.add("<a href=\"/admin/switches\" class=\"admin-tab" & (if activeTab == "switches": " active" else: "") & "\">Switches</a>")
   nav.add("</nav>")
   nav.add("<div id=\"admin-live-status\" class=\"alert hidden\" role=\"status\"></div>")
 
   renderLayout(pageTitle & " - Admin", ctx, nav & bodyHtml,
     activeNav = "admin", flashMsg = flashMsg, flashErr = flashErr,
-    extraScripts = @["/assets/js/admin.js"],
-    extraStyles = @["/assets/css/admin.css"])
+    extraScripts = extraScripts, extraStyles = extraStyles)
 
 proc statusBadge(status: string): string {.gcsafe.} =
   case status.toLowerAscii

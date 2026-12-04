@@ -311,3 +311,58 @@ method getSiteCounts*(s: SqliteStore): SiteCounts {.gcsafe.} =
     result.pullRequests = countQuery(s.db, "SELECT COUNT(*) FROM pull_requests")
     result.openPullRequests = countQuery(s.db, "SELECT COUNT(*) FROM pull_requests WHERE state = 'open'")
     result.openReports = countQuery(s.db, "SELECT COUNT(*) FROM moderation_reports WHERE status = 'open'")
+
+method getAllSwitches*(s: SqliteStore): seq[SwitchRecord] {.gcsafe.} =
+  withLock s.lock:
+    for row in s.db.all("""
+      SELECT key, value_json, updated_by, updated_at
+      FROM ui_switches ORDER BY key ASC
+    """):
+      let updBy =
+        if row[2].kind == sqliteNull: none(int64)
+        else: some(row[2].fromDbValue(int64))
+      result.add(SwitchRecord(
+        key: row[0].fromDbValue(string),
+        valueJson: row[1].fromDbValue(string),
+        updatedBy: updBy,
+        updatedAt: row[3].fromDbValue(string)
+      ))
+
+method upsertSwitches*(s: SqliteStore, items: seq[SwitchRecord]) {.gcsafe.} =
+  if items.len == 0:
+    return
+  withLock s.lock:
+    try:
+      s.db.exec("BEGIN IMMEDIATE")
+      for rec in items:
+        let updParam = if rec.updatedBy.isSome: toDbValue(rec.updatedBy.get())
+                       else: DbValue(kind: sqliteNull)
+        let params = @[toDbValue(rec.key), toDbValue(rec.valueJson), updParam, toDbValue(rec.updatedAt)]
+        s.db.exec("""
+          INSERT INTO ui_switches(key, value_json, updated_by, updated_at)
+          VALUES(?, ?, ?, ?)
+          ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            updated_by = excluded.updated_by,
+            updated_at = excluded.updated_at
+        """, params)
+      s.db.exec("COMMIT")
+    except SqliteError as e:
+      try: s.db.exec("ROLLBACK")
+      except CatchableError: discard
+      raise mapSqliteErr(e)
+
+method deleteSwitches*(s: SqliteStore, keys: seq[string]) {.gcsafe.} =
+  withLock s.lock:
+    try:
+      if keys.len == 0:
+        s.db.exec("DELETE FROM ui_switches")
+        return
+      s.db.exec("BEGIN IMMEDIATE")
+      for k in keys:
+        s.db.exec("DELETE FROM ui_switches WHERE key = ?", k)
+      s.db.exec("COMMIT")
+    except SqliteError as e:
+      try: s.db.exec("ROLLBACK")
+      except CatchableError: discard
+      raise mapSqliteErr(e)

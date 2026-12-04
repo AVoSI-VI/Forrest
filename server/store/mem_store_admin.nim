@@ -240,3 +240,22 @@ method getSiteCounts*(s: MemStore): SiteCounts {.gcsafe.} =
       if pr.state == "open": inc result.openPullRequests
     for _, rep in s.reports:
       if rep.status == "open": inc result.openReports
+
+method getAllSwitches*(s: MemStore): seq[SwitchRecord] {.gcsafe.} =
+  withLock s.lock:
+    for _, rec in s.switches:
+      result.add(rec)
+  result.sort(proc(a, b: SwitchRecord): int = cmp(a.key, b.key))
+
+method upsertSwitches*(s: MemStore, items: seq[SwitchRecord]) {.gcsafe.} =
+  withLock s.lock:
+    for rec in items:
+      s.switches[rec.key] = rec
+
+method deleteSwitches*(s: MemStore, keys: seq[string]) {.gcsafe.} =
+  withLock s.lock:
+    if keys.len == 0:
+      s.switches.clear()
+    else:
+      for k in keys:
+        s.switches.del(k)

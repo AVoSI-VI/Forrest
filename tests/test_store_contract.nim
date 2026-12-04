@@ -416,6 +416,45 @@ proc runStoreContract(label: string, factory: proc(): tuple[store: Store, cleanu
       check counts.openReports == 1
       check rep2.id > rep1.id
 
+    test "ui_switches upsert, list, selective delete, and reset all":
+      let ctx = factory()
+      defer:
+        ctx.store.closeStore()
+        ctx.cleanup()
+      let s = ctx.store
+      let admin = s.createUser("Admin", "admin@example.com", "h", "admin", "2026-12-03T00:00:00Z")
+
+      check s.getAllSwitches().len == 0
+      s.upsertSwitches(@[
+        SwitchRecord(key: "theme.radius_px", valueJson: "4", updatedBy: some(admin.id), updatedAt: "2026-12-03T01:00:00Z"),
+        SwitchRecord(key: "branding.site_title", valueJson: "\"Acme\"", updatedBy: some(admin.id), updatedAt: "2026-12-03T01:00:00Z"),
+        SwitchRecord(key: "features.issues_enabled", valueJson: "false", updatedBy: none(int64), updatedAt: "2026-12-03T01:00:00Z")
+      ])
+      let loaded = s.getAllSwitches()
+      check loaded.len == 3
+      check loaded[0].key == "branding.site_title"
+      check loaded[0].valueJson == "\"Acme\""
+      check loaded[0].updatedBy.get() == admin.id
+      check loaded[1].key == "features.issues_enabled"
+      check loaded[1].updatedBy.isNone
+
+      # Upsert overwrites existing key atomically
+      s.upsertSwitches(@[
+        SwitchRecord(key: "branding.site_title", valueJson: "\"Forrest Pro\"", updatedBy: some(admin.id), updatedAt: "2026-12-03T02:00:00Z")
+      ])
+      let afterUpd = s.getAllSwitches()
+      check afterUpd.len == 3
+      check afterUpd[0].valueJson == "\"Forrest Pro\""
+      check afterUpd[0].updatedAt == "2026-12-03T02:00:00Z"
+
+      # Delete specific keys
+      s.deleteSwitches(@["theme.radius_px"])
+      check s.getAllSwitches().len == 2
+
+      # Empty keys deletes all
+      s.deleteSwitches(@[])
+      check s.getAllSwitches().len == 0
+
 runStoreContract("MemStore", proc(): tuple[store: Store, cleanup: proc()] =
   (Store(newMemStore()), proc() = discard)
 )

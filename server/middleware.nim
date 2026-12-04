@@ -2,8 +2,10 @@ import std/[locks, options, strutils, tables, times, uri]
 
 import mummy
 
-import auth, config, errors, vcs_types
+import auth, config, errors, switches, vcs_types
 import store/store_iface
+
+export switches
 
 type
   AuthContext* = object
@@ -14,6 +16,7 @@ type
     tokenScopes*: seq[string]
     csrfToken*: string
     sessionExpired*: bool
+    switches*: SwitchesSnapshot
 
   RateLimiter* {.acyclic.} = ref object
     lock: Lock
@@ -23,6 +26,7 @@ type
   AppState* {.acyclic.} = ref object
     config*: ServerConfig
     store*: Store
+    switches*: SwitchesEngine
     rateLimiter*: RateLimiter
     repoLocks*: RepoLockPool
     bootstrapLock*: Lock
@@ -67,6 +71,7 @@ proc checkBodyLimit*(state: AppState, req: Request) {.gcsafe.} =
     raise errTooLarge()
 
 proc resolveAuth*(state: AppState, req: Request): AuthContext {.gcsafe.} =
+  let sw = if state.switches != nil: state.switches.snapshot() else: defaultSwitchesSnapshot()
   let nowStr = state.config.nowIso()
   let authHeader = req.headers["Authorization"].strip()
   if authHeader.len > 0:
@@ -99,27 +104,28 @@ proc resolveAuth*(state: AppState, req: Request): AuthContext {.gcsafe.} =
       session: none(SessionRecord),
       viaToken: true,
       tokenScopes: scopes,
-      csrfToken: ""
+      csrfToken: "",
+      switches: sw
     )
 
   let rawCookie = extractCookie(req, SessionCookieName)
   if rawCookie.len == 0:
-    return AuthContext()
+    return AuthContext(switches: sw)
 
   let tokenHash = sha3Hex(rawCookie)
   let sessOpt = state.store.getSession(tokenHash)
   if sessOpt.isNone:
-    return AuthContext()
+    return AuthContext(switches: sw)
 
   let sess = sessOpt.get()
   if sess.expiresAt <= nowStr:
     state.store.deleteSession(tokenHash)
-    return AuthContext(sessionExpired: true)
+    return AuthContext(sessionExpired: true, switches: sw)
 
   let userOpt = state.store.getUserById(sess.userId)
   if userOpt.isNone:
     state.store.deleteSession(tokenHash)
-    return AuthContext()
+    return AuthContext(switches: sw)
 
   let u = userOpt.get()
   if u.status != "active":
@@ -131,7 +137,8 @@ proc resolveAuth*(state: AppState, req: Request): AuthContext {.gcsafe.} =
     session: some(sess),
     viaToken: false,
     tokenScopes: @[],
-    csrfToken: sess.csrfSecret
+    csrfToken: sess.csrfSecret,
+    switches: sw
   )
 
 proc requireAuth*(ctx: AuthContext) {.gcsafe.} =
@@ -167,6 +174,14 @@ proc requireModOrAdmin*(ctx: AuthContext) {.gcsafe.} =
   if ctx.user.get().role notin ["moderator", "admin"]:
     raise errForbidden("auth.forbidden", "moderator or admin permission required")
   requireTokenScope(ctx, "admin")
+
+proc requireFeature*(enabled: bool, msg: string) {.gcsafe.} =
+  if not enabled:
+    raise errForbidden("feature.disabled", msg)
+
+proc requireAnonymousReadAllowed*(ctx: AuthContext) {.gcsafe.} =
+  if not ctx.authenticated and not ctx.switches.allowAnonymousRead:
+    raise errForbidden("feature.disabled", "anonymous read access is disabled")
 
 proc parseFormBody*(body: string): Table[string, string] {.gcsafe.} =
   result = initTable[string, string]()

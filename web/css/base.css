@@ -487,3 +487,11 @@ input:focus, textarea:focus, select:focus {
 .compare-bar label { display: inline-flex; align-items: center; gap: 0.4rem; }
 .label-suggestions, .form-actions { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
 .merge-box { border-color: var(--accent-color); }
+/* Branding banner & badge (Phase 12) */
+.brand-badge { vertical-align: middle; margin-left: 0.35rem; font-weight: 500; }
+.hero-sub { margin: 0 0 0.3rem; }
+.site-banner { padding: 0.55rem 0; font-size: 0.92rem; border-bottom: 1px solid var(--border-color); }
+.site-banner-info { background: rgba(88, 166, 255, 0.14); }
+.site-banner-warning { background: rgba(210, 153, 34, 0.18); }
+.site-banner-danger { background: rgba(248, 81, 73, 0.18); }
+.site-banner-success { background: rgba(63, 185, 80, 0.16); }

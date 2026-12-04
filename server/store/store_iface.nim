@@ -135,6 +135,12 @@ type
     openPullRequests*: int64
     openReports*: int64
 
+  SwitchRecord* = object
+    key*: string
+    valueJson*: string
+    updatedBy*: Option[int64]
+    updatedAt*: string
+
   RepoQuery* = object
     q*: string
     ownerName*: string
@@ -444,4 +450,14 @@ method queryAuditLogs*(s: Store,
   raise newStoreError(seUnavailable, "not implemented")
 
 method getSiteCounts*(s: Store): SiteCounts {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+# UI Switches
+method getAllSwitches*(s: Store): seq[SwitchRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method upsertSwitches*(s: Store, items: seq[SwitchRecord]) {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method deleteSwitches*(s: Store, keys: seq[string]) {.base, gcsafe.} =
   raise newStoreError(seUnavailable, "not implemented")

@@ -260,13 +260,15 @@ proc renderFileDiffList*(repoBase, refForBlob: string,
   h
 
 proc renderCommitDetailSection*(repoBase: string, detail: CommitDetailView,
-    diffMode: string): string {.gcsafe.} =
+    diffMode: string, showEmails: bool = true): string {.gcsafe.} =
   let commitUrl = repoBase & "/commits/" & encodeUrl(detail.oid, usePlus = false)
   let unifiedHref = commitUrl & "?diff=unified"
   let splitHref = commitUrl & "?diff=split"
   let treeHref = escapeHtml(repoBase & "/tree" & buildQuery([("ref", detail.oid)]))
   let author = if detail.author_name.len > 0: escapeHtml(detail.author_name) else: "unknown"
-  let emailPart = if detail.author_email.len > 0: " &lt;" & escapeHtml(detail.author_email) & "&gt;" else: ""
+  let emailPart =
+    if showEmails and detail.author_email.len > 0: " &lt;" & escapeHtml(detail.author_email) & "&gt;"
+    else: ""
 
   var h = "<section class=\"card commit-detail-head\"><div class=\"commit-head-top\">" &
     "<div><h1>" & escapeHtml(if detail.subject.len > 0: detail.subject else: "(no message)") & "</h1>"
@@ -291,3 +293,104 @@ proc renderCommitDetailSection*(repoBase: string, detail: CommitDetailView,
     detail.deletions, diffMode, unifiedHref, splitHref,
     emptyText = "No file changes in this commit."))
   h
+
+proc isSafeLinkUrl(url: string): bool {.gcsafe.} =
+  let u = url.strip()
+  if u.len == 0:
+    return false
+  let low = u.toLowerAscii
+  low.startsWith("http://") or low.startsWith("https://") or
+    u.startsWith("/") or u.startsWith("#")
+
+proc renderInlineSafeMd(raw: string): string {.gcsafe.} =
+  ## Renders inline code, bold, and safe links from strictly escaped input.
+  var i = 0
+  while i < raw.len:
+    if raw[i] == '`':
+      let closeIdx = raw.find('`', i + 1)
+      if closeIdx > i:
+        result.add("<code>" & escapeHtml(raw[i + 1 ..< closeIdx]) & "</code>")
+        i = closeIdx + 1
+        continue
+    if raw[i] == '*' and i + 1 < raw.len and raw[i + 1] == '*':
+      let closeIdx = raw.find("**", i + 2)
+      if closeIdx > i + 1:
+        result.add("<strong>" & escapeHtml(raw[i + 2 ..< closeIdx]) & "</strong>")
+        i = closeIdx + 2
+        continue
+    if raw[i] == '[':
+      let mid = raw.find("](", i + 1)
+      if mid > i:
+        let closeIdx = raw.find(')', mid + 2)
+        if closeIdx > mid + 1:
+          let label = raw[i + 1 ..< mid]
+          let href = raw[mid + 2 ..< closeIdx].strip()
+          if isSafeLinkUrl(href):
+            result.add("<a href=\"" & escapeHtml(href) & "\" rel=\"noopener noreferrer\">" &
+              escapeHtml(label) & "</a>")
+            i = closeIdx + 1
+            continue
+    result.add(escapeHtml($raw[i]))
+    inc i
+
+proc renderSafeMarkdown*(raw: string): string {.gcsafe.} =
+  ## Strictly XSS-safe Markdown subset renderer for repository READMEs and threads.
+  var inCode = false
+  var inList = false
+  var codeLines: seq[string] = @[]
+  var paraLines: seq[string] = @[]
+
+  template flushPara() =
+    if paraLines.len > 0:
+      result.add("<p>" & renderInlineSafeMd(paraLines.join(" ")) & "</p>\n")
+      paraLines.setLen(0)
+
+  template flushList() =
+    if inList:
+      result.add("</ul>\n")
+      inList = false
+
+  for line in raw.splitLines():
+    let trimmed = line.strip()
+    if trimmed.startsWith("```"):
+      flushPara()
+      flushList()
+      if not inCode:
+        inCode = true
+        codeLines.setLen(0)
+      else:
+        result.add("<pre class=\"md-code\"><code>" & escapeHtml(codeLines.join("\n")) & "</code></pre>\n")
+        inCode = false
+      continue
+    if inCode:
+      codeLines.add(line)
+      continue
+    if trimmed.len == 0:
+      flushPara()
+      flushList()
+      continue
+    if trimmed.startsWith("### "):
+      flushPara()
+      flushList()
+      result.add("<h4>" & renderInlineSafeMd(trimmed[4 .. ^1]) & "</h4>\n")
+    elif trimmed.startsWith("## "):
+      flushPara()
+      flushList()
+      result.add("<h3>" & renderInlineSafeMd(trimmed[3 .. ^1]) & "</h3>\n")
+    elif trimmed.startsWith("# "):
+      flushPara()
+      flushList()
+      result.add("<h2>" & renderInlineSafeMd(trimmed[2 .. ^1]) & "</h2>\n")
+    elif trimmed.startsWith("- ") or trimmed.startsWith("* "):
+      flushPara()
+      if not inList:
+        result.add("<ul>\n")
+        inList = true
+      result.add("<li>" & renderInlineSafeMd(trimmed[2 .. ^1]) & "</li>\n")
+    else:
+      flushList()
+      paraLines.add(trimmed)
+  if inCode:
+    result.add("<pre class=\"md-code\"><code>" & escapeHtml(codeLines.join("\n")) & "</code></pre>\n")
+  flushPara()
+  flushList()

@@ -33,6 +33,7 @@ type
     nextPrNum: Table[int64, int64]
     prComments: Table[int64, seq[PrCommentRecord]]
     reports: Table[int64, ModerationReportRecord]
+    switches: Table[string, SwitchRecord]
 
 proc newMemStore*(): MemStore =
   result = MemStore(
@@ -63,7 +64,8 @@ proc newMemStore*(): MemStore =
     pullsByRepoNum: initTable[string, int64](),
     nextPrNum: initTable[int64, int64](),
     prComments: initTable[int64, seq[PrCommentRecord]](),
-    reports: initTable[int64, ModerationReportRecord]()
+    reports: initTable[int64, ModerationReportRecord](),
+    switches: initTable[string, SwitchRecord]()
   )
   initLock(result.lock)
 

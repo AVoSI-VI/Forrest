@@ -50,7 +50,7 @@ proc renderIssuesListPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let base = repoBasePath(repo)
   let issuesUrl = base & "/issues"
   let activeState = if stateFilter.len > 0: stateFilter else: "open"
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "issues", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "issues", cloneUrl, canManage, activeSwitches(ctx))
 
   h.add("<div class=\"collab-toolbar\"><div class=\"segmented\" role=\"group\" aria-label=\"Issue state\">")
   for st in ["open", "closed", "all"]:
@@ -99,7 +99,7 @@ proc renderNewIssuePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let base = repoBasePath(repo)
   let issuesUrl = base & "/issues"
   let csrf = escapeHtml(ctx.csrfToken)
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "issues", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "issues", cloneUrl, canManage, activeSwitches(ctx))
   h.add("<section class=\"card\"><h2>New issue</h2>" &
     "<form method=\"post\" action=\"" & escapeHtml(issuesUrl & "/new") & "\" class=\"stack-form\">" &
     "<input type=\"hidden\" name=\"_csrf\" value=\"" & csrf & "\">" &
@@ -145,7 +145,7 @@ proc renderIssueDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let issueUrl = issuesUrl & "/" & $issue.number
   let csrf = escapeHtml(ctx.csrfToken)
 
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "issues", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "issues", cloneUrl, canManage, activeSwitches(ctx))
   h.add("<section class=\"card thread-header\"><div class=\"thread-head-top\"><div>" &
     "<h1 class=\"thread-title\">" & escapeHtml(issue.title) &
     " <span class=\"muted\">#" & $issue.number & "</span></h1>" &

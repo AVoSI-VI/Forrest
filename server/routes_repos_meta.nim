@@ -93,6 +93,11 @@ proc readBareRepoStats*(diskPath: string): tuple[branches, tags: seq[string], he
 
 proc createRepoCore*(state: AppState, owner: UserRecord, name, description: string,
     isPrivate: bool): RepoRecord {.gcsafe.} =
+  let sw = state.switches.snapshot()
+  if not sw.allowUserRepoCreation and owner.role != "admin":
+    raise errForbidden("feature.disabled", "repository creation is disabled for non-admin users")
+  if isPrivate and not sw.allowPrivateRepos:
+    raise errForbidden("feature.disabled", "private repositories are disabled")
   let cleanName = name.strip()
   let cleanDesc = description.strip()
   if not isValidIdentifier(cleanName):
@@ -119,6 +124,7 @@ proc createRepoCore*(state: AppState, owner: UserRecord, name, description: stri
 
 proc loadReadableRepo*(state: AppState, ctx: AuthContext,
     owner, name: string): RepoRecord {.gcsafe.} =
+  requireAnonymousReadAllowed(ctx)
   let repoOpt = state.store.getRepoByOwnerName(owner, name)
   if repoOpt.isNone:
     raise errNotFound("repo.not_found", "repository not found")
@@ -146,6 +152,8 @@ proc loadManageableRepo*(state: AppState, ctx: AuthContext,
 
 proc updateRepoCore*(state: AppState, repo: RepoRecord,
     description: string, isPrivate: bool, defaultBranch: string): RepoRecord {.gcsafe.} =
+  if isPrivate and not repo.isPrivate and not state.switches.snapshot().allowPrivateRepos:
+    raise errForbidden("feature.disabled", "private repositories are disabled")
   let desc = description.strip()
   let br = defaultBranch.strip()
   if desc.len > 500:
@@ -181,10 +189,12 @@ proc parsePosInt(raw: string, defaultVal: int): int {.gcsafe.} =
 # API Handlers
 proc handleApiListRepos*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
+  requireAnonymousReadAllowed(ctx)
   let q = req.queryParams["q"]
   let owner = req.queryParams["owner"]
   let page = parsePosInt(req.queryParams["page"], 1)
-  let perPage = min(parsePosInt(req.queryParams["per_page"], 20), 100)
+  let defaultPerPage = ctx.switches.repoPageSize
+  let perPage = min(parsePosInt(req.queryParams["per_page"], defaultPerPage), 100)
   let viewerId = if ctx.user.isSome: some(ctx.user.get().id) else: none(int64)
   let res = state.store.listRepos(RepoQuery(
     q: q, ownerName: owner, viewerUserId: viewerId,
@@ -305,9 +315,15 @@ proc handleApiDeleteCollaborator*(state: AppState, req: Request) {.gcsafe.} =
 # HTML Pages
 proc handleGetExplore*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
+  if not ctx.switches.exploreEnabled:
+    if req.path == "/explore":
+      raise errForbidden("feature.disabled", "repository explore is disabled")
+    respondHtml(req, 200, renderHomeLandingPage(ctx))
+    return
+  requireAnonymousReadAllowed(ctx)
   let q = req.queryParams["q"]
   let page = parsePosInt(req.queryParams["page"], 1)
-  let perPage = 20
+  let perPage = ctx.switches.repoPageSize
   let viewerId = if ctx.user.isSome: some(ctx.user.get().id) else: none(int64)
   let res = state.store.listRepos(RepoQuery(
     q: q, viewerUserId: viewerId, viewerIsAdmin: isSiteAdmin(ctx.user),
@@ -320,6 +336,8 @@ proc handleGetNewRepo*(state: AppState, req: Request) {.gcsafe.} =
   if not ctx.authenticated:
     respondRedirect(req, "/login")
     return
+  if not ctx.switches.allowUserRepoCreation and not isSiteAdmin(ctx.user):
+    raise errForbidden("feature.disabled", "repository creation is disabled for non-admin users")
   respondHtml(req, 200, renderNewRepoPage(ctx))
 
 proc handlePostNewRepo*(state: AppState, req: Request) {.gcsafe.} =

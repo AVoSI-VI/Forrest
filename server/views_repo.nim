@@ -1,111 +1,12 @@
 import std/[strutils, tables, uri]
 
-import middleware, vcs_service, views_diff, views_layout
+import middleware, switches, vcs_service, views_diff, views_layout
 import store/store_iface
+
+export renderSafeMarkdown
 
 proc repoBasePath*(repo: RepoRecord): string {.gcsafe.} =
   "/" & encodeUrl(repo.ownerName, usePlus = false) & "/" & encodeUrl(repo.name, usePlus = false)
-
-proc isSafeLinkUrl(url: string): bool {.gcsafe.} =
-  let u = url.strip()
-  if u.len == 0:
-    return false
-  let low = u.toLowerAscii
-  low.startsWith("http://") or low.startsWith("https://") or
-    u.startsWith("/") or u.startsWith("#")
-
-proc renderInlineSafeMd(raw: string): string {.gcsafe.} =
-  ## Renders inline code, bold, and safe links from strictly escaped input.
-  var i = 0
-  while i < raw.len:
-    if raw[i] == '`':
-      let closeIdx = raw.find('`', i + 1)
-      if closeIdx > i:
-        result.add("<code>" & escapeHtml(raw[i + 1 ..< closeIdx]) & "</code>")
-        i = closeIdx + 1
-        continue
-    if raw[i] == '*' and i + 1 < raw.len and raw[i + 1] == '*':
-      let closeIdx = raw.find("**", i + 2)
-      if closeIdx > i + 1:
-        result.add("<strong>" & escapeHtml(raw[i + 2 ..< closeIdx]) & "</strong>")
-        i = closeIdx + 2
-        continue
-    if raw[i] == '[':
-      let mid = raw.find("](", i + 1)
-      if mid > i:
-        let closeIdx = raw.find(')', mid + 2)
-        if closeIdx > mid + 1:
-          let label = raw[i + 1 ..< mid]
-          let href = raw[mid + 2 ..< closeIdx].strip()
-          if isSafeLinkUrl(href):
-            result.add("<a href=\"" & escapeHtml(href) & "\" rel=\"noopener noreferrer\">" &
-              escapeHtml(label) & "</a>")
-            i = closeIdx + 1
-            continue
-    result.add(escapeHtml($raw[i]))
-    inc i
-
-proc renderSafeMarkdown*(raw: string): string {.gcsafe.} =
-  ## Strictly XSS-safe Markdown subset renderer for repository READMEs.
-  var inCode = false
-  var inList = false
-  var codeLines: seq[string] = @[]
-  var paraLines: seq[string] = @[]
-
-  template flushPara() =
-    if paraLines.len > 0:
-      result.add("<p>" & renderInlineSafeMd(paraLines.join(" ")) & "</p>\n")
-      paraLines.setLen(0)
-
-  template flushList() =
-    if inList:
-      result.add("</ul>\n")
-      inList = false
-
-  for line in raw.splitLines():
-    let trimmed = line.strip()
-    if trimmed.startsWith("```"):
-      flushPara()
-      flushList()
-      if not inCode:
-        inCode = true
-        codeLines.setLen(0)
-      else:
-        result.add("<pre class=\"md-code\"><code>" & escapeHtml(codeLines.join("\n")) & "</code></pre>\n")
-        inCode = false
-      continue
-    if inCode:
-      codeLines.add(line)
-      continue
-    if trimmed.len == 0:
-      flushPara()
-      flushList()
-      continue
-    if trimmed.startsWith("### "):
-      flushPara()
-      flushList()
-      result.add("<h4>" & renderInlineSafeMd(trimmed[4 .. ^1]) & "</h4>\n")
-    elif trimmed.startsWith("## "):
-      flushPara()
-      flushList()
-      result.add("<h3>" & renderInlineSafeMd(trimmed[3 .. ^1]) & "</h3>\n")
-    elif trimmed.startsWith("# "):
-      flushPara()
-      flushList()
-      result.add("<h2>" & renderInlineSafeMd(trimmed[2 .. ^1]) & "</h2>\n")
-    elif trimmed.startsWith("- ") or trimmed.startsWith("* "):
-      flushPara()
-      if not inList:
-        result.add("<ul>\n")
-        inList = true
-      result.add("<li>" & renderInlineSafeMd(trimmed[2 .. ^1]) & "</li>\n")
-    else:
-      flushList()
-      paraLines.add(trimmed)
-  if inCode:
-    result.add("<pre class=\"md-code\"><code>" & escapeHtml(codeLines.join("\n")) & "</code></pre>\n")
-  flushPara()
-  flushList()
 
 proc renderRefSwitcher(repoBase, targetSub, currentRef, currentPath: string,
     refs: RepoRefs): string {.gcsafe.} =
@@ -143,7 +44,8 @@ proc renderRefSwitcher(repoBase, targetSub, currentRef, currentPath: string,
   result.add("<noscript><button type=\"submit\" class=\"btn btn-sm\">Go</button></noscript></form>")
 
 proc renderRepoHeader*(repo: RepoRecord, refs: RepoRefs, currentRef, activeTab,
-    cloneUrl: string, canManage: bool): string {.gcsafe.} =
+    cloneUrl: string, canManage: bool,
+    sw: SwitchesSnapshot = defaultSwitchesSnapshot()): string {.gcsafe.} =
   let base = repoBasePath(repo)
   let vis = if repo.isPrivate: "<span class=\"badge badge-private\">Private</span>"
             else: "<span class=\"badge badge-public\">Public</span>"
@@ -155,8 +57,11 @@ proc renderRepoHeader*(repo: RepoRecord, refs: RepoRefs, currentRef, activeTab,
     vis & arch & "</h1>"
   if repo.description.len > 0:
     h.add("<p class=\"repo-desc muted\">" & escapeHtml(repo.description) & "</p>")
-  h.add("</div><div class=\"copy-row clone-box\"><code id=\"repo-clone-url\">" &
-    escapeHtml(cloneUrl) & "</code><button type=\"button\" class=\"btn btn-sm\" data-copy-target=\"repo-clone-url\">Copy URL</button></div></div>")
+  h.add("</div>")
+  if sw.showCloneHelper:
+    h.add("<div class=\"copy-row clone-box\"><code id=\"repo-clone-url\">" &
+      escapeHtml(cloneUrl) & "</code><button type=\"button\" class=\"btn btn-sm\" data-copy-target=\"repo-clone-url\">Copy URL</button></div>")
+  h.add("</div>")
 
   proc tabCls(t: string): string =
     if activeTab == t: " class=\"repo-tab active\"" else: " class=\"repo-tab\""
@@ -165,10 +70,13 @@ proc renderRepoHeader*(repo: RepoRecord, refs: RepoRefs, currentRef, activeTab,
     "<a href=\"" & escapeHtml(base & refQ) & "\"" & tabCls("code") & ">Code</a>" &
     "<a href=\"" & escapeHtml(base & "/commits" & refQ) & "\"" & tabCls("commits") & ">Commits</a>" &
     "<a href=\"" & escapeHtml(base & "/branches") & "\"" & tabCls("refs") & ">Branches &amp; Tags (" &
-    $refs.branches.len & "/" & $refs.tags.len & ")</a>" &
-    "<a href=\"" & escapeHtml(base & "/issues") & "\"" & tabCls("issues") & ">Issues</a>" &
-    "<a href=\"" & escapeHtml(base & "/pulls") & "\"" & tabCls("pulls") & ">Pull Requests</a>" &
-    "<a href=\"" & escapeHtml(base & "/search" & refQ) & "\"" & tabCls("search") & ">Search</a>")
+    $refs.branches.len & "/" & $refs.tags.len & ")</a>")
+  if sw.issuesEnabled:
+    h.add("<a href=\"" & escapeHtml(base & "/issues") & "\"" & tabCls("issues") & ">Issues</a>")
+  if sw.pullsEnabled:
+    h.add("<a href=\"" & escapeHtml(base & "/pulls") & "\"" & tabCls("pulls") & ">Pull Requests</a>")
+  if sw.enableCodeSearch:
+    h.add("<a href=\"" & escapeHtml(base & "/search" & refQ) & "\"" & tabCls("search") & ">Search</a>")
   if canManage:
     h.add("<a href=\"" & escapeHtml(base & "/settings") & "\"" & tabCls("settings") & ">Settings</a>")
   h.add("</nav></section>")
@@ -195,14 +103,17 @@ proc renderBreadcrumbs(repoBase, repoName, currentRef, path: string, isFile: boo
 
 proc renderRepoTreePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     tree: TreeView, cloneUrl: string, canManage: bool): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
   let base = repoBasePath(repo)
-  var h = renderRepoHeader(repo, refs, tree.ref_name, "code", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, tree.ref_name, "code", cloneUrl, canManage, sw)
   h.add("<div class=\"repo-toolbar\">" &
-    renderRefSwitcher(base, "/tree", tree.ref_name, tree.path, refs) &
-    "<form method=\"get\" action=\"" & escapeHtml(base & "/search") & "\" class=\"quick-search\">" &
-    "<input type=\"hidden\" name=\"ref\" value=\"" & escapeHtml(tree.ref_name) & "\">" &
-    "<input type=\"search\" name=\"q\" placeholder=\"Search code in " & escapeHtml(tree.ref_name) & "...\">" &
-    "<button type=\"submit\" class=\"btn btn-sm\">Search</button></form></div>")
+    renderRefSwitcher(base, "/tree", tree.ref_name, tree.path, refs))
+  if sw.enableCodeSearch:
+    h.add("<form method=\"get\" action=\"" & escapeHtml(base & "/search") & "\" class=\"quick-search\">" &
+      "<input type=\"hidden\" name=\"ref\" value=\"" & escapeHtml(tree.ref_name) & "\">" &
+      "<input type=\"search\" name=\"q\" placeholder=\"Search code in " & escapeHtml(tree.ref_name) & "...\">" &
+      "<button type=\"submit\" class=\"btn btn-sm\">Search</button></form>")
+  h.add("</div>")
 
   if tree.path.len > 0:
     h.add(renderBreadcrumbs(base, repo.name, tree.ref_name, tree.path, false))
@@ -210,9 +121,11 @@ proc renderRepoTreePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   if tree.empty:
     h.add("<section class=\"card empty-state\"><h2>This repository is empty</h2>" &
       "<p class=\"muted\">Bare Forrest storage is initialized on branch <code>" &
-      escapeHtml(tree.ref_name) & "</code>. Push commits from your Forrest CLI or seed commits to start browsing files.</p>" &
-      "<p><code>Forrest set_remote --remotename=origin --remoteorigin=" & escapeHtml(cloneUrl) &
-      " &amp;&amp; Forrest push origin " & escapeHtml(tree.ref_name) & "</code></p></section>")
+      escapeHtml(tree.ref_name) & "</code>. Push commits from your Forrest CLI or seed commits to start browsing files.</p>")
+    if sw.showCloneHelper:
+      h.add("<p><code>Forrest set_remote --remotename=origin --remoteorigin=" & escapeHtml(cloneUrl) &
+        " &amp;&amp; Forrest push origin " & escapeHtml(tree.ref_name) & "</code></p>")
+    h.add("</section>")
     return renderLayout(repo.ownerName & "/" & repo.name, ctx, h, extraScripts = @["/assets/js/repo.js"])
 
   if tree.has_latest_commit:
@@ -224,31 +137,37 @@ proc renderRepoTreePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
       "<div class=\"muted\"><a href=\"" & cHref & "\"><code>" & escapeHtml(c.short_oid) &
       "</code></a> " & escapeHtml(c.timestamp) & "</div></div>")
 
+  let revTh = if sw.showOidTimeline: "<th>Revisions</th>" else: ""
+  let colSpan = if sw.showOidTimeline: "4" else: "3"
   h.add("<section class=\"card tree-card\"><table class=\"data-table tree-table\">" &
-    "<thead><tr><th>Name</th><th>Latest OID</th><th>Revisions</th><th>Size</th></tr></thead><tbody>")
+    "<thead><tr><th>Name</th><th>Latest OID</th>" & revTh & "<th>Size</th></tr></thead><tbody>")
   if tree.path.len > 0:
     let slash = tree.path.rfind('/')
     let parentPath = if slash >= 0: tree.path[0 ..< slash] else: ""
     let upHref = escapeHtml(base & "/tree" & buildQuery([("ref", tree.ref_name), ("path", parentPath)]))
-    h.add("<tr><td colspan=\"4\"><a href=\"" & upHref & "\" class=\"tree-link\">..</a></td></tr>")
+    h.add("<tr><td colspan=\"" & colSpan & "\"><a href=\"" & upHref & "\" class=\"tree-link\">..</a></td></tr>")
   for e in tree.entries:
     if e.kind == "dir":
       let href = escapeHtml(base & "/tree" & buildQuery([("ref", tree.ref_name), ("path", e.path)]))
+      let revDash = if sw.showOidTimeline: "<td class=\"muted\">&mdash;</td>" else: ""
       h.add("<tr><td><span class=\"entry-kind entry-dir\">DIR</span> <a href=\"" & href &
         "\" class=\"tree-link\">" & escapeHtml(e.name) & "/</a></td><td class=\"muted\">&mdash;</td>" &
-        "<td class=\"muted\">&mdash;</td><td class=\"muted\">&mdash;</td></tr>")
+        revDash & "<td class=\"muted\">&mdash;</td></tr>")
     else:
       let href = escapeHtml(base & "/blob" & buildQuery([("ref", tree.ref_name), ("path", e.path)]))
       let histHref = escapeHtml(base & "/blob" & buildQuery([("ref", tree.ref_name), ("path", e.path), ("tab", "history")]))
+      let revCell =
+        if sw.showOidTimeline:
+          "<td><a href=\"" & histHref & "\" class=\"oid-count-link\">" & $e.oid_count &
+            (if e.oid_count == 1: " OID" else: " OIDs") & "</a></td>"
+        else: ""
       h.add("<tr><td><span class=\"entry-kind entry-file\">FILE</span> <a href=\"" & href &
         "\" class=\"tree-link\">" & escapeHtml(e.name) & "</a></td>" &
         "<td><code>" & escapeHtml(shortOid(e.oid)) & "</code></td>" &
-        "<td><a href=\"" & histHref & "\" class=\"oid-count-link\">" & $e.oid_count &
-        (if e.oid_count == 1: " OID" else: " OIDs") & "</a></td>" &
-        "<td class=\"muted\">" & formatBytes(e.size) & "</td></tr>")
+        revCell & "<td class=\"muted\">" & formatBytes(e.size) & "</td></tr>")
   h.add("</tbody></table></section>")
 
-  if tree.readme_name.len > 0:
+  if sw.readmeAutoRender and tree.readme_name.len > 0:
     h.add("<section class=\"card readme-card\"><div class=\"readme-head\">" &
       "<strong>" & escapeHtml(tree.readme_name) & "</strong></div><div class=\"readme-body\">")
     if tree.readme_is_markdown:
@@ -259,16 +178,17 @@ proc renderRepoTreePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
 
   renderLayout(repo.ownerName & "/" & repo.name, ctx, h, extraScripts = @["/assets/js/repo.js"])
 
-proc renderBlobCode(blob: BlobView, rawHref: string): string {.gcsafe.} =
+proc renderBlobCode(blob: BlobView, rawHref: string, allowRaw: bool): string {.gcsafe.} =
   if blob.is_binary:
-    return "<div class=\"empty-state\"><p>Binary file (" & formatBytes(blob.size) &
-      ").</p><p><a href=\"" & rawHref & "\" class=\"btn\">Download raw bytes</a></p></div>"
+    let dlHtml = if allowRaw: "<p><a href=\"" & rawHref & "\" class=\"btn\">Download raw bytes</a></p>" else: ""
+    return "<div class=\"empty-state\"><p>Binary file (" & formatBytes(blob.size) & ").</p>" & dlHtml & "</div>"
   var lines = blob.content.splitLines()
   if lines.len > 0 and blob.content.endsWith("\n") and lines[^1].len == 0:
     lines.setLen(lines.len - 1)
   var h = ""
   if blob.truncated:
-    h.add("<div class=\"alert\">File display truncated at 2 MiB. <a href=\"" & rawHref & "\">View raw</a></div>")
+    let rawLink = if allowRaw: " <a href=\"" & rawHref & "\">View raw</a>" else: ""
+    h.add("<div class=\"alert\">File display truncated at 2 MiB." & rawLink & "</div>")
   h.add("<div class=\"table-scroll\"><table class=\"code-table\"><tbody>")
   for idx, line in lines:
     let n = idx + 1
@@ -278,10 +198,10 @@ proc renderBlobCode(blob: BlobView, rawHref: string): string {.gcsafe.} =
   h.add("</tbody></table></div>")
   h
 
-proc renderBlobBlame(repoBase: string, blame: BlameView, rawHref: string): string {.gcsafe.} =
+proc renderBlobBlame(repoBase: string, blame: BlameView, rawHref: string, allowRaw: bool): string {.gcsafe.} =
   if blame.is_binary:
-    return "<div class=\"empty-state\"><p>Blame is unavailable for binary files.</p>" &
-      "<p><a href=\"" & rawHref & "\" class=\"btn\">Download raw bytes</a></p></div>"
+    let dlHtml = if allowRaw: "<p><a href=\"" & rawHref & "\" class=\"btn\">Download raw bytes</a></p>" else: ""
+    return "<div class=\"empty-state\"><p>Blame is unavailable for binary files.</p>" & dlHtml & "</div>"
   var h = "<div class=\"table-scroll\"><table class=\"code-table blame-table\"><tbody>"
   for ln in blame.lines:
     let cHref = escapeHtml(repoBase & "/commits/" & encodeUrl(ln.commit_oid, usePlus = false))
@@ -295,7 +215,7 @@ proc renderBlobBlame(repoBase: string, blame: BlameView, rawHref: string): strin
   h.add("</tbody></table></div>")
   h
 
-proc renderOidTimeline(repoBase: string, blob: BlobView): string {.gcsafe.} =
+proc renderOidTimeline(repoBase: string, blob: BlobView, allowRaw: bool): string {.gcsafe.} =
   var h = "<div class=\"timeline-intro muted\">Forrest tracks every content revision (OID) of <code>" &
     escapeHtml(blob.path) & "</code> directly. Click any revision to inspect its exact content.</div>"
   h.add("<table class=\"data-table oid-timeline-table\"><thead><tr>" &
@@ -323,20 +243,21 @@ proc renderOidTimeline(repoBase: string, blob: BlobView): string {.gcsafe.} =
         escapeHtml(rev.author_name) & (if rev.timestamp.len > 0: "<div class=\"muted\">" & escapeHtml(rev.timestamp) & "</div>" else: "")
       else:
         "<span class=\"muted\">&mdash;</span>"
+    let rawBtn = if allowRaw: " <a href=\"" & rawHref & "\" class=\"btn btn-sm\">Raw</a>" else: ""
     h.add("<tr><td>#" & $rev.revision & badges & "</td>" &
       "<td><code title=\"" & escapeHtml(rev.oid) & "\">" & escapeHtml(shortOid(rev.oid)) & "</code></td>" &
       "<td>" & commitCell & "</td><td>" & authorCell & "</td>" &
       "<td class=\"muted\">" & formatBytes(rev.size) & (if rev.is_binary: " (bin)" else: "") & "</td>" &
-      "<td class=\"oid-actions\"><a href=\"" & viewHref & "\" class=\"btn btn-sm\">View</a> " &
-      "<a href=\"" & rawHref & "\" class=\"btn btn-sm\">Raw</a></td></tr>")
+      "<td class=\"oid-actions\"><a href=\"" & viewHref & "\" class=\"btn btn-sm\">View</a>" & rawBtn & "</td></tr>")
   h.add("</tbody></table>")
   h
 
 proc renderRepoBlobPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     blob: BlobView, tab: string, blame: BlameView, requestedOid: string,
     cloneUrl: string, canManage: bool): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
   let base = repoBasePath(repo)
-  var h = renderRepoHeader(repo, refs, blob.ref_name, "code", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, blob.ref_name, "code", cloneUrl, canManage, sw)
   h.add("<div class=\"repo-toolbar\">" &
     renderRefSwitcher(base, "/blob", blob.ref_name, blob.path, refs) &
     renderBreadcrumbs(base, repo.name, blob.ref_name, blob.path, true) & "</div>")
@@ -352,25 +273,36 @@ proc renderRepoBlobPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let rawHref = escapeHtml(base & "/raw" & buildQuery([("ref", blob.ref_name), ("path", blob.path), ("oid", requestedOid)]))
   let commitsHref = escapeHtml(base & "/commits" & buildQuery([("ref", blob.ref_name), ("path", blob.path)]))
 
+  let oidCountMeta =
+    if sw.showOidTimeline:
+      " &middot; " & $blob.history.len & (if blob.history.len == 1: " OID" else: " OIDs")
+    else: ""
+  let histTabBtn =
+    if sw.showOidTimeline:
+      "<a href=\"" & histHref & "\" class=\"btn btn-sm" & (if tab == "history": " btn-primary" else: "") & "\">OID Timeline</a>"
+    else: ""
+  let rawTabBtn =
+    if sw.allowRawDownload:
+      "<a href=\"" & rawHref & "\" class=\"btn btn-sm\">Raw</a>"
+    else: ""
+
   h.add("<section class=\"card blob-card\"><div class=\"blob-head\">" &
     "<div class=\"blob-meta\"><strong>" & escapeHtml(blob.path) & "</strong> " &
     "<code id=\"blob-oid-val\" title=\"" & escapeHtml(blob.oid) & "\">" & escapeHtml(shortOid(blob.oid)) & "</code> " &
-    "<span class=\"muted\">" & formatBytes(blob.size) & " &middot; " & $blob.history.len &
-    (if blob.history.len == 1: " OID" else: " OIDs") & "</span></div>" &
+    "<span class=\"muted\">" & formatBytes(blob.size) & oidCountMeta & "</span></div>" &
     "<div class=\"blob-tabs\">" &
     "<a href=\"" & codeHref & "\" class=\"btn btn-sm" & (if tab == "code": " btn-primary" else: "") & "\">Code</a>" &
     "<a href=\"" & blameHref & "\" class=\"btn btn-sm" & (if tab == "blame": " btn-primary" else: "") & "\">Blame</a>" &
-    "<a href=\"" & histHref & "\" class=\"btn btn-sm" & (if tab == "history": " btn-primary" else: "") & "\">OID Timeline</a>" &
-    "<a href=\"" & rawHref & "\" class=\"btn btn-sm\">Raw</a>" &
+    histTabBtn & rawTabBtn &
     "<a href=\"" & commitsHref & "\" class=\"btn btn-sm\">Commits</a>" &
     "</div></div>")
 
   if tab == "blame":
-    h.add(renderBlobBlame(base, blame, rawHref))
-  elif tab == "history":
-    h.add(renderOidTimeline(base, blob))
+    h.add(renderBlobBlame(base, blame, rawHref, sw.allowRawDownload))
+  elif tab == "history" and sw.showOidTimeline:
+    h.add(renderOidTimeline(base, blob, sw.allowRawDownload))
   else:
-    h.add(renderBlobCode(blob, rawHref))
+    h.add(renderBlobCode(blob, rawHref, sw.allowRawDownload))
   h.add("</section>")
 
   renderLayout(blob.path & " - " & repo.ownerName & "/" & repo.name, ctx, h,
@@ -380,7 +312,7 @@ proc renderRepoCommitsPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     commits: CommitListView, limit, offset: int, cloneUrl: string,
     canManage: bool): string {.gcsafe.} =
   let base = repoBasePath(repo)
-  var h = renderRepoHeader(repo, refs, commits.ref_name, "commits", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, commits.ref_name, "commits", cloneUrl, canManage, activeSwitches(ctx))
   h.add("<div class=\"repo-toolbar\">" &
     renderRefSwitcher(base, "/commits", commits.ref_name, commits.path, refs) & "</div>")
   h.add(renderCommitsSection(base, commits, limit, offset))
@@ -390,16 +322,17 @@ proc renderRepoCommitsPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
 proc renderRepoCommitDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     detail: CommitDetailView, diffMode, cloneUrl: string,
     canManage: bool): string {.gcsafe.} =
+  let sw = activeSwitches(ctx)
   let base = repoBasePath(repo)
-  var h = renderRepoHeader(repo, refs, detail.oid, "commits", cloneUrl, canManage)
-  h.add(renderCommitDetailSection(base, detail, diffMode))
+  var h = renderRepoHeader(repo, refs, detail.oid, "commits", cloneUrl, canManage, sw)
+  h.add(renderCommitDetailSection(base, detail, diffMode, showEmails = sw.showCommitEmails))
   renderLayout("Commit " & detail.short_oid & " - " & repo.ownerName & "/" & repo.name,
     ctx, h, extraScripts = @["/assets/js/repo.js"])
 
 proc renderRepoRefsPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     cloneUrl: string, canManage: bool): string {.gcsafe.} =
   let base = repoBasePath(repo)
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "refs", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "refs", cloneUrl, canManage, activeSwitches(ctx))
   h.add("<section class=\"card\"><h2>Branches (" & $refs.branches.len & ")</h2>")
   if refs.branches.len == 0:
     h.add("<p class=\"muted\">No branches yet.</p>")
@@ -445,7 +378,7 @@ proc renderRepoSearchPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     hasResults: bool, results: GrepView, errorMsg, cloneUrl: string,
     canManage: bool): string {.gcsafe.} =
   let base = repoBasePath(repo)
-  var h = renderRepoHeader(repo, refs, currentRef, "search", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, currentRef, "search", cloneUrl, canManage, activeSwitches(ctx))
   let icChk = if ignoreCase: " checked" else: ""
   let litChk = if literal: " checked" else: ""
   h.add("<section class=\"card\"><form method=\"get\" action=\"" & escapeHtml(base & "/search") & "\" class=\"search-form\">" &

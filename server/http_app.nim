@@ -3,7 +3,7 @@ import std/[locks, os, strutils]
 import jsony, mummy, mummy/routers
 
 import ../lib/repopath
-import config, errors, middleware, routes_admin, routes_auth, routes_issues, routes_pulls, routes_repos_code, routes_repos_meta, routes_sync, vcs_service, views_layout
+import config, errors, middleware, routes_admin, routes_auth, routes_issues, routes_pulls, routes_repos_code, routes_repos_meta, routes_switches, routes_sync, switches, vcs_service, views_layout
 import store/[mem_store, sqlite_store, store_iface]
 
 type
@@ -28,6 +28,7 @@ proc newAppState*(cfg: ServerConfig, store: Store = nil): AppState =
   result = AppState(
     config: cfg,
     store: activeStore,
+    switches: newSwitchesEngine(activeStore),
     rateLimiter: newRateLimiter(cfg.rateLimitRpm),
     repoLocks: newRepoLockPool(),
     bootstrapUsed: false
@@ -60,14 +61,21 @@ proc handleError(state: AppState, req: Request, e: ref Exception) {.gcsafe.} =
     if wantsJson(req):
       respondError(req, ae.status, ae.code, ae.msg)
     else:
-      var ctx = AuthContext()
+      var ctx = AuthContext(switches: state.switches.snapshot())
       try:
         ctx = resolveAuth(state, req)
       except CatchableError:
         discard
+      let actionLink =
+        if not ctx.authenticated and ae.status in [401, 403]:
+          "<a href=\"/login\" class=\"btn btn-primary\">Sign in</a>"
+        elif ctx.switches.exploreEnabled:
+          "<a href=\"/explore\" class=\"btn\">Back to Explore</a>"
+        else:
+          "<a href=\"/\" class=\"btn\">Home</a>"
       let body = "<section class=\"card\"><h1>" & $ae.status & " &mdash; " &
         escapeHtml(ae.code) & "</h1><p>" & escapeHtml(ae.msg) & "</p>" &
-        "<p><a href=\"/explore\" class=\"btn\">Back to Explore</a></p></section>"
+        "<p>" & actionLink & "</p></section>"
       respondHtml(req, ae.status, renderLayout("Error", ctx, body))
     return
   if e of StoreError:
@@ -90,13 +98,17 @@ proc buildRouter*(state: AppState): Router =
     respondJson(req, 200, HealthDto(ok: true, version: ForrestVersion).toJson())
   )
 
-  # Static assets
+  # Static assets & dynamic switches stylesheet
+  router.get("/assets/switches.css", wrap(handleGetSwitchesCss))
   router.get("/assets/css/@file", proc(req: Request) {.gcsafe.} =
     handleStaticAsset(state, req, "css")
   )
   router.get("/assets/js/@file", proc(req: Request) {.gcsafe.} =
     handleStaticAsset(state, req, "js")
   )
+
+  # Public switches API
+  router.get("/api/v1/switches", wrap(handleApiPublicSwitches))
 
   # Auth & token API
   router.post("/api/v1/auth/register", wrap(handleApiRegister))
@@ -159,6 +171,11 @@ proc buildRouter*(state: AppState): Router =
   router.patch("/api/v1/admin/reports/@id", wrap(handleApiAdminResolveReport))
   router.delete("/api/v1/admin/comments/@kind/@id", wrap(handleApiAdminRedactComment))
   router.get("/api/v1/admin/audit", wrap(handleApiAdminAudit))
+  router.get("/api/v1/admin/switches", wrap(handleApiAdminGetSwitches))
+  router.patch("/api/v1/admin/switches", wrap(handleApiAdminPatchSwitches))
+  router.post("/api/v1/admin/switches/reset", wrap(handleApiAdminResetSwitches))
+  router.get("/api/v1/admin/switches/export", wrap(handleApiAdminExportSwitches))
+  router.post("/api/v1/admin/switches/import", wrap(handleApiAdminImportSwitches))
 
   # HTML pages
   router.get("/", wrap(handleGetExplore))
@@ -177,6 +194,7 @@ proc buildRouter*(state: AppState): Router =
   router.get("/admin/repos", wrap(handleGetAdminReposPage))
   router.get("/admin/reports", wrap(handleGetAdminReportsPage))
   router.get("/admin/audit", wrap(handleGetAdminAuditPage))
+  router.get("/admin/switches", wrap(handleGetAdminSwitchesPage))
   router.get("/new", wrap(handleGetNewRepo))
   router.post("/new", wrap(handlePostNewRepo))
   router.get("/@owner/@repo", wrap(handleGetRepoTreePage))
@@ -211,14 +229,16 @@ proc buildRouter*(state: AppState): Router =
     if wantsJson(req):
       respondError(req, 404, "route.not_found", "route not found")
     else:
-      var ctx = AuthContext()
+      var ctx = AuthContext(switches: state.switches.snapshot())
       try:
         ctx = resolveAuth(state, req)
       except CatchableError:
         discard
+      let homeHref = if ctx.switches.exploreEnabled: "/explore" else: "/"
+      let homeLabel = if ctx.switches.exploreEnabled: "Explore repositories" else: "Home"
       let body = "<section class=\"card\"><h1>404 &mdash; Not Found</h1>" &
         "<p class=\"muted\">The requested page could not be found.</p>" &
-        "<p><a href=\"/explore\" class=\"btn\">Explore repositories</a></p></section>"
+        "<p><a href=\"" & homeHref & "\" class=\"btn\">" & homeLabel & "</a></p></section>"
       respondHtml(req, 404, renderLayout("Not Found", ctx, body))
 
   router.methodNotAllowedHandler = proc(req: Request) {.gcsafe.} =

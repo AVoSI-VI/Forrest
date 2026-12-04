@@ -42,7 +42,7 @@ proc renderPullsListPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let base = repoBasePath(repo)
   let pullsUrl = base & "/pulls"
   let activeState = if stateFilter.len > 0: stateFilter else: "open"
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "pulls", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "pulls", cloneUrl, canManage, activeSwitches(ctx))
 
   h.add("<div class=\"collab-toolbar\"><div class=\"segmented\" role=\"group\" aria-label=\"Pull request state\">")
   for st in ["open", "merged", "closed", "all"]:
@@ -90,7 +90,7 @@ proc renderNewPullPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let apiCompareUrl = "/api/v1/repos/" & encodeUrl(repo.ownerName, usePlus = false) & "/" &
     encodeUrl(repo.name, usePlus = false) & "/compare"
   let csrf = escapeHtml(ctx.csrfToken)
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "pulls", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "pulls", cloneUrl, canManage, activeSwitches(ctx))
 
   h.add("<section class=\"card\"><h2>Compare branches</h2>" &
     "<form method=\"get\" action=\"" & escapeHtml(pullsUrl & "/new") & "\" class=\"compare-bar\" data-compare-api=\"" &
@@ -123,7 +123,7 @@ proc renderNewPullPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     let diffBase = pullsUrl & "/new" & buildQuery([("source", sourceBranch), ("target", targetBranch)])
     h.add("<h2>Preview: " & $preview.commits.len & " commits, " & $preview.files_changed & " files changed</h2>")
     h.add(renderFileDiffList(base, preview.source_oid, preview.files, preview.additions,
-      preview.deletions, "unified", diffBase & "&diff=unified", diffBase & "&diff=split"))
+      preview.deletions, activeSwitches(ctx).diffStyle, diffBase & "&diff=unified", diffBase & "&diff=split"))
 
   renderLayout("New Pull Request - " & repo.ownerName & "/" & repo.name, ctx, h,
     flashErr = errorMsg, extraScripts = @["/assets/js/repo.js", "/assets/js/collab.js"])
@@ -154,7 +154,7 @@ proc renderPullDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   let prUrl = pullsUrl & "/" & $pr.number
   let csrf = escapeHtml(ctx.csrfToken)
 
-  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "pulls", cloneUrl, canManage)
+  var h = renderRepoHeader(repo, refs, repo.defaultBranch, "pulls", cloneUrl, canManage, activeSwitches(ctx))
   h.add("<section class=\"card thread-header\"><div class=\"thread-head-top\"><div>" &
     "<h1 class=\"thread-title\">" & escapeHtml(pr.title) &
     " <span class=\"muted\">#" & $pr.number & "</span></h1>" &
