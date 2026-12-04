@@ -1,4 +1,4 @@
-import std/[options, os, tempfiles, unittest]
+import std/[options, os, strutils, tempfiles, unittest]
 
 import ../server/store/[store_iface, mem_store, sqlite_store]
 
@@ -202,6 +202,124 @@ proc runStoreContract(label: string, factory: proc(): tuple[store: Store, cleanu
       check rows[0].id == a2.id
       check rows[0].actorId.get() == 1'i64
       check rows[1].actorId.isNone
+
+    test "issues and comments per-repo numbering, filtering, pagination, and updates":
+      let ctx = factory()
+      defer:
+        ctx.store.closeStore()
+        ctx.cleanup()
+      let s = ctx.store
+      let alice = s.createUser("Alice", "a@example.com", "h", "user", "2026-12-03T00:00:00Z")
+      let bob = s.createUser("Bob", "b@example.com", "h", "user", "2026-12-03T00:00:00Z")
+      let r1 = s.createRepo(alice.id, "alpha", "", "main", false, "/tmp/alpha", "2026-12-03T00:00:00Z")
+      let r2 = s.createRepo(alice.id, "beta", "", "main", false, "/tmp/beta", "2026-12-03T00:00:00Z")
+
+      let i1 = s.createIssue(r1.id, alice.id, "Bug in parser", "Crashes on empty input", @["bug", "urgent"], "2026-12-03T01:00:00Z")
+      let i2 = s.createIssue(r1.id, bob.id, "Add dark mode", "Theme polish", @["enhancement"], "2026-12-03T01:05:00Z")
+      let i3 = s.createIssue(r1.id, alice.id, "Docs typo", "Fix README bug", @["docs", "bug"], "2026-12-03T01:10:00Z")
+      let r2i1 = s.createIssue(r2.id, alice.id, "Beta issue", "", @[], "2026-12-03T01:15:00Z")
+
+      check i1.number == 1
+      check i2.number == 2
+      check i3.number == 3
+      check r2i1.number == 1
+      check i1.authorName == "Alice"
+      check i1.labels == @["bug", "urgent"]
+      check i1.state == "open"
+      check not i1.isLocked
+
+      check s.getIssueByNumber(r1.id, 2).get().id == i2.id
+      check s.getIssueById(i1.id).get().number == 1
+      check s.getIssueByNumber(r1.id, 99).isNone
+
+      let upd = s.updateIssue(r1.id, 2, "Add dark mode!", "Updated body", @["ui", "enhancement"], "closed", true, "2026-12-03T02:00:00Z")
+      check upd.title == "Add dark mode!"
+      check upd.state == "closed"
+      check upd.isLocked
+      check upd.labels == @["ui", "enhancement"]
+
+      # Filtering by state, label (case-insensitive), q, and pagination
+      let openPage = s.listIssues(IssueQuery(repoId: r1.id, state: "open", page: 1, perPage: 10))
+      check openPage.total == 2
+      check openPage.items[0].number == 3
+      check openPage.items[1].number == 1
+
+      let closedPage = s.listIssues(IssueQuery(repoId: r1.id, state: "closed", page: 1, perPage: 10))
+      check closedPage.total == 1
+      check closedPage.items[0].number == 2
+
+      let bugPage = s.listIssues(IssueQuery(repoId: r1.id, label: "BUG", page: 1, perPage: 1))
+      check bugPage.total == 2
+      check bugPage.items.len == 1
+      check bugPage.items[0].number == 3
+
+      let bugPage2 = s.listIssues(IssueQuery(repoId: r1.id, label: "bug", page: 2, perPage: 1))
+      check bugPage2.items.len == 1
+      check bugPage2.items[0].number == 1
+
+      let qPage = s.listIssues(IssueQuery(repoId: r1.id, q: "crashes", page: 1, perPage: 10))
+      check qPage.total == 1
+      check qPage.items[0].number == 1
+
+      # Comments increment commentCount and update updatedAt
+      let c1 = s.createIssueComment(i1.id, bob.id, "I can reproduce this", "2026-12-03T03:00:00Z")
+      let c2 = s.createIssueComment(i1.id, alice.id, "Fix incoming", "2026-12-03T03:05:00Z")
+      check c1.authorName == "Bob"
+      check c2.id > c1.id
+      let comments = s.listIssueComments(i1.id)
+      check comments.len == 2
+      check comments[0].body == "I can reproduce this"
+      check comments[1].body == "Fix incoming"
+
+      let reloaded = s.getIssueByNumber(r1.id, 1).get()
+      check reloaded.commentCount == 2
+      check reloaded.updatedAt == "2026-12-03T03:05:00Z"
+
+    test "pull requests and pr comments lifecycle, state filtering, and cascade delete":
+      let ctx = factory()
+      defer:
+        ctx.store.closeStore()
+        ctx.cleanup()
+      let s = ctx.store
+      let alice = s.createUser("Alice", "a@example.com", "h", "user", "2026-12-03T00:00:00Z")
+      let bob = s.createUser("Bob", "b@example.com", "h", "user", "2026-12-03T00:00:00Z")
+      let r1 = s.createRepo(alice.id, "alpha", "", "main", false, "/tmp/alpha", "2026-12-03T00:00:00Z")
+      let r2 = s.createRepo(alice.id, "beta", "", "main", false, "/tmp/beta", "2026-12-03T00:00:00Z")
+
+      let p1 = s.createPullRequest(r1.id, bob.id, "Feature A", "Adds A", "feat/a", "main", "2026-12-03T01:00:00Z")
+      let p2 = s.createPullRequest(r1.id, alice.id, "Feature B", "Adds B", "feat/b", "main", "2026-12-03T01:05:00Z")
+      let r2p1 = s.createPullRequest(r2.id, alice.id, "Beta PR", "", "dev", "main", "2026-12-03T01:10:00Z")
+
+      check p1.number == 1
+      check p2.number == 2
+      check r2p1.number == 1
+      check p1.state == "open"
+      check p1.authorName == "Bob"
+      check p1.sourceBranch == "feat/a"
+      check p1.targetBranch == "main"
+
+      let merged = s.updatePullRequest(r1.id, 1, p1.title, p1.body, "merged", "a".repeat(64), true, "2026-12-03T02:00:00Z")
+      check merged.state == "merged"
+      check merged.mergeCommitOid == "a".repeat(64)
+      check merged.isLocked
+
+      check s.getPullRequestById(p1.id).get().state == "merged"
+      check s.listPullRequests(PullQuery(repoId: r1.id, state: "open", page: 1, perPage: 10)).total == 1
+      check s.listPullRequests(PullQuery(repoId: r1.id, state: "merged", page: 1, perPage: 10)).total == 1
+      check s.listPullRequests(PullQuery(repoId: r1.id, state: "all", page: 1, perPage: 1)).items[0].number == 2
+
+      let pc1 = s.createPrComment(p2.id, bob.id, "", 0, "Looks good overall", "2026-12-03T03:00:00Z")
+      let pc2 = s.createPrComment(p2.id, alice.id, "src/app.nim", 42, "Nit: rename var", "2026-12-03T03:01:00Z")
+      check pc1.filePath == ""
+      check pc2.filePath == "src/app.nim"
+      check pc2.lineNum == 42
+      let prComments = s.listPrComments(p2.id)
+      check prComments.len == 2
+      check s.getPullRequestByNumber(r1.id, 2).get().commentCount == 2
+
+      # Deleting repo cleans up its issues/PRs cleanly
+      check s.deleteRepo(r1.id)
+      check s.getPullRequestById(p2.id).isNone
 
 runStoreContract("MemStore", proc(): tuple[store: Store, cleanup: proc()] =
   (Store(newMemStore()), proc() = discard)

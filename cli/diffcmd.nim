@@ -118,15 +118,11 @@ type
         binary*: bool
         patch*: string
 
-proc diff_commit_files*(repo: string, commit: COMMIT, keys: seq[string] = @[]): tuple[files: seq[CommitFileDiff], error: string] =
-    ## Per-file diffs of `commit` against its first parent (pure read, zero worktree access).
-    var oldTips = initTable[string, string]()
-    if commit.parents.len > 0 and commit.parents[0].len > 0:
-        let parent = load_commit(commit.parents[0], repo)
-        if parent.error.len > 0:
-            return (@[], "missing commit " & commit.parents[0])
-        oldTips = snapshot_tips(parent.commit.commitContent)
-    let newTips = snapshot_tips(commit.commitContent)
+proc diff_snapshot_files*(repo: string, oldSnap, newSnap: Table[string, seq[string]],
+        keys: seq[string] = @[]): seq[CommitFileDiff] =
+    ## Per-file diffs between two snapshots (pure read, zero worktree access).
+    let oldTips = snapshot_tips(oldSnap)
+    let newTips = snapshot_tips(newSnap)
     for path in sorted_union(oldTips, newTips):
         if not path_selected(path, keys):
             continue
@@ -144,7 +140,7 @@ proc diff_commit_files*(repo: string, commit: COMMIT, keys: seq[string] = @[]): 
                 if not oldPresent: "added"
                 elif not newPresent: "deleted"
                 else: "modified"
-            result.files.add(CommitFileDiff(
+            result.add(CommitFileDiff(
                 path: path,
                 status: st,
                 oldOid: oldOid,
@@ -154,6 +150,16 @@ proc diff_commit_files*(repo: string, commit: COMMIT, keys: seq[string] = @[]): 
                 binary: compared.row.binary,
                 patch: compared.body
             ))
+
+proc diff_commit_files*(repo: string, commit: COMMIT, keys: seq[string] = @[]): tuple[files: seq[CommitFileDiff], error: string] =
+    ## Per-file diffs of `commit` against its first parent (pure read, zero worktree access).
+    var oldSnap = initTable[string, seq[string]]()
+    if commit.parents.len > 0 and commit.parents[0].len > 0:
+        let parent = load_commit(commit.parents[0], repo)
+        if parent.error.len > 0:
+            return (@[], "missing commit " & commit.parents[0])
+        oldSnap = parent.commit.commitContent
+    result.files = diff_snapshot_files(repo, oldSnap, commit.commitContent, keys)
 
 proc render_commit*(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
     ## Unified diff and diffstat of `commit` against its first parent.

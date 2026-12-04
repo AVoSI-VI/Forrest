@@ -144,3 +144,23 @@ type
     matches*: seq[GrepMatchDto]
     binary_paths*: seq[string]
     truncated*: bool
+
+  PrPreview* = object
+    source_branch*: string
+    target_branch*: string
+    source_oid*: string
+    target_oid*: string
+    base_oid*: string
+    mergeable*: bool
+    merge_strategy*: string
+    conflicts*: seq[string]
+    commits*: seq[CommitSummaryDto]
+    files_changed*: int
+    additions*: int
+    deletions*: int
+    files*: seq[CommitFileDiffDto]
+
+  PrMergeResult* = object
+    merged*: bool
+    strategy*: string
+    merge_commit_oid*: string

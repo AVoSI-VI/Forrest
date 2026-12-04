@@ -119,6 +119,8 @@ CREATE TABLE IF NOT EXISTS pr_comments (
   created_at TEXT NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_pr_comments_pr ON pr_comments(pr_id, id);
+
 CREATE TABLE IF NOT EXISTS moderation_reports (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   reporter_id INTEGER NOT NULL REFERENCES users(id),

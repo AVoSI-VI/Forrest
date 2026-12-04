@@ -203,12 +203,67 @@ proc statusBadge(status: string): string {.gcsafe.} =
   of "deleted": "<span class=\"badge badge-del\">Deleted</span>"
   else: "<span class=\"badge badge-mod\">Modified</span>"
 
+proc renderFileDiffList*(repoBase, refForBlob: string,
+    files: seq[CommitFileDiffDto], totalAdd, totalDel: int,
+    diffMode, unifiedHref, splitHref: string,
+    emptyText: string = "No file changes."): string {.gcsafe.} =
+  let isSplit = diffMode == "split"
+  var h = "<div class=\"diff-toolbar\"><div class=\"diff-summary\">" &
+    "<strong>" & $files.len & (if files.len == 1: " file changed" else: " files changed") & "</strong> " &
+    "<span class=\"stat-add\">+" & $totalAdd & "</span> " &
+    "<span class=\"stat-del\">-" & $totalDel & "</span></div>" &
+    "<div class=\"segmented\" role=\"group\" aria-label=\"Diff layout\">" &
+    "<a href=\"" & escapeHtml(unifiedHref) & "\" data-diff-toggle=\"unified\" class=\"btn btn-sm" &
+    (if not isSplit: " btn-primary" else: "") & "\">Unified</a>" &
+    "<a href=\"" & escapeHtml(splitHref) & "\" data-diff-toggle=\"split\" class=\"btn btn-sm" &
+    (if isSplit: " btn-primary" else: "") & "\">Split</a></div></div>"
+
+  if files.len == 0:
+    h.add("<section class=\"card empty-state\"><p class=\"muted\">" & escapeHtml(emptyText) & "</p></section>")
+    return h
+
+  h.add("<section class=\"card diff-toc\"><ul class=\"diff-toc-list\">")
+  for idx, f in files:
+    h.add("<li>" & statusBadge(f.status) & " <a href=\"#diff-file-" & $idx & "\"><code>" &
+      escapeHtml(f.path) & "</code></a> " &
+      (if f.binary: "<span class=\"muted\">Binary</span>"
+       else: "<span class=\"stat-add\">+" & $f.additions & "</span> <span class=\"stat-del\">-" & $f.deletions & "</span>") &
+      "</li>")
+  h.add("</ul></section>")
+
+  h.add("<div id=\"diff-container\" data-diff-mode=\"" & (if isSplit: "split" else: "unified") & "\">")
+  for idx, f in files:
+    h.add("<section class=\"card diff-file-card\" id=\"diff-file-" & $idx & "\">")
+    h.add("<div class=\"diff-file-head\"><div class=\"diff-file-title\">" & statusBadge(f.status) &
+      " <code>" & escapeHtml(f.path) & "</code></div><div class=\"diff-file-stats\">")
+    if f.binary:
+      h.add("<span class=\"muted\">Binary</span>")
+    else:
+      h.add("<span class=\"stat-add\">+" & $f.additions & "</span> <span class=\"stat-del\">-" & $f.deletions & "</span>")
+    if f.status != "deleted" and refForBlob.len > 0:
+      let blobHref = escapeHtml(repoBase & "/blob" & buildQuery([("ref", refForBlob), ("path", f.path)]))
+      h.add(" <a href=\"" & blobHref & "\" class=\"btn btn-sm\">View file</a>")
+    h.add("</div></div>")
+    if f.binary:
+      h.add("<p class=\"muted diff-binary-note\">Binary file changed; diff preview unavailable.</p>")
+    else:
+      let hunks = parseUnifiedPatch(f.patch)
+      if hunks.len == 0:
+        h.add("<p class=\"muted diff-binary-note\">No line differences.</p>")
+      else:
+        let uCls = if isSplit: "diff-view-unified hidden" else: "diff-view-unified"
+        let sCls = if isSplit: "diff-view-split" else: "diff-view-split hidden"
+        h.add("<div class=\"" & uCls & "\">" & renderUnifiedTable(hunks) & "</div>")
+        h.add("<div class=\"" & sCls & "\">" & renderSplitTable(hunks) & "</div>")
+    h.add("</section>")
+  h.add("</div>")
+  h
+
 proc renderCommitDetailSection*(repoBase: string, detail: CommitDetailView,
     diffMode: string): string {.gcsafe.} =
-  let isSplit = diffMode == "split"
   let commitUrl = repoBase & "/commits/" & encodeUrl(detail.oid, usePlus = false)
-  let unifiedHref = escapeHtml(commitUrl & "?diff=unified")
-  let splitHref = escapeHtml(commitUrl & "?diff=split")
+  let unifiedHref = commitUrl & "?diff=unified"
+  let splitHref = commitUrl & "?diff=split"
   let treeHref = escapeHtml(repoBase & "/tree" & buildQuery([("ref", detail.oid)]))
   let author = if detail.author_name.len > 0: escapeHtml(detail.author_name) else: "unknown"
   let emailPart = if detail.author_email.len > 0: " &lt;" & escapeHtml(detail.author_email) & "&gt;" else: ""
@@ -232,53 +287,7 @@ proc renderCommitDetailSection*(repoBase: string, detail: CommitDetailView,
     h.add("</span>")
   h.add("</div></section>")
 
-  h.add("<div class=\"diff-toolbar\"><div class=\"diff-summary\">" &
-    "<strong>" & $detail.files_changed & (if detail.files_changed == 1: " file changed" else: " files changed") & "</strong> " &
-    "<span class=\"stat-add\">+" & $detail.additions & "</span> " &
-    "<span class=\"stat-del\">-" & $detail.deletions & "</span></div>" &
-    "<div class=\"segmented\" role=\"group\" aria-label=\"Diff layout\">" &
-    "<a href=\"" & unifiedHref & "\" data-diff-toggle=\"unified\" class=\"btn btn-sm" &
-    (if not isSplit: " btn-primary" else: "") & "\">Unified</a>" &
-    "<a href=\"" & splitHref & "\" data-diff-toggle=\"split\" class=\"btn btn-sm" &
-    (if isSplit: " btn-primary" else: "") & "\">Split</a></div></div>")
-
-  if detail.files.len == 0:
-    h.add("<section class=\"card empty-state\"><p class=\"muted\">No file changes in this commit.</p></section>")
-    return h
-
-  h.add("<section class=\"card diff-toc\"><ul class=\"diff-toc-list\">")
-  for idx, f in detail.files:
-    h.add("<li>" & statusBadge(f.status) & " <a href=\"#diff-file-" & $idx & "\"><code>" &
-      escapeHtml(f.path) & "</code></a> " &
-      (if f.binary: "<span class=\"muted\">Binary</span>"
-       else: "<span class=\"stat-add\">+" & $f.additions & "</span> <span class=\"stat-del\">-" & $f.deletions & "</span>") &
-      "</li>")
-  h.add("</ul></section>")
-
-  h.add("<div id=\"diff-container\" data-diff-mode=\"" & (if isSplit: "split" else: "unified") & "\">")
-  for idx, f in detail.files:
-    h.add("<section class=\"card diff-file-card\" id=\"diff-file-" & $idx & "\">")
-    h.add("<div class=\"diff-file-head\"><div class=\"diff-file-title\">" & statusBadge(f.status) &
-      " <code>" & escapeHtml(f.path) & "</code></div><div class=\"diff-file-stats\">")
-    if f.binary:
-      h.add("<span class=\"muted\">Binary</span>")
-    else:
-      h.add("<span class=\"stat-add\">+" & $f.additions & "</span> <span class=\"stat-del\">-" & $f.deletions & "</span>")
-    if f.status != "deleted":
-      let blobHref = escapeHtml(repoBase & "/blob" & buildQuery([("ref", detail.oid), ("path", f.path)]))
-      h.add(" <a href=\"" & blobHref & "\" class=\"btn btn-sm\">View file</a>")
-    h.add("</div></div>")
-    if f.binary:
-      h.add("<p class=\"muted diff-binary-note\">Binary file changed; diff preview unavailable.</p>")
-    else:
-      let hunks = parseUnifiedPatch(f.patch)
-      if hunks.len == 0:
-        h.add("<p class=\"muted diff-binary-note\">No line differences.</p>")
-      else:
-        let uCls = if isSplit: "diff-view-unified hidden" else: "diff-view-unified"
-        let sCls = if isSplit: "diff-view-split" else: "diff-view-split hidden"
-        h.add("<div class=\"" & uCls & "\">" & renderUnifiedTable(hunks) & "</div>")
-        h.add("<div class=\"" & sCls & "\">" & renderSplitTable(hunks) & "</div>")
-    h.add("</section>")
-  h.add("</div>")
+  h.add(renderFileDiffList(repoBase, detail.oid, detail.files, detail.additions,
+    detail.deletions, diffMode, unifiedHref, splitHref,
+    emptyText = "No file changes in this commit."))
   h

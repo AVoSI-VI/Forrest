@@ -3,9 +3,9 @@ import std/[algorithm, hashes, locks, os, sets, strutils, tables]
 import ../cli/[commitbase, data, diffcmd, inspect, logcmd, tagcmd]
 import ../lib/[diffengine, repopath, serializeinteractions]
 import ../TYPEDEFS/commitObj
-import errors, vcs_types
+import errors, vcs_pr, vcs_types
 
-export vcs_types
+export vcs_pr, vcs_types
 
 const
   MaxReadmeBytes = 256 * 1024

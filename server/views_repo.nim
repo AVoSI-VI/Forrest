@@ -166,6 +166,8 @@ proc renderRepoHeader*(repo: RepoRecord, refs: RepoRefs, currentRef, activeTab,
     "<a href=\"" & escapeHtml(base & "/commits" & refQ) & "\"" & tabCls("commits") & ">Commits</a>" &
     "<a href=\"" & escapeHtml(base & "/branches") & "\"" & tabCls("refs") & ">Branches &amp; Tags (" &
     $refs.branches.len & "/" & $refs.tags.len & ")</a>" &
+    "<a href=\"" & escapeHtml(base & "/issues") & "\"" & tabCls("issues") & ">Issues</a>" &
+    "<a href=\"" & escapeHtml(base & "/pulls") & "\"" & tabCls("pulls") & ">Pull Requests</a>" &
     "<a href=\"" & escapeHtml(base & "/search" & refQ) & "\"" & tabCls("search") & ">Search</a>")
   if canManage:
     h.add("<a href=\"" & escapeHtml(base & "/settings") & "\"" & tabCls("settings") & ">Settings</a>")

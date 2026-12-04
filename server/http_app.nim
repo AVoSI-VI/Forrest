@@ -3,7 +3,7 @@ import std/[locks, os, strutils]
 import jsony, mummy, mummy/routers
 
 import ../lib/repopath
-import config, errors, middleware, routes_auth, routes_repos_code, routes_repos_meta, routes_sync, vcs_service, views_layout
+import config, errors, middleware, routes_auth, routes_issues, routes_pulls, routes_repos_code, routes_repos_meta, routes_sync, vcs_service, views_layout
 import store/[mem_store, sqlite_store, store_iface]
 
 type
@@ -131,6 +131,20 @@ proc buildRouter*(state: AppState): Router =
   router.post("/api/v1/repos/@owner/@repo/sync/missing", wrap(handleApiSyncMissing))
   router.post("/api/v1/repos/@owner/@repo/sync/push", wrap(handleApiSyncPush))
 
+  # Repository Issues & Pull Requests API
+  router.get("/api/v1/repos/@owner/@repo/issues", wrap(handleApiListIssues))
+  router.post("/api/v1/repos/@owner/@repo/issues", wrap(handleApiCreateIssue))
+  router.get("/api/v1/repos/@owner/@repo/issues/@num", wrap(handleApiGetIssue))
+  router.patch("/api/v1/repos/@owner/@repo/issues/@num", wrap(handleApiPatchIssue))
+  router.post("/api/v1/repos/@owner/@repo/issues/@num/comments", wrap(handleApiCreateIssueComment))
+  router.get("/api/v1/repos/@owner/@repo/compare", wrap(handleApiCompare))
+  router.get("/api/v1/repos/@owner/@repo/pulls", wrap(handleApiListPulls))
+  router.post("/api/v1/repos/@owner/@repo/pulls", wrap(handleApiCreatePull))
+  router.get("/api/v1/repos/@owner/@repo/pulls/@num", wrap(handleApiGetPull))
+  router.patch("/api/v1/repos/@owner/@repo/pulls/@num", wrap(handleApiPatchPull))
+  router.post("/api/v1/repos/@owner/@repo/pulls/@num/comments", wrap(handleApiCreatePrComment))
+  router.post("/api/v1/repos/@owner/@repo/pulls/@num/merge", wrap(handleApiMergePull))
+
   # HTML pages
   router.get("/", wrap(handleGetExplore))
   router.get("/explore", wrap(handleGetExplore))
@@ -152,6 +166,19 @@ proc buildRouter*(state: AppState): Router =
   router.get("/@owner/@repo/commits", wrap(handleGetRepoCommitsPage))
   router.get("/@owner/@repo/commits/@oid", wrap(handleGetRepoCommitDetailPage))
   router.get("/@owner/@repo/branches", wrap(handleGetRepoRefsPage))
+  router.get("/@owner/@repo/issues", wrap(handleGetIssuesPage))
+  router.get("/@owner/@repo/issues/new", wrap(handleGetNewIssuePage))
+  router.post("/@owner/@repo/issues/new", wrap(handlePostNewIssuePage))
+  router.get("/@owner/@repo/issues/@num", wrap(handleGetIssueDetailPage))
+  router.post("/@owner/@repo/issues/@num/comments", wrap(handlePostIssueCommentPage))
+  router.post("/@owner/@repo/issues/@num/state", wrap(handlePostIssueStatePage))
+  router.get("/@owner/@repo/pulls", wrap(handleGetPullsPage))
+  router.get("/@owner/@repo/pulls/new", wrap(handleGetNewPullPage))
+  router.post("/@owner/@repo/pulls/new", wrap(handlePostNewPullPage))
+  router.get("/@owner/@repo/pulls/@num", wrap(handleGetPullDetailPage))
+  router.post("/@owner/@repo/pulls/@num/comments", wrap(handlePostPrCommentPage))
+  router.post("/@owner/@repo/pulls/@num/state", wrap(handlePostPullStatePage))
+  router.post("/@owner/@repo/pulls/@num/merge", wrap(handlePostPullMergePage))
   router.get("/@owner/@repo/search", wrap(handleGetRepoSearchPage))
   router.get("/@owner/@repo/settings", wrap(handleGetRepoSettings))
   router.post("/@owner/@repo/settings", wrap(handlePostRepoSettings))

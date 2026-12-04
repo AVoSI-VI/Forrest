@@ -1,6 +1,6 @@
 import std/[locks, options, os, strutils]
 
-import tiny_sqlite
+import jsony, tiny_sqlite
 
 import schema, store_iface
 
@@ -422,3 +422,5 @@ method listAuditLogs*(s: SqliteStore, limit,
       FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?
     """, lim.int64, off.int64):
       result.add(toAudit(row))
+
+include sqlite_store_collab

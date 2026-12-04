@@ -9,6 +9,10 @@ type
     nextTokenId: int64
     nextRepoId: int64
     nextAuditId: int64
+    nextIssueId: int64
+    nextIssueCommentId: int64
+    nextPrId: int64
+    nextPrCommentId: int64
     users: Table[int64, UserRecord]
     usersByName: Table[string, int64]
     usersByEmail: Table[string, int64]
@@ -19,6 +23,14 @@ type
     reposByOwnerName: Table[string, int64]
     collaborators: Table[int64, Table[int64, CollaboratorRecord]]
     auditLogs: seq[AuditLogRecord]
+    issues: Table[int64, IssueRecord]
+    issuesByRepoNum: Table[string, int64]
+    nextIssueNum: Table[int64, int64]
+    issueComments: Table[int64, seq[IssueCommentRecord]]
+    pulls: Table[int64, PullRequestRecord]
+    pullsByRepoNum: Table[string, int64]
+    nextPrNum: Table[int64, int64]
+    prComments: Table[int64, seq[PrCommentRecord]]
 
 proc newMemStore*(): MemStore =
   result = MemStore(
@@ -26,6 +38,10 @@ proc newMemStore*(): MemStore =
     nextTokenId: 1,
     nextRepoId: 1,
     nextAuditId: 1,
+    nextIssueId: 1,
+    nextIssueCommentId: 1,
+    nextPrId: 1,
+    nextPrCommentId: 1,
     users: initTable[int64, UserRecord](),
     usersByName: initTable[string, int64](),
     usersByEmail: initTable[string, int64](),
@@ -35,7 +51,15 @@ proc newMemStore*(): MemStore =
     repos: initTable[int64, RepoRecord](),
     reposByOwnerName: initTable[string, int64](),
     collaborators: initTable[int64, Table[int64, CollaboratorRecord]](),
-    auditLogs: @[]
+    auditLogs: @[],
+    issues: initTable[int64, IssueRecord](),
+    issuesByRepoNum: initTable[string, int64](),
+    nextIssueNum: initTable[int64, int64](),
+    issueComments: initTable[int64, seq[IssueCommentRecord]](),
+    pulls: initTable[int64, PullRequestRecord](),
+    pullsByRepoNum: initTable[string, int64](),
+    nextPrNum: initTable[int64, int64](),
+    prComments: initTable[int64, seq[PrCommentRecord]]()
   )
   initLock(result.lock)
 
@@ -306,6 +330,24 @@ method deleteRepo*(s: MemStore, id: int64): bool {.gcsafe.} =
     s.reposByOwnerName.del(repoKey(r.ownerId, r.name))
     s.repos.del(id)
     s.collaborators.del(id)
+    var delIssues: seq[int64] = @[]
+    for iid, iss in s.issues:
+      if iss.repoId == id:
+        delIssues.add(iid)
+        s.issuesByRepoNum.del($id & "#" & $iss.number)
+    for iid in delIssues:
+      s.issues.del(iid)
+      s.issueComments.del(iid)
+    s.nextIssueNum.del(id)
+    var delPrs: seq[int64] = @[]
+    for pid, pr in s.pulls:
+      if pr.repoId == id:
+        delPrs.add(pid)
+        s.pullsByRepoNum.del($id & "#" & $pr.number)
+    for pid in delPrs:
+      s.pulls.del(pid)
+      s.prComments.del(pid)
+    s.nextPrNum.del(id)
     return true
 
 method upsertCollaborator*(s: MemStore, repoId, userId: int64,
@@ -374,3 +416,5 @@ method listAuditLogs*(s: MemStore, limit,
     if off < rev.len:
       let stopIdx = min(off + lim, rev.len)
       result = rev[off ..< stopIdx]
+
+include mem_store_collab

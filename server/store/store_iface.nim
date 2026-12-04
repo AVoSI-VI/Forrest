@@ -81,6 +81,81 @@ type
     items*: seq[RepoRecord]
     total*: int64
 
+  IssueRecord* = object
+    id*: int64
+    repoId*: int64
+    number*: int64
+    authorId*: int64
+    authorName*: string
+    title*: string
+    body*: string
+    labels*: seq[string]
+    state*: string
+    isLocked*: bool
+    commentCount*: int64
+    createdAt*: string
+    updatedAt*: string
+
+  IssueCommentRecord* = object
+    id*: int64
+    issueId*: int64
+    authorId*: int64
+    authorName*: string
+    body*: string
+    isRedacted*: bool
+    createdAt*: string
+    updatedAt*: string
+
+  IssueQuery* = object
+    repoId*: int64
+    state*: string
+    label*: string
+    q*: string
+    page*: int
+    perPage*: int
+
+  IssuePage* = object
+    items*: seq[IssueRecord]
+    total*: int64
+
+  PullRequestRecord* = object
+    id*: int64
+    repoId*: int64
+    number*: int64
+    authorId*: int64
+    authorName*: string
+    title*: string
+    body*: string
+    sourceBranch*: string
+    targetBranch*: string
+    state*: string
+    mergeCommitOid*: string
+    isLocked*: bool
+    commentCount*: int64
+    createdAt*: string
+    updatedAt*: string
+
+  PrCommentRecord* = object
+    id*: int64
+    prId*: int64
+    authorId*: int64
+    authorName*: string
+    filePath*: string
+    lineNum*: int
+    body*: string
+    isRedacted*: bool
+    createdAt*: string
+
+  PullQuery* = object
+    repoId*: int64
+    state*: string
+    page*: int
+    perPage*: int
+
+  PullPage* = object
+    items*: seq[PullRequestRecord]
+    total*: int64
+
   Store* {.acyclic.} = ref object of RootObj
 
 proc newStoreError*(kind: StoreErrorKind, msg: string): ref StoreError =
@@ -196,4 +271,61 @@ method appendAuditLog*(s: Store, actorId: Option[int64], action, targetType,
 
 method listAuditLogs*(s: Store, limit,
     offset: int): seq[AuditLogRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+# Issues
+method createIssue*(s: Store, repoId, authorId: int64, title, body: string,
+    labels: seq[string], nowIso: string): IssueRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getIssueByNumber*(s: Store, repoId,
+    number: int64): Option[IssueRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getIssueById*(s: Store, id: int64): Option[IssueRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method listIssues*(s: Store, query: IssueQuery): IssuePage {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method updateIssue*(s: Store, repoId, number: int64, title, body: string,
+    labels: seq[string], state: string, isLocked: bool,
+    nowIso: string): IssueRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method createIssueComment*(s: Store, issueId, authorId: int64, body,
+    nowIso: string): IssueCommentRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method listIssueComments*(s: Store,
+    issueId: int64): seq[IssueCommentRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+# Pull requests
+method createPullRequest*(s: Store, repoId, authorId: int64, title, body,
+    sourceBranch, targetBranch, nowIso: string): PullRequestRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getPullRequestByNumber*(s: Store, repoId,
+    number: int64): Option[PullRequestRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getPullRequestById*(s: Store,
+    id: int64): Option[PullRequestRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method listPullRequests*(s: Store, query: PullQuery): PullPage {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method updatePullRequest*(s: Store, repoId, number: int64, title, body, state,
+    mergeCommitOid: string, isLocked: bool,
+    nowIso: string): PullRequestRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method createPrComment*(s: Store, prId, authorId: int64, filePath: string,
+    lineNum: int, body, nowIso: string): PrCommentRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method listPrComments*(s: Store,
+    prId: int64): seq[PrCommentRecord] {.base, gcsafe.} =
   raise newStoreError(seUnavailable, "not implemented")
