@@ -156,6 +156,18 @@ proc requireTokenScope*(ctx: AuthContext, scope: string) {.gcsafe.} =
   if scope notin ctx.tokenScopes and "admin" notin ctx.tokenScopes:
     raise errForbidden("auth.forbidden", "token missing required scope: " & scope)
 
+proc requireAdmin*(ctx: AuthContext) {.gcsafe.} =
+  requireAuth(ctx)
+  if ctx.user.get().role != "admin":
+    raise errForbidden("auth.forbidden", "admin permission required")
+  requireTokenScope(ctx, "admin")
+
+proc requireModOrAdmin*(ctx: AuthContext) {.gcsafe.} =
+  requireAuth(ctx)
+  if ctx.user.get().role notin ["moderator", "admin"]:
+    raise errForbidden("auth.forbidden", "moderator or admin permission required")
+  requireTokenScope(ctx, "admin")
+
 proc parseFormBody*(body: string): Table[string, string] {.gcsafe.} =
   result = initTable[string, string]()
   if body.len == 0:

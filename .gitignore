@@ -27,3 +27,4 @@ tests/test_web_auth_repos
 tests/test_web_repo_browser
 tests/test_http_sync
 tests/test_web_issues_pulls
+tests/test_web_admin

@@ -13,6 +13,7 @@ type
     nextIssueCommentId: int64
     nextPrId: int64
     nextPrCommentId: int64
+    nextReportId: int64
     users: Table[int64, UserRecord]
     usersByName: Table[string, int64]
     usersByEmail: Table[string, int64]
@@ -31,6 +32,7 @@ type
     pullsByRepoNum: Table[string, int64]
     nextPrNum: Table[int64, int64]
     prComments: Table[int64, seq[PrCommentRecord]]
+    reports: Table[int64, ModerationReportRecord]
 
 proc newMemStore*(): MemStore =
   result = MemStore(
@@ -42,6 +44,7 @@ proc newMemStore*(): MemStore =
     nextIssueCommentId: 1,
     nextPrId: 1,
     nextPrCommentId: 1,
+    nextReportId: 1,
     users: initTable[int64, UserRecord](),
     usersByName: initTable[string, int64](),
     usersByEmail: initTable[string, int64](),
@@ -59,7 +62,8 @@ proc newMemStore*(): MemStore =
     pulls: initTable[int64, PullRequestRecord](),
     pullsByRepoNum: initTable[string, int64](),
     nextPrNum: initTable[int64, int64](),
-    prComments: initTable[int64, seq[PrCommentRecord]]()
+    prComments: initTable[int64, seq[PrCommentRecord]](),
+    reports: initTable[int64, ModerationReportRecord]()
   )
   initLock(result.lock)
 
@@ -394,9 +398,13 @@ method appendAuditLog*(s: MemStore, actorId: Option[int64], action, targetType,
   withLock s.lock:
     let id = s.nextAuditId
     inc s.nextAuditId
+    let actorName =
+      if actorId.isSome and actorId.get() in s.users: s.users[actorId.get()].username
+      else: ""
     result = AuditLogRecord(
       id: id,
       actorId: actorId,
+      actorName: actorName,
       action: action,
       targetType: targetType,
       targetId: targetId,
@@ -418,3 +426,4 @@ method listAuditLogs*(s: MemStore, limit,
       result = rev[off ..< stopIdx]
 
 include mem_store_collab
+include mem_store_admin

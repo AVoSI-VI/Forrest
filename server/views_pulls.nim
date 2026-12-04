@@ -202,9 +202,10 @@ proc renderPullDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
       preview.deletions, diffMode, unifiedHref, splitHref,
       emptyText = "No file differences in this pull request."))
   else:
-    h.add("<article class=\"card comment-card\"><div class=\"comment-head\">" &
+    h.add("<article class=\"card comment-card\"><div class=\"comment-head\"><div>" &
       "<strong>" & escapeHtml(pr.authorName) & "</strong> " &
       "<span class=\"muted\">opened pull request " & escapeHtml(pr.createdAt) & "</span></div>" &
+      renderReportControl(ctx, "pull_request", pr.id, prUrl) & "</div>" &
       "<div class=\"comment-body\">" &
       (if pr.body.strip().len > 0: renderSafeMarkdown(pr.body)
        else: "<p class=\"muted\"><em>No description provided.</em></p>") &
@@ -219,9 +220,11 @@ proc renderPullDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
       let bodyHtml =
         if c.isRedacted: "<p class=\"muted\"><em>[comment redacted by moderator]</em></p>"
         else: renderSafeMarkdown(c.body)
+      let reportBtn = if c.isRedacted: "" else: renderReportControl(ctx, "pr_comment", c.id, prUrl)
       h.add("<article class=\"card comment-card\" id=\"pr-comment-" & $c.id & "\">" &
-        "<div class=\"comment-head\"><strong>" & escapeHtml(c.authorName) & "</strong>" & locTag &
+        "<div class=\"comment-head\"><div><strong>" & escapeHtml(c.authorName) & "</strong>" & locTag &
         " <span class=\"muted\">commented " & escapeHtml(c.createdAt) & "</span></div>" &
+        reportBtn & "</div>" &
         "<div class=\"comment-body\">" & bodyHtml & "</div></article>")
 
     if pr.state == "open" and canWrite and not repo.isArchived:
@@ -251,4 +254,5 @@ proc renderPullDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
       h.add("<div class=\"card muted\"><a href=\"/login\">Sign in</a> to review or comment.</div>")
 
   renderLayout("PR #" & $pr.number & " - " & repo.ownerName & "/" & repo.name, ctx, h,
-    flashMsg = flashMsg, flashErr = flashErr, extraScripts = @["/assets/js/repo.js", "/assets/js/collab.js"])
+    flashMsg = flashMsg, flashErr = flashErr, extraScripts = @["/assets/js/repo.js", "/assets/js/collab.js"],
+    extraStyles = @["/assets/css/admin.css"])

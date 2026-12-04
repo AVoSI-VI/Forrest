@@ -125,6 +125,8 @@ proc loadReadableRepo*(state: AppState, ctx: AuthContext,
   let repo = repoOpt.get()
   if not canReadRepo(state.store, repo, ctx.user):
     raise errNotFound("repo.not_found", "repository not found")
+  if repo.isQuarantined and not isSiteAdmin(ctx.user):
+    raise errLocked("repo.quarantined", "repository is quarantined")
   repo
 
 proc loadManageableRepo*(state: AppState, ctx: AuthContext,
@@ -138,6 +140,8 @@ proc loadManageableRepo*(state: AppState, ctx: AuthContext,
     if not canReadRepo(state.store, repo, ctx.user):
       raise errNotFound("repo.not_found", "repository not found")
     raise errForbidden("auth.forbidden", "owner or admin permission required")
+  if repo.isQuarantined and not isSiteAdmin(ctx.user):
+    raise errLocked("repo.quarantined", "repository is quarantined")
   repo
 
 proc updateRepoCore*(state: AppState, repo: RepoRecord,
@@ -227,6 +231,8 @@ proc handleApiPatchRepo*(state: AppState, req: Request) {.gcsafe.} =
   let repo = loadManageableRepo(state, ctx, req.pathParams["owner"], req.pathParams["repo"])
   requireCsrf(req, ctx)
   requireTokenScope(ctx, "repo:write")
+  if repo.isArchived and not isSiteAdmin(ctx.user):
+    raise errForbidden("repo.archived", "repository is archived")
   var body: PatchRepoBody
   try:
     body = req.body.fromJson(PatchRepoBody)
@@ -263,6 +269,8 @@ proc handleApiPutCollaborator*(state: AppState, req: Request) {.gcsafe.} =
   let repo = loadManageableRepo(state, ctx, req.pathParams["owner"], req.pathParams["repo"])
   requireCsrf(req, ctx)
   requireTokenScope(ctx, "repo:write")
+  if repo.isArchived and not isSiteAdmin(ctx.user):
+    raise errForbidden("repo.archived", "repository is archived")
   var body: PutCollabBody
   try:
     body = req.body.fromJson(PutCollabBody)

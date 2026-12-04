@@ -7,7 +7,7 @@
 | `Forrest` | `nimble buildCli` | CLI only. `nim c -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
 | `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
 
-Requires Nim `>= 2.2.4`. `nimble test` builds both binaries and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, `tests/test_diff_log.nim`, `tests/test_refs_worktree.nim`, `tests/test_undo_stash.nim`, `tests/test_inspect_rewrite_hooks.nim`, `tests/test_store_contract.nim`, and `tests/test_web_auth_repos.nim`.
+Requires Nim `>= 2.2.4`. `nimble test` builds both binaries and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, `tests/test_diff_log.nim`, `tests/test_refs_worktree.nim`, `tests/test_undo_stash.nim`, `tests/test_inspect_rewrite_hooks.nim`, `tests/test_store_contract.nim`, `tests/test_web_auth_repos.nim`, `tests/test_web_repo_browser.nim`, `tests/test_http_sync.nim`, `tests/test_web_issues_pulls.nim`, and `tests/test_web_admin.nim`.
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
@@ -49,7 +49,16 @@ After downloading a release, `sha256sum -c SHA256SUMS.txt` checks every file.
 
 `Forrest-web serve` starts the embedded `mummy` HTTP server on `127.0.0.1:7070` by default (optional `--listenAddr` and `--port` flags override env values). Put a TLS reverse proxy in front when exposing it. Static files come from `FORREST_WEB_DIR`. Repository data lives at `<FORREST_DATA_DIR>/repos/<owner>/<repo>.Forrest` in bare mode. The SQLite file is `<FORREST_DATA_DIR>/forrest.db` (opened in `WAL` mode with `busy_timeout = 5000` and `foreign_keys = ON`).
 
-For local development, run `./scripts/dev-serve.sh` (which builds `Forrest-web`, supplies a local dev secret key, and starts `Forrest-web serve`). The first user registered on an empty instance is promoted to `admin`; alternatively, set `FORREST_ADMIN_BOOTSTRAP_TOKEN` to allow one additional account to claim `admin` during registration.
+For local development, run `./scripts/dev-serve.sh` (which builds `Forrest-web`, supplies a local dev secret key, and starts `Forrest-web serve`).
+
+### Admin bootstrap and roles
+
+- **First-user bootstrap:** The very first account registered on an empty instance is automatically assigned the `admin` role and recorded in `audit_logs` (`admin.bootstrap`).
+- **One-time bootstrap token:** Set `FORREST_ADMIN_BOOTSTRAP_TOKEN` before startup to allow one additional registration request (via `bootstrap_token` field or `X-Admin-Bootstrap-Token` header) to claim the `admin` role. Once redeemed, the token cannot be reused.
+- **Roles:**
+  - `user`: standard account (create repos, issues, PRs, comments, and submit abuse reports).
+  - `moderator`: read access to `/admin` overview, users, repos, and moderation queue; can resolve/dismiss abuse reports, lock/unlock issue and PR threads, and redact abusive comments. Cannot change user roles/status, reset passwords, transfer/delete repos, or read `/admin/audit`.
+  - `admin`: full access to `/admin` including user role/status changes, session/token revocation, one-time temporary password resets, repository archive/quarantine/transfer/delete, full moderation actions, and the immutable `/admin/audit` log. Self-demotion or self-suspension is rejected to prevent lockout.
 
 | variable | default | meaning |
 | --- | --- | --- |

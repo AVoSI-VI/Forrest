@@ -103,4 +103,43 @@
       tgtSelect.addEventListener("change", refreshCompare);
     }
   }
+
+  // Progressive enhancement for inline abuse report forms
+  document.addEventListener("submit", async (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement) || !form.hasAttribute("data-report-form")) {
+      return;
+    }
+    if (!window.ForrestApp || !window.ForrestApp.apiFetch) {
+      return;
+    }
+    event.preventDefault();
+    const targetType = form.querySelector('input[name="target_type"]');
+    const targetId = form.querySelector('input[name="target_id"]');
+    const reasonEl = form.querySelector('textarea[name="reason"]');
+    const feedback = form.querySelector("[data-report-feedback]");
+    const reason = reasonEl instanceof HTMLTextAreaElement ? reasonEl.value.trim() : "";
+    if (!reason) {
+      if (feedback) feedback.textContent = "Please enter a reason.";
+      return;
+    }
+    const resp = await window.ForrestApp.apiFetch("/api/v1/reports", {
+      method: "POST",
+      body: JSON.stringify({
+        target_type: targetType instanceof HTMLInputElement ? targetType.value : "",
+        target_id: targetId instanceof HTMLInputElement ? targetId.value : "",
+        reason,
+      }),
+    });
+    if (!resp.ok) {
+      if (feedback) feedback.textContent = "Could not submit report (" + resp.status + ").";
+      return;
+    }
+    if (reasonEl instanceof HTMLTextAreaElement) {
+      reasonEl.value = "";
+    }
+    if (feedback) {
+      feedback.textContent = "Report submitted for moderator review.";
+    }
+  });
 })();

@@ -321,6 +321,101 @@ proc runStoreContract(label: string, factory: proc(): tuple[store: Store, cleanu
       check s.deleteRepo(r1.id)
       check s.getPullRequestById(p2.id).isNone
 
+    test "admin user/repo queries, moderation, comment redaction, reports, audit, and counts":
+      let ctx = factory()
+      defer:
+        ctx.store.closeStore()
+        ctx.cleanup()
+      let s = ctx.store
+      let admin = s.createUser("Admin", "admin@example.com", "h", "admin", "2026-12-03T00:00:00Z")
+      let modU = s.createUser("Mod", "mod@example.com", "h", "moderator", "2026-12-03T00:01:00Z")
+      let bob = s.createUser("Bob", "bob@example.com", "h", "user", "2026-12-03T00:02:00Z")
+      discard s.updateUserRoleStatus(bob.id, "user", "suspended", "spam")
+
+      check s.listUsers(UserQuery(page: 1, perPage: 10)).total == 3
+      check s.listUsers(UserQuery(role: "moderator", page: 1, perPage: 10)).total == 1
+      check s.listUsers(UserQuery(status: "suspended", page: 1, perPage: 10)).items[0].id == bob.id
+      check s.listUsers(UserQuery(q: "admin@", page: 1, perPage: 10)).items[0].id == admin.id
+
+      let r1 = s.createRepo(admin.id, "core", "Core repo", "main", false, "/tmp/admin/core.Forrest", "2026-12-03T00:03:00Z")
+      let r2 = s.createRepo(bob.id, "notes", "Private notes", "main", true, "/tmp/bob/notes.Forrest", "2026-12-03T00:04:00Z")
+      s.upsertCollaborator(r1.id, modU.id, "write", "2026-12-03T00:04:30Z")
+
+      let modRepo = s.updateRepoModeration(r1.id, true, true, modU.id, "/tmp/mod/core.Forrest", "2026-12-03T00:05:00Z")
+      check modRepo.isArchived
+      check modRepo.isQuarantined
+      check modRepo.ownerId == modU.id
+      check modRepo.ownerName == "Mod"
+      check modRepo.diskPath == "/tmp/mod/core.Forrest"
+      check s.getCollaboratorPermission(r1.id, modU.id).isNone
+      check s.getRepoByOwnerName("mod", "core").get().id == r1.id
+      check s.getRepoByOwnerName("admin", "core").isNone
+
+      check s.listReposAdmin(AdminRepoQuery(status: "archived", page: 1, perPage: 10)).total == 1
+      check s.listReposAdmin(AdminRepoQuery(status: "quarantined", page: 1, perPage: 10)).total == 1
+      check s.listReposAdmin(AdminRepoQuery(status: "private", page: 1, perPage: 10)).items[0].id == r2.id
+      check s.listReposAdmin(AdminRepoQuery(status: "active", page: 1, perPage: 10)).items[0].id == r2.id
+
+      # Comment redaction
+      let iss = s.createIssue(r1.id, bob.id, "Bad issue", "body", @[], "2026-12-03T00:06:00Z")
+      let ic = s.createIssueComment(iss.id, bob.id, "abusive text", "2026-12-03T00:07:00Z")
+      check s.getIssueCommentById(ic.id).get().body == "abusive text"
+      check s.redactIssueComment(ic.id, "2026-12-03T00:08:00Z")
+      check not s.redactIssueComment(999999, "2026-12-03T00:08:00Z")
+      let icAfter = s.getIssueCommentById(ic.id).get()
+      check icAfter.isRedacted
+      check icAfter.body == ""
+
+      let pr = s.createPullRequest(r1.id, bob.id, "PR", "", "feat", "main", "2026-12-03T00:09:00Z")
+      let pc = s.createPrComment(pr.id, bob.id, "a.txt", 3, "bad pr comment", "2026-12-03T00:10:00Z")
+      check s.getPrCommentById(pc.id).get().body == "bad pr comment"
+      check s.redactPrComment(pc.id)
+      let pcAfter = s.getPrCommentById(pc.id).get()
+      check pcAfter.isRedacted
+      check pcAfter.body == ""
+
+      # Moderation reports
+      let rep1 = s.createModerationReport(admin.id, "issue_comment", $ic.id, "harassment", "2026-12-03T00:11:00Z")
+      let rep2 = s.createModerationReport(bob.id, "repo", $r1.id, "spam repo", "2026-12-03T00:12:00Z")
+      check rep1.status == "open"
+      check rep1.reporterName == "Admin"
+      check s.getModerationReportById(rep1.id).get().targetId == $ic.id
+      check s.listModerationReports(ReportQuery(status: "open", page: 1, perPage: 10)).total == 2
+
+      let resolved = s.resolveModerationReport(rep1.id, "resolved", modU.id, "comment redacted", "2026-12-03T00:13:00Z")
+      check resolved.status == "resolved"
+      check resolved.resolvedBy.get() == modU.id
+      check resolved.resolvedByName == "Mod"
+      check resolved.resolutionNote == "comment redacted"
+      check resolved.resolvedAt == "2026-12-03T00:13:00Z"
+      check s.listModerationReports(ReportQuery(status: "open", page: 1, perPage: 10)).total == 1
+      check s.listModerationReports(ReportQuery(status: "resolved", page: 1, perPage: 10)).total == 1
+
+      # Audit log filtered pagination & site counts
+      discard s.appendAuditLog(some(admin.id), "admin.user.update", "user", $bob.id, "{}", "127.0.0.1", "2026-12-03T00:14:00Z")
+      discard s.appendAuditLog(some(modU.id), "admin.comment.redact", "issue_comment", $ic.id, "{}", "127.0.0.1", "2026-12-03T00:15:00Z")
+      let audMod = s.queryAuditLogs(AuditQuery(actorName: "mod", page: 1, perPage: 10))
+      check audMod.total == 1
+      check audMod.items[0].actorName == "Mod"
+      check audMod.items[0].action == "admin.comment.redact"
+      let audAct = s.queryAuditLogs(AuditQuery(action: "user.update", page: 1, perPage: 10))
+      check audAct.total == 1
+      check audAct.items[0].actorName == "Admin"
+
+      let counts = s.getSiteCounts()
+      check counts.users == 3
+      check counts.activeUsers == 2
+      check counts.suspendedUsers == 1
+      check counts.repos == 2
+      check counts.archivedRepos == 1
+      check counts.quarantinedRepos == 1
+      check counts.issues == 1
+      check counts.openIssues == 1
+      check counts.pullRequests == 1
+      check counts.openPullRequests == 1
+      check counts.openReports == 1
+      check rep2.id > rep1.id
+
 runStoreContract("MemStore", proc(): tuple[store: Store, cleanup: proc()] =
   (Store(newMemStore()), proc() = discard)
 )

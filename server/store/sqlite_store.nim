@@ -86,15 +86,19 @@ proc toAudit(row: ResultRow): AuditLogRecord =
   let actorVal =
     if row[1].kind == sqliteNull: none(int64)
     else: some(row[1].fromDbValue(int64))
+  let actorName =
+    if row[2].kind == sqliteNull: ""
+    else: row[2].fromDbValue(string)
   AuditLogRecord(
     id: row[0].fromDbValue(int64),
     actorId: actorVal,
-    action: row[2].fromDbValue(string),
-    targetType: row[3].fromDbValue(string),
-    targetId: row[4].fromDbValue(string),
-    detailJson: row[5].fromDbValue(string),
-    ipAddr: row[6].fromDbValue(string),
-    createdAt: row[7].fromDbValue(string)
+    actorName: actorName,
+    action: row[3].fromDbValue(string),
+    targetType: row[4].fromDbValue(string),
+    targetId: row[5].fromDbValue(string),
+    detailJson: row[6].fromDbValue(string),
+    ipAddr: row[7].fromDbValue(string),
+    createdAt: row[8].fromDbValue(string)
   )
 
 const UserCols = "id, username, email, password_hash, role, status, ban_reason, created_at"
@@ -407,9 +411,15 @@ method appendAuditLog*(s: SqliteStore, actorId: Option[int64], action, targetTyp
       VALUES(?, ?, ?, ?, ?, ?, ?)
     """, params)
     let id = s.db.lastInsertRowId()
+    var actorName = ""
+    if actorId.isSome:
+      let nameVal = s.db.value("SELECT username FROM users WHERE id = ?", actorId.get())
+      if nameVal.isSome and nameVal.get().kind != sqliteNull:
+        actorName = nameVal.get().fromDbValue(string)
     result = AuditLogRecord(
-      id: id, actorId: actorId, action: action, targetType: targetType,
-      targetId: targetId, detailJson: detailJson, ipAddr: ipAddr, createdAt: createdAt
+      id: id, actorId: actorId, actorName: actorName, action: action,
+      targetType: targetType, targetId: targetId, detailJson: detailJson,
+      ipAddr: ipAddr, createdAt: createdAt
     )
 
 method listAuditLogs*(s: SqliteStore, limit,
@@ -418,9 +428,12 @@ method listAuditLogs*(s: SqliteStore, limit,
   let off = if offset < 0: 0 else: offset
   withLock s.lock:
     for row in s.db.all("""
-      SELECT id, actor_id, action, target_type, target_id, detail_json, ip_addr, created_at
-      FROM audit_logs ORDER BY id DESC LIMIT ? OFFSET ?
+      SELECT a.id, a.actor_id, u.username, a.action, a.target_type, a.target_id,
+        a.detail_json, a.ip_addr, a.created_at
+      FROM audit_logs a LEFT JOIN users u ON u.id = a.actor_id
+      ORDER BY a.id DESC LIMIT ? OFFSET ?
     """, lim.int64, off.int64):
       result.add(toAudit(row))
 
 include sqlite_store_collab
+include sqlite_store_admin

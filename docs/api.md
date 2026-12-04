@@ -55,7 +55,7 @@ Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form 
 | `POST /api/v1/repos/:owner/:repo/pulls/:num/merge` | repo-write | `{message?}` | `200 {merged: true, strategy, merge_commit_oid, pull}` |
 | `POST /api/v1/reports` | required | `{target_type, target_id, reason}` | `201 ModerationReport` |
 
-HTML pages: `/`, `/explore`, `/login`, `/register`, `/settings/tokens`, `/new`, `/:owner/:repo`, `/:owner/:repo/tree`, `/:owner/:repo/blob`, `/:owner/:repo/raw`, `/:owner/:repo/blame`, `/:owner/:repo/commits`, `/:owner/:repo/commits/:oid`, `/:owner/:repo/branches`, `/:owner/:repo/issues`, `/:owner/:repo/issues/new`, `/:owner/:repo/issues/:num`, `/:owner/:repo/pulls`, `/:owner/:repo/pulls/new`, `/:owner/:repo/pulls/:num`, `/:owner/:repo/search`, `/:owner/:repo/settings`, `/admin`, `/admin/switches`. Static assets: `GET /assets/css/*`, `GET /assets/js/*`. Theme stylesheet: `GET /assets/switches.css`.
+HTML pages: `/`, `/explore`, `/login`, `/register`, `/settings/tokens`, `/new`, `/:owner/:repo`, `/:owner/:repo/tree`, `/:owner/:repo/blob`, `/:owner/:repo/raw`, `/:owner/:repo/blame`, `/:owner/:repo/commits`, `/:owner/:repo/commits/:oid`, `/:owner/:repo/branches`, `/:owner/:repo/issues`, `/:owner/:repo/issues/new`, `/:owner/:repo/issues/:num`, `/:owner/:repo/pulls`, `/:owner/:repo/pulls/new`, `/:owner/:repo/pulls/:num`, `/:owner/:repo/search`, `/:owner/:repo/settings`, `/admin`, `/admin/users`, `/admin/repos`, `/admin/reports`, `/admin/audit`, `/admin/switches` (and `POST /reports` progressive HTML fallback). Static assets: `GET /assets/css/*`, `GET /assets/js/*`. Theme stylesheet: `GET /assets/switches.css`.
 
 ## Repository code browsing response shapes
 
@@ -254,21 +254,25 @@ Merging a non-open, already-up-to-date, unrelated, or conflicting pull request r
 
 | method and path | auth | request | success |
 | --- | --- | --- | --- |
-| `GET /api/v1/admin/overview` | admin or mod | | `200 AdminOverview` |
-| `GET /api/v1/admin/users` | admin or mod | `?q=&role=&status=&page=` | `200 {items: [AdminUser], total}` |
-| `PATCH /api/v1/admin/users/:id` | admin | `{role, status, ban_reason}` | `200 AdminUser` |
-| `POST /api/v1/admin/users/:id/reset-password` | admin | | `200 {temporary_password}` |
-| `GET /api/v1/admin/repos` | admin or mod | `?q=&status=&page=` | `200 {items: [AdminRepo], total}` |
-| `PATCH /api/v1/admin/repos/:id` | admin | `{is_archived, is_quarantined, owner_id}` | `200 AdminRepo` |
-| `GET /api/v1/admin/reports` | admin or mod | `?status=&page=` | `200 {items: [ModerationReport], total}` |
-| `PATCH /api/v1/admin/reports/:id` | admin or mod | `{status, resolution_note, action}` | `200 ModerationReport` |
-| `DELETE /api/v1/admin/comments/:kind/:id` | admin or mod | `{reason}` | `204` |
-| `GET /api/v1/admin/audit` | admin | `?actor=&action=&page=` | `200 {items: [AuditEntry], total}` |
+| `GET /api/v1/admin/overview` | admin or mod | | `200 AdminOverview` (counts, open reports, `disk_bytes`) |
+| `GET /api/v1/admin/users` | admin or mod | `?q=&role=&status=&page=&per_page=` | `200 {items: [AdminUser], total}` |
+| `PATCH /api/v1/admin/users/:id` | admin | `{role?, status?, ban_reason?}` | `200 AdminUser` (revokes sessions on suspend/ban) |
+| `POST /api/v1/admin/users/:id/reset-password` | admin | | `200 {temporary_password}` (revokes sessions) |
+| `POST /api/v1/admin/users/:id/revoke-sessions` | admin | | `204` (revokes all sessions and API tokens) |
+| `GET /api/v1/admin/repos` | admin or mod | `?q=&status=&page=&per_page=` | `200 {items: [AdminRepo], total}` (includes `disk_bytes`) |
+| `PATCH /api/v1/admin/repos/:id` | admin | `{is_archived?, is_quarantined?, owner_id?, owner_username?}` | `200 AdminRepo` |
+| `DELETE /api/v1/admin/repos/:id` | admin | | `204` (removes DB row and bare `.Forrest`) |
+| `GET /api/v1/admin/reports` | admin or mod | `?status=&page=&per_page=` | `200 {items: [ModerationReport], total}` |
+| `PATCH /api/v1/admin/reports/:id` | admin or mod | `{status?, resolution_note?, action?}` | `200 ModerationReport` |
+| `DELETE /api/v1/admin/comments/:kind/:id` | admin or mod | `{reason?}` (`kind`: `issue` or `pr`) | `204` (scrubs body and sets `is_redacted=true`) |
+| `GET /api/v1/admin/audit` | admin | `?actor=&action=&page=&per_page=` | `200 {items: [AuditEntry], total}` |
 | `GET /api/v1/admin/switches` | admin | | `200 {categories, switches: [SwitchDefWithValue]}` |
 | `PATCH /api/v1/admin/switches` | admin | `{updates: {key: value}}` | `200 {updated: [SwitchDefWithValue]}` |
 | `POST /api/v1/admin/switches/reset` | admin | `{keys: [...]}` empty resets all | `200 {switches: [SwitchDefWithValue]}` |
 
-Suspend, ban, and password reset revoke that user's sessions. Admin and moderation mutations append an audit row. `audit_logs` is append-only.
+`POST /api/v1/reports` accepts `target_type` in `user`, `repo`, `issue`, `pull_request`, `issue_comment`, or `pr_comment`, numeric `target_id`, and `reason` (`1..2000` chars); private repository targets that the caller cannot read return `404 repo.not_found`. `PATCH /api/v1/admin/reports/:id` supports optional `action` values `none`, `lock_thread`, `redact_comment`, `redact_and_lock`, and `suspend_user` (the `suspend_user` action requires `admin` role and returns `403 auth.forbidden` for moderators).
+
+Suspend, ban, and password reset immediately revoke that user's sessions; suspended and banned accounts are rejected by auth middleware with `403 user.suspended`. Quarantined repositories return `423 repo.quarantined` to all non-admin callers across browsing, sync, issues, and pull requests; archived repositories return `403 repo.archived` on pushes, merges, and mutations. PAT access to any `/api/v1/admin/*` route requires the `admin` token scope. Every admin and moderation mutation appends an immutable row to `audit_logs`.
 
 ## Limits
 

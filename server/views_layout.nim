@@ -16,7 +16,8 @@ proc escapeHtml*(s: string): string {.gcsafe.} =
 
 proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
     activeNav: string = "", flashMsg: string = "",
-    flashErr: string = "", extraScripts: seq[string] = @[]): string {.gcsafe.} =
+    flashErr: string = "", extraScripts: seq[string] = @[],
+    extraStyles: seq[string] = @[]): string {.gcsafe.} =
   let safeTitle = escapeHtml(title)
   var csrfMeta = ""
   var navRight = ""
@@ -27,7 +28,12 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
     csrfMeta = "  <meta name=\"csrf-token\" content=\"" & safeCsrf & "\">\n"
     let newCls = if activeNav == "new": " class=\"active\"" else: ""
     let tokCls = if activeNav == "tokens": " class=\"active\"" else: ""
-    navRight = "<a href=\"/new\"" & newCls & ">New Repo</a>" &
+    let admCls = if activeNav == "admin": " class=\"active\"" else: ""
+    let admLink =
+      if u.role in ["admin", "moderator"]: "<a href=\"/admin\"" & admCls & ">Admin</a>"
+      else: ""
+    navRight = admLink &
+      "<a href=\"/new\"" & newCls & ">New Repo</a>" &
       "<a href=\"/settings/tokens\"" & tokCls & ">Tokens</a>" &
       "<span class=\"nav-user\">" & safeUser &
       (if u.role != "user": " <span class=\"badge badge-role\">" & escapeHtml(u.role) & "</span>" else: "") &
@@ -48,6 +54,10 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
   if flashErr.len > 0:
     alerts.add("<div class=\"alert alert-danger\" role=\"alert\">" & escapeHtml(flashErr) & "</div>")
 
+  var styleTags = "  <link rel=\"stylesheet\" href=\"/assets/css/base.css\">\n"
+  for st in extraStyles:
+    styleTags.add("  <link rel=\"stylesheet\" href=\"" & escapeHtml(st) & "\">\n")
+
   var scriptTags = "  <script src=\"/assets/js/app.js\" defer></script>\n"
   for s in extraScripts:
     scriptTags.add("  <script src=\"" & escapeHtml(s) & "\" defer></script>\n")
@@ -57,7 +67,7 @@ proc renderLayout*(title: string, ctx: AuthContext, bodyHtml: string,
   "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" &
   csrfMeta &
   "  <title>" & safeTitle & " - Forrest</title>\n" &
-  "  <link rel=\"stylesheet\" href=\"/assets/css/base.css\">\n" &
+  styleTags &
   "</head>\n<body>\n" &
   "  <header class=\"site-header\">\n" &
   "    <div class=\"container header-inner\">\n" &
@@ -93,10 +103,12 @@ proc renderExplorePage*(ctx: AuthContext, repos: seq[RepoRecord], total: int64,
     for r in repos:
       let vis = if r.isPrivate: "<span class=\"badge badge-private\">Private</span>"
                 else: "<span class=\"badge badge-public\">Public</span>"
+      let archBadge = if r.isArchived: " <span class=\"badge badge-locked\">Archived</span>" else: ""
+      let quarBadge = if r.isQuarantined: " <span class=\"badge badge-closed\">Quarantined</span>" else: ""
       let path = "/" & escapeHtml(r.ownerName) & "/" & escapeHtml(r.name)
       h.add("<article class=\"card repo-card\"><div class=\"repo-card-head\">" &
         "<a href=\"" & path & "\" class=\"repo-title\">" & escapeHtml(r.ownerName) &
-        " / <strong>" & escapeHtml(r.name) & "</strong></a>" & vis & "</div>")
+        " / <strong>" & escapeHtml(r.name) & "</strong></a>" & vis & archBadge & quarBadge & "</div>")
       if r.description.len > 0:
         h.add("<p class=\"repo-desc\">" & escapeHtml(r.description) & "</p>")
       h.add("<div class=\"repo-meta\"><span>Branch: <code>" &

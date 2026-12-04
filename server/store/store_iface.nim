@@ -62,12 +62,78 @@ type
   AuditLogRecord* = object
     id*: int64
     actorId*: Option[int64]
+    actorName*: string
     action*: string
     targetType*: string
     targetId*: string
     detailJson*: string
     ipAddr*: string
     createdAt*: string
+
+  UserQuery* = object
+    q*: string
+    role*: string
+    status*: string
+    page*: int
+    perPage*: int
+
+  UserPage* = object
+    items*: seq[UserRecord]
+    total*: int64
+
+  AdminRepoQuery* = object
+    q*: string
+    status*: string
+    page*: int
+    perPage*: int
+
+  ModerationReportRecord* = object
+    id*: int64
+    reporterId*: int64
+    reporterName*: string
+    targetType*: string
+    targetId*: string
+    reason*: string
+    status*: string
+    resolvedBy*: Option[int64]
+    resolvedByName*: string
+    resolutionNote*: string
+    createdAt*: string
+    resolvedAt*: string
+
+  ReportQuery* = object
+    status*: string
+    page*: int
+    perPage*: int
+
+  ReportPage* = object
+    items*: seq[ModerationReportRecord]
+    total*: int64
+
+  AuditQuery* = object
+    actorName*: string
+    action*: string
+    page*: int
+    perPage*: int
+
+  AuditLogPage* = object
+    items*: seq[AuditLogRecord]
+    total*: int64
+
+  SiteCounts* = object
+    users*: int64
+    activeUsers*: int64
+    suspendedUsers*: int64
+    bannedUsers*: int64
+    repos*: int64
+    privateRepos*: int64
+    archivedRepos*: int64
+    quarantinedRepos*: int64
+    issues*: int64
+    openIssues*: int64
+    pullRequests*: int64
+    openPullRequests*: int64
+    openReports*: int64
 
   RepoQuery* = object
     q*: string
@@ -328,4 +394,54 @@ method createPrComment*(s: Store, prId, authorId: int64, filePath: string,
 
 method listPrComments*(s: Store,
     prId: int64): seq[PrCommentRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+# Admin & moderation
+method listUsers*(s: Store, query: UserQuery): UserPage {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method listReposAdmin*(s: Store, query: AdminRepoQuery): RepoPage {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method updateRepoModeration*(s: Store, id: int64, isArchived, isQuarantined: bool,
+    ownerId: int64, diskPath, nowIso: string): RepoRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getIssueCommentById*(s: Store,
+    id: int64): Option[IssueCommentRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method redactIssueComment*(s: Store, id: int64,
+    nowIso: string): bool {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getPrCommentById*(s: Store,
+    id: int64): Option[PrCommentRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method redactPrComment*(s: Store, id: int64): bool {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method createModerationReport*(s: Store, reporterId: int64, targetType, targetId,
+    reason, nowIso: string): ModerationReportRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getModerationReportById*(s: Store,
+    id: int64): Option[ModerationReportRecord] {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method listModerationReports*(s: Store,
+    query: ReportQuery): ReportPage {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method resolveModerationReport*(s: Store, id: int64, status: string,
+    resolvedBy: int64, resolutionNote,
+    nowIso: string): ModerationReportRecord {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method queryAuditLogs*(s: Store,
+    query: AuditQuery): AuditLogPage {.base, gcsafe.} =
+  raise newStoreError(seUnavailable, "not implemented")
+
+method getSiteCounts*(s: Store): SiteCounts {.base, gcsafe.} =
   raise newStoreError(seUnavailable, "not implemented")

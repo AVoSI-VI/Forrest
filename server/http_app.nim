@@ -3,7 +3,7 @@ import std/[locks, os, strutils]
 import jsony, mummy, mummy/routers
 
 import ../lib/repopath
-import config, errors, middleware, routes_auth, routes_issues, routes_pulls, routes_repos_code, routes_repos_meta, routes_sync, vcs_service, views_layout
+import config, errors, middleware, routes_admin, routes_auth, routes_issues, routes_pulls, routes_repos_code, routes_repos_meta, routes_sync, vcs_service, views_layout
 import store/[mem_store, sqlite_store, store_iface]
 
 type
@@ -145,6 +145,21 @@ proc buildRouter*(state: AppState): Router =
   router.post("/api/v1/repos/@owner/@repo/pulls/@num/comments", wrap(handleApiCreatePrComment))
   router.post("/api/v1/repos/@owner/@repo/pulls/@num/merge", wrap(handleApiMergePull))
 
+  # Abuse reporting & Admin API
+  router.post("/api/v1/reports", wrap(handleApiCreateReport))
+  router.get("/api/v1/admin/overview", wrap(handleApiAdminOverview))
+  router.get("/api/v1/admin/users", wrap(handleApiAdminListUsers))
+  router.patch("/api/v1/admin/users/@id", wrap(handleApiAdminPatchUser))
+  router.post("/api/v1/admin/users/@id/reset-password", wrap(handleApiAdminResetPassword))
+  router.post("/api/v1/admin/users/@id/revoke-sessions", wrap(handleApiAdminRevokeSessions))
+  router.get("/api/v1/admin/repos", wrap(handleApiAdminListRepos))
+  router.patch("/api/v1/admin/repos/@id", wrap(handleApiAdminPatchRepo))
+  router.delete("/api/v1/admin/repos/@id", wrap(handleApiAdminDeleteRepo))
+  router.get("/api/v1/admin/reports", wrap(handleApiAdminListReports))
+  router.patch("/api/v1/admin/reports/@id", wrap(handleApiAdminResolveReport))
+  router.delete("/api/v1/admin/comments/@kind/@id", wrap(handleApiAdminRedactComment))
+  router.get("/api/v1/admin/audit", wrap(handleApiAdminAudit))
+
   # HTML pages
   router.get("/", wrap(handleGetExplore))
   router.get("/explore", wrap(handleGetExplore))
@@ -156,6 +171,12 @@ proc buildRouter*(state: AppState): Router =
   router.get("/settings/tokens", wrap(handleGetTokensPage))
   router.post("/settings/tokens", wrap(handlePostTokensPage))
   router.post("/settings/tokens/@id/delete", wrap(handlePostDeleteTokenPage))
+  router.post("/reports", wrap(handlePostReportForm))
+  router.get("/admin", wrap(handleGetAdminOverviewPage))
+  router.get("/admin/users", wrap(handleGetAdminUsersPage))
+  router.get("/admin/repos", wrap(handleGetAdminReposPage))
+  router.get("/admin/reports", wrap(handleGetAdminReportsPage))
+  router.get("/admin/audit", wrap(handleGetAdminAuditPage))
   router.get("/new", wrap(handleGetNewRepo))
   router.post("/new", wrap(handlePostNewRepo))
   router.get("/@owner/@repo", wrap(handleGetRepoTreePage))

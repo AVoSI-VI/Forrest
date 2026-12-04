@@ -119,6 +119,23 @@ proc renderNewIssuePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
   renderLayout("New Issue - " & repo.ownerName & "/" & repo.name, ctx, h,
     flashErr = errorMsg, extraScripts = @["/assets/js/collab.js"])
 
+proc renderReportControl*(ctx: AuthContext, targetType: string, targetId: int64,
+    returnTo: string): string {.gcsafe.} =
+  if not ctx.authenticated:
+    return ""
+  let csrf = escapeHtml(ctx.csrfToken)
+  "<details class=\"report-inline-details\">" &
+    "<summary class=\"btn btn-ghost btn-sm\">Report</summary>" &
+    "<div class=\"report-inline-panel\">" &
+    "<form method=\"post\" action=\"/reports\" class=\"stack-form\" data-report-form=\"1\">" &
+    "<input type=\"hidden\" name=\"_csrf\" value=\"" & csrf & "\">" &
+    "<input type=\"hidden\" name=\"target_type\" value=\"" & escapeHtml(targetType) & "\">" &
+    "<input type=\"hidden\" name=\"target_id\" value=\"" & $targetId & "\">" &
+    "<input type=\"hidden\" name=\"return_to\" value=\"" & escapeHtml(returnTo) & "\">" &
+    "<label>Reason<textarea name=\"reason\" rows=\"2\" required maxlength=\"2000\" placeholder=\"Describe the abuse or policy violation...\"></textarea></label>" &
+    "<div><button type=\"submit\" class=\"btn btn-danger btn-sm\">Submit report</button>" &
+    " <span class=\"muted\" data-report-feedback></span></div></form></div></details>"
+
 proc renderIssueDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     issue: IssueRecord, comments: seq[IssueCommentRecord], cloneUrl: string,
     canManage, canEdit, canModerate: bool,
@@ -163,9 +180,10 @@ proc renderIssueDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     h.add("</div>")
   h.add("</section>")
 
-  h.add("<article class=\"card comment-card\"><div class=\"comment-head\">" &
+  h.add("<article class=\"card comment-card\"><div class=\"comment-head\"><div>" &
     "<strong>" & escapeHtml(issue.authorName) & "</strong> " &
     "<span class=\"muted\">commented " & escapeHtml(issue.createdAt) & "</span></div>" &
+    renderReportControl(ctx, "issue", issue.id, issueUrl) & "</div>" &
     "<div class=\"comment-body\">" &
     (if issue.body.strip().len > 0: renderSafeMarkdown(issue.body)
      else: "<p class=\"muted\"><em>No description provided.</em></p>") &
@@ -175,9 +193,11 @@ proc renderIssueDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     let bodyHtml =
       if c.isRedacted: "<p class=\"muted\"><em>[comment redacted by moderator]</em></p>"
       else: renderSafeMarkdown(c.body)
+    let reportBtn = if c.isRedacted: "" else: renderReportControl(ctx, "issue_comment", c.id, issueUrl)
     h.add("<article class=\"card comment-card\" id=\"comment-" & $c.id & "\">" &
-      "<div class=\"comment-head\"><strong>" & escapeHtml(c.authorName) & "</strong> " &
+      "<div class=\"comment-head\"><div><strong>" & escapeHtml(c.authorName) & "</strong> " &
       "<span class=\"muted\">commented " & escapeHtml(c.createdAt) & "</span></div>" &
+      reportBtn & "</div>" &
       "<div class=\"comment-body\">" & bodyHtml & "</div></article>")
 
   if repo.isArchived:
@@ -195,4 +215,5 @@ proc renderIssueDetailPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
     h.add("<div class=\"card muted\"><a href=\"/login\">Sign in</a> to join this conversation.</div>")
 
   renderLayout("Issue #" & $issue.number & " - " & repo.ownerName & "/" & repo.name, ctx, h,
-    flashMsg = flashMsg, flashErr = flashErr, extraScripts = @["/assets/js/collab.js"])
+    flashMsg = flashMsg, flashErr = flashErr, extraScripts = @["/assets/js/collab.js"],
+    extraStyles = @["/assets/css/admin.css"])
