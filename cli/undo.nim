@@ -1,0 +1,234 @@
+import std/[algorithm, os, sets, tables]
+
+import base, branch, commitbase, data, merge, reflog, stage
+import ../lib/[repopath, serializeinteractions]
+import ../TYPEDEFS/indexObj
+
+proc fail(message: string) =
+    echo message
+    quit(QuitFailure)
+
+proc fs(repo, key: string): string =
+    worktree_file(worktree_root(repo), key)
+
+proc head_snapshot_and_tips(repo: string): tuple[snap: Table[string, seq[string]], tips: Table[string, string]] =
+    result.snap = initTable[string, seq[string]]()
+    result.tips = initTable[string, string]()
+    let headOid = current_commit_oid(repo)
+    if headOid.len == 0:
+        return
+    let loaded = load_commit(headOid, repo)
+    if loaded.error.len > 0:
+        fail(loaded.error)
+    result.snap = loaded.commit.commitContent
+    result.tips = snapshot_tips(result.snap)
+
+proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = false, source: string = "") =
+    ## Restores working-tree files and/or staged index entries safely per path.
+    let repo = open_repo()
+    if paths.len == 0:
+        fail("restore requires at least one path")
+    let root = worktree_root(repo)
+    let selected = user_path_keys(paths, root)
+    if selected.error.len > 0:
+        fail(selected.error)
+
+    let doStaged = staged
+    let doWorktree = worktree or (not staged)
+    let headInfo = head_snapshot_and_tips(repo)
+    let headTips = headInfo.tips
+    var index = return_index_as_table(repo)
+
+    var srcTips: Table[string, string]
+    var workSrcTips: Table[string, string]
+    if source.len > 0:
+        let loaded = load_ref(source, repo)
+        if loaded.error.len > 0:
+            fail(loaded.error)
+        srcTips = snapshot_tips(loaded.commit.commitContent)
+        workSrcTips = srcTips
+    else:
+        srcTips = headTips
+        if doStaged:
+            workSrcTips = headTips
+        else:
+            workSrcTips = initTable[string, string]()
+            for p, oid in headTips.pairs:
+                workSrcTips[p] = oid
+            for p, entry in index.pairs:
+                if entry.action == actionDelete:
+                    if workSrcTips.hasKey(p):
+                        workSrcTips.del(p)
+                else:
+                    workSrcTips[p] = entry.oid
+
+    var known = initHashSet[string]()
+    for p in srcTips.keys(): known.incl(p)
+    for p in headTips.keys(): known.incl(p)
+    for p in index.keys(): known.incl(p)
+    for p in workSrcTips.keys(): known.incl(p)
+
+    var targetSet = initHashSet[string]()
+    for key in selected.keys:
+        var matched = false
+        for candidate in known:
+            if path_is_under(key, candidate):
+                targetSet.incl(candidate)
+                matched = true
+        if not matched:
+            fail("path did not match any file(s) known to Forrest: " & key)
+
+    var targets: seq[string] = @[]
+    for p in targetSet:
+        targets.add(p)
+    targets.sort()
+
+    for p in targets:
+        if doStaged:
+            let hasSrc = srcTips.hasKey(p)
+            let hasHead = headTips.hasKey(p)
+            if hasSrc:
+                if hasHead and headTips[p] == srcTips[p]:
+                    if index.hasKey(p):
+                        index.del(p)
+                else:
+                    index[p] = IndexEntry(action: actionAdd, oid: srcTips[p])
+            else:
+                if hasHead:
+                    index[p] = IndexEntry(action: actionDelete, oid: "")
+                elif index.hasKey(p):
+                    index.del(p)
+        if doWorktree:
+            if workSrcTips.hasKey(p):
+                base.write_worktree_file(repo, p, data.get_object(workSrcTips[p], repo))
+            elif source.len == 0 and (not doStaged) and index.hasKey(p) and index[p].action == actionDelete:
+                fail("path is staged for deletion (use --staged or --source): " & p)
+            elif source.len > 0 or doStaged:
+                let native = fs(repo, p)
+                if native.len > 0 and fileExists(native):
+                    removeFile(native)
+                    remove_empty_parents(root, native)
+
+    if doStaged:
+        serialize_and_write_index(index, repo)
+
+proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard: bool = false) =
+    ## Moves HEAD (and the current branch) to a target ref/OID with --soft, --mixed, or --hard.
+    var modes = 0
+    if soft: inc modes
+    if mixed: inc modes
+    if hard: inc modes
+    if modes > 1:
+        fail("choose one of --soft, --mixed, or --hard")
+    if args.len > 1:
+        fail("reset takes at most one target ref or OID")
+
+    let repo = open_repo()
+    let targetRef = if args.len == 1: args[0] else: "HEAD"
+    let loaded = load_ref(targetRef, repo)
+    if loaded.error.len > 0:
+        fail(loaded.error)
+
+    let oldOid = current_commit_oid(repo)
+    let refLabel = current_ref_label(repo)
+    let targetSnap = loaded.commit.commitContent
+    let targetTips = snapshot_tips(targetSnap)
+    let oldIndex = return_index_as_table(repo)
+
+    if soft:
+        var effective = initTable[string, string]()
+        if oldOid.len > 0:
+            effective = snapshot_tips(get_commit(oldOid, repo).commitContent)
+        for p, entry in oldIndex.pairs:
+            if entry.action == actionDelete:
+                if effective.hasKey(p):
+                    effective.del(p)
+            else:
+                effective[p] = entry.oid
+        var newIndex = initTable[string, IndexEntry]()
+        for p, oid in effective.pairs:
+            if (not targetTips.hasKey(p)) or targetTips[p] != oid:
+                newIndex[p] = IndexEntry(action: actionAdd, oid: oid)
+        for p in targetTips.keys():
+            if not effective.hasKey(p):
+                newIndex[p] = IndexEntry(action: actionDelete, oid: "")
+        update_head_oid(loaded.oid, repo)
+        serialize_and_write_index(newIndex, repo)
+        serialize_and_write_deleted(branch.deleted_for_snapshot(repo, targetSnap), repo)
+        clear_merge_state(repo)
+    elif hard:
+        let root = worktree_root(repo)
+        for p, entry in oldIndex.pairs:
+            if entry.action == actionAdd and not targetSnap.hasKey(p):
+                let native = fs(repo, p)
+                if native.len > 0 and fileExists(native):
+                    removeFile(native)
+                    remove_empty_parents(root, native)
+        branch.switch_to_commit(loaded.oid, oldOid, repo)
+        update_head_oid(loaded.oid, repo)
+        serialize_and_write_index(initTable[string, IndexEntry](), repo)
+        clear_merge_state(repo)
+    else:
+        update_head_oid(loaded.oid, repo)
+        serialize_and_write_index(initTable[string, IndexEntry](), repo)
+        serialize_and_write_deleted(branch.deleted_for_snapshot(repo, targetSnap), repo)
+        clear_merge_state(repo)
+
+    record_reflog(oldOid, loaded.oid, refLabel, "reset: moving to " & targetRef, repo)
+    let subj = commit_subject(loaded.commit.commitMessage)
+    if subj.len > 0:
+        echo "HEAD is now at " & loaded.oid[0 .. 7] & " " & subj
+    else:
+        echo "HEAD is now at " & loaded.oid[0 .. 7]
+
+proc run_revert*(args: seq[string], noCommit: bool = false) =
+    ## Creates a new commit reversing the file changes introduced by the target commit.
+    if args.len != 1:
+        fail("revert requires one commit ref or OID")
+    let repo = open_repo()
+    let blocked = branch.worktree_block(repo)
+    if blocked.len > 0:
+        fail(blocked)
+    let ourOid = current_commit_oid(repo)
+    if ourOid.len == 0:
+        fail("no commits")
+    let loaded = load_ref(args[0], repo)
+    if loaded.error.len > 0:
+        fail(loaded.error)
+    if loaded.commit.parents.len > 1:
+        fail("cannot revert a merge commit")
+
+    var parentSnap = initTable[string, seq[string]]()
+    if loaded.commit.parents.len == 1 and loaded.commit.parents[0].len > 0:
+        let parentLoaded = load_commit(loaded.commit.parents[0], repo)
+        if parentLoaded.error.len > 0:
+            fail(parentLoaded.error)
+        parentSnap = parentLoaded.commit.commitContent
+
+    let ourSnap = get_commit(ourOid, repo).commitContent
+    let reversed = merge.merge_snapshots(loaded.commit.commitContent, ourSnap, parentSnap)
+    var index = return_index_as_table(repo)
+    let shortOid = if loaded.oid.len > 8: loaded.oid[0 .. 7] else: loaded.oid
+    let subj = commit_subject(loaded.commit.commitMessage)
+    let label = if subj.len > 0: "parent of " & shortOid & " (" & subj & ")" else: "parent of " & shortOid
+    let conflicts = merge.apply_three_way(repo, reversed, label, index)
+    serialize_and_write_index(index, repo)
+    if conflicts.len > 0:
+        write_merge_conflicts(conflicts, repo)
+        echo "conflicts:"
+        for path in conflicts:
+            echo "  " & path
+        quit(QuitFailure)
+    if index.len == 0:
+        echo "nothing to revert"
+        return
+    if noCommit:
+        echo "revert staged; commit to finish"
+        return
+    let msg = "Revert \"" & subj & "\"\n\nThis reverts commit " & loaded.oid & "."
+    let newOid = stage.commit_staged(msg, @[ourOid], ourSnap, repo)
+    if not is_oid_hex(newOid):
+        fail(newOid)
+    clear_merge_state(repo)
+    record_reflog(ourOid, newOid, current_ref_label(repo), "revert: " & subj, repo)
+    echo newOid

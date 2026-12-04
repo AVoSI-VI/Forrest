@@ -1,8 +1,19 @@
-import std/[os, tables]
+import std/[algorithm, os, tables]
 
-import data, base, branch, commitbase
+import data, base, branch, commitbase, reflog
 import ../lib/[repopath, serializeinteractions]
 import ../TYPEDEFS/indexObj
+
+type
+    ConflictEntry* = object
+        path*: string
+        oursOid*: string
+        theirsOid*: string
+
+    ThreeWayResult* = object
+        adds*: Table[string, string]
+        deletes*: seq[string]
+        conflicts*: seq[ConflictEntry]
 
 proc require_repo(): string =
     result = find_repo_dir()
@@ -10,10 +21,9 @@ proc require_repo(): string =
         echo "not a Forrest repository"
 
 proc fs(repo, key: string): string =
-    let native = worktree_file(worktree_root(repo), key)
-    native
+    worktree_file(worktree_root(repo), key)
 
-proc merge_base(repo, ours, theirs: string): string =
+proc merge_base*(repo, ours, theirs: string): string =
     let oursAncestors = commitbase.ancestors(repo, ours)
     var pending = @[theirs]
     var seen: seq[string] = @[]
@@ -38,7 +48,7 @@ proc collect_paths(paths: var seq[string], snapshot: Table[string, seq[string]])
         if path notin paths:
             paths.add(path)
 
-proc conflict_text(ours, theirs, tag: string): string =
+proc conflict_text*(ours, theirs, label: string): string =
     result = "<<<<<<< HEAD\n"
     result.add(ours)
     if ours.len == 0 or ours[^1] != '\n':
@@ -47,9 +57,9 @@ proc conflict_text(ours, theirs, tag: string): string =
     result.add(theirs)
     if theirs.len == 0 or theirs[^1] != '\n':
         result.add('\n')
-    result.add(">>>>>>> " & tag & "\n")
+    result.add(">>>>>>> " & label & "\n")
 
-proc side_text(repo, oid: string): string =
+proc side_text*(repo, oid: string): string =
     if oid.len == 0:
         return ""
     data.get_object(oid, repo)
@@ -63,6 +73,97 @@ proc take_delete(repo: string, index: var Table[string, IndexEntry], path: strin
     if native.len > 0 and fileExists(native):
         removeFile(native)
     index[path] = IndexEntry(action: actionDelete, oid: "")
+
+type
+    ComputedMerge* = object
+        snapshot*: Table[string, seq[string]]
+        updates*: ThreeWayResult
+        error*: string
+
+proc copy_history(history: seq[string]): seq[string] =
+    result = @[]
+    for oid in history:
+        result.add(oid)
+
+proc apply_updates_to_snapshot(ourSnap: Table[string, seq[string]], updates: ThreeWayResult): Table[string, seq[string]] =
+    ## Ours, plus clean adds and deletes. Conflicted paths keep our history.
+    result = initTable[string, seq[string]]()
+    for path, history in ourSnap.pairs:
+        result[path] = copy_history(history)
+    for path, oid in updates.adds.pairs:
+        var history = if result.hasKey(path): result[path] else: @[]
+        if history.len == 0 or history[^1] != oid:
+            history.add(oid)
+        result[path] = history
+    for path in updates.deletes:
+        if result.hasKey(path):
+            result.del(path)
+
+proc snapshot_of(repo, oid: string): tuple[snap: Table[string, seq[string]], error: string] =
+    if oid.len == 0:
+        return (initTable[string, seq[string]](), "")
+    let loaded = commitbase.load_commit(oid, repo)
+    if loaded.error.len > 0:
+        return (initTable[string, seq[string]](), loaded.error)
+    (loaded.commit.commitContent, "")
+
+proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]]): ThreeWayResult =
+    ## Pure 3-way snapshot merge returning adds, deletes, and conflicts without disk I/O.
+    result.adds = initTable[string, string]()
+    result.deletes = @[]
+    result.conflicts = @[]
+    var paths: seq[string] = @[]
+    collect_paths(paths, baseSnap)
+    collect_paths(paths, ourSnap)
+    collect_paths(paths, theirSnap)
+    paths.sort()
+    for path in paths:
+        let baseTip = tip(baseSnap, path)
+        let ourTip = tip(ourSnap, path)
+        let theirTip = tip(theirSnap, path)
+        if ourTip == theirTip:
+            continue
+        elif ourTip == baseTip:
+            if theirTip.len == 0:
+                result.deletes.add(path)
+            else:
+                result.adds[path] = theirTip
+        elif theirTip == baseTip:
+            continue
+        else:
+            result.conflicts.add(ConflictEntry(path: path, oursOid: ourTip, theirsOid: theirTip))
+
+proc compute_three_way_merge*(repoDir, baseOid, ourOid, theirOid: string): ComputedMerge =
+    ## Pure 3-way merge of three commits. Does not read or write the worktree or index.
+    ## `snapshot` is the merged commit tree when `updates.conflicts` is empty.
+    let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    if repo.len == 0 or not dirExists(repo):
+        return ComputedMerge(error: "not a Forrest repository")
+    let baseSnap = snapshot_of(repo, baseOid)
+    if baseSnap.error.len > 0:
+        return ComputedMerge(error: baseSnap.error)
+    let ourSnap = snapshot_of(repo, ourOid)
+    if ourSnap.error.len > 0:
+        return ComputedMerge(error: ourSnap.error)
+    let theirSnap = snapshot_of(repo, theirOid)
+    if theirSnap.error.len > 0:
+        return ComputedMerge(error: theirSnap.error)
+    result.updates = merge_snapshots(baseSnap.snap, ourSnap.snap, theirSnap.snap)
+    result.snapshot = apply_updates_to_snapshot(ourSnap.snap, result.updates)
+
+proc apply_three_way*(repo: string, res: ThreeWayResult, label: string,
+        index: var Table[string, IndexEntry]): seq[string] =
+    ## Applies a 3-way merge result to the worktree and index, returning conflicted paths.
+    result = @[]
+    for path, oid in res.adds.pairs:
+        take_add(repo, index, path, oid)
+    for path in res.deletes:
+        take_delete(repo, index, path)
+    for c in res.conflicts:
+        let marked = conflict_text(side_text(repo, c.oursOid), side_text(repo, c.theirsOid), label)
+        base.write_worktree_file(repo, c.path, marked)
+        result.add(c.path)
+    result.sort()
 
 proc merge_branch*(tag: string) =
     let repo = require_repo()
@@ -87,38 +188,19 @@ proc merge_branch*(tag: string) =
     if commitbase.is_ancestor(repo, ourOid, theirOid):
         branch.switch_to_commit(theirOid, ourOid, repo)
         update_head_oid(theirOid, repo)
+        record_reflog(ourOid, theirOid, current_ref_label(repo), "merge " & tag & ": Fast-forward", repo)
         echo "fast-forward"
         return
     let baseOid = merge_base(repo, ourOid, theirOid)
     if baseOid.len == 0:
         echo "no common ancestor"
         return
-    let baseSnap = commitbase.get_commit(baseOid, repo).commitContent
-    let ourSnap = commitbase.get_commit(ourOid, repo).commitContent
-    let theirSnap = commitbase.get_commit(theirOid, repo).commitContent
-    var paths: seq[string] = @[]
-    collect_paths(paths, baseSnap)
-    collect_paths(paths, ourSnap)
-    collect_paths(paths, theirSnap)
+    let merged = compute_three_way_merge(repo, baseOid, ourOid, theirOid)
+    if merged.error.len > 0:
+        echo merged.error
+        return
     var index = return_index_as_table(repo)
-    var conflicts: seq[string] = @[]
-    for path in paths:
-        let baseTip = tip(baseSnap, path)
-        let ourTip = tip(ourSnap, path)
-        let theirTip = tip(theirSnap, path)
-        if ourTip == theirTip:
-            continue
-        elif ourTip == baseTip:
-            if theirTip.len == 0:
-                take_delete(repo, index, path)
-            else:
-                take_add(repo, index, path, theirTip)
-        elif theirTip == baseTip:
-            continue
-        else:
-            let marked = conflict_text(side_text(repo, ourTip), side_text(repo, theirTip), tag)
-            base.write_worktree_file(repo, path, marked)
-            conflicts.add(path)
+    let conflicts = apply_three_way(repo, merged.updates, tag, index)
     serialize_and_write_index(index, repo)
     write_merge_head(theirOid, repo)
     if conflicts.len > 0:

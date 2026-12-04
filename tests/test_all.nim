@@ -13,13 +13,13 @@ suite "build flavors":
     check help.exitCode == 0
     check not hasSubcommand(help.output, "serve")
 
-  test "web help and serve stub":
+  test "web help includes serve and validates config":
     let help = run(webBin(), repoRoot(), "--help")
     check help.exitCode == 0
     check hasSubcommand(help.output, "serve")
-    let serve = run(webBin(), repoRoot(), "serve")
-    check serve.exitCode == QuitFailure
-    check "not implemented yet" in serve.output
+    let serveHelp = run(webBin(), repoRoot(), "serve", "--help")
+    check serveHelp.exitCode == 0
+    check "listenAddr" in serveHelp.output or "port" in serveHelp.output
 
 suite "staging and commit":
   test "init add status unstage commit":

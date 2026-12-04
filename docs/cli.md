@@ -11,8 +11,6 @@ Two binaries share this command list:
 
 `Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are relative to the current directory; stored keys use `./relative/path` and forward slashes. Commands find `.Forrest` by walking upward from the current directory, so `add`, `status`, and `commit` work from nested directories. `\` is a separator on every OS and is stored as `/`.
 
-`clone_file_sparse` is not a dispatch command yet.
-
 ## Commands
 
 | command | flags | what it does |
@@ -20,7 +18,7 @@ Two binaries share this command list:
 | `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`, `tags`), `HEAD`, and empty `branches.json`. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
 | `hash_object` | `--filename` | Hashes the file (SHA3-256 plus the fixed salt) and writes a sharded object when that OID is missing. Prints the OID. |
 | `cat_file` | `--oid` | Prints the object bytes for `--oid`. Reads a sharded object first, then a legacy flat object, and decompresses an `FRZ1` payload. |
-| `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), and `core.defaultBranch`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
+| `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), `core.defaultBranch`, and `auth.token`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
 | `write_tree` | | Hashes the worktree, skipping `.clearing` matches, and writes `serialized/Forrest.json`. Does not read or update the index. Prints the change map. |
 | `read_tree` | | Writes the newest OID of each path in `Forrest.json` into the worktree. Destructive. |
 | `add` | paths | Stages files or directories. A missing tracked file is staged for deletion. `.` stages the worktree. A path matching `.clearing` is not staged. |
@@ -29,8 +27,17 @@ Two binaries share this command list:
 | `mv` | `--force` (`-f`), args | Moves tracked files or directories (`<src>... <dst>`), stages deletion of old paths and addition of new paths, and copies each moved file's OID history chain in `Forrest.json` so `show_oid_history` retains prior OIDs. `--force` overwrites an existing destination file. |
 | `clean` | `--dryRun` (`-n`), `--force` (`-f`), `--dirs` (`-d`), `--ignored` (`-x`), paths | Removes untracked files from the worktree. Requires `--dryRun` or `--force`. Skips tracked, staged, and `.clearing`-ignored paths unless `--ignored` is passed. `--dirs` also removes untracked directories. |
 | `status` | | Prints `Staged:` (`new`, `modified`, `deleted`), `Unstaged:` (`modified`, `deleted`), and `Untracked:`. |
-| `commit` | `--message` | Writes a commit from the index. Stores `authorName`, `authorEmail`, and `timestamp` (RFC 3339 UTC). The author is `FORREST_AUTHOR_NAME` / `FORREST_AUTHOR_EMAIL` when set, otherwise `user.name` / `user.email`. Prints the commit OID. An empty index prints `nothing to commit` and does not write a commit. Outside a repo, prints `not a Forrest repository`. |
-| `log` | `--oid`, `--limit`, `--oneline`, `--stat`, `--path` | Walks commits reachable from `--oid` (default `HEAD`). A commit is printed only after every descendant in that walk, and the newest timestamp is chosen when several commits are ready. Accepts `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix. Prints the OID, author, date, parents, and message. `--oneline` prints an 8-character OID and the subject. `--stat` adds a diffstat against the first parent. `--path` keeps commits whose changes include that path. `--limit N` stops after N printed commits. An unknown ref prints `ref not found:` and exits 1. No commits prints `no commits`. |
+| `commit` | `--message`, `--amend` | Writes a commit from the index. Stores `authorName`, `authorEmail`, and `timestamp` (RFC 3339 UTC). The author is `FORREST_AUTHOR_NAME` / `FORREST_AUTHOR_EMAIL` when set, otherwise `user.name` / `user.email`. `--amend` replaces the tip commit while keeping `HEAD`'s parents and reuses the previous commit message when `--message` is omitted. Records a reflog entry and prints the commit OID. An empty index without `--amend` prints `nothing to commit` and does not write a commit. Outside a repo, prints `not a Forrest repository`. |
+| `reflog` | `--limit` | Prints local `HEAD` and branch pointer updates from `.Forrest/reflog.json` newest-first (`<oid> HEAD@{n} <ref>: <action> (<timestamp>)`). Recorded by `commit`, `checkout`, `merge`, `reset`, `revert`, `cherry_pick`, and `rebase`. `--limit N` stops after N entries (0 prints all). |
+| `restore` | `--staged` (`-S`), `--worktree` (`-W`), `--source` (`-s`), paths | Restores worktree files and/or staged index entries per path. Defaults to restoring the worktree from the index/HEAD. `--staged` restores index entries from `HEAD` (or `--source`). `--source <ref>` restores from any branch, tag, OID/prefix, `HEAD@{n}`, or `~N`/`^` ref. |
+| `reset` | `--soft`, `--mixed`, `--hard`, args | Moves `HEAD` (and current branch) to a target ref/OID (default `HEAD`) and records a reflog entry. `--soft` preserves staged changes in the index and keeps the worktree. `--mixed` (default) clears the index and keeps the worktree. `--hard` clears the index and resets tracked worktree files to the target commit while preserving untracked files. |
+| `revert` | `--noCommit` (`-n`), args | Computes the inverse file changes of the target commit via 3-way snapshot reversal and creates a new commit (or stages them with `--noCommit`). Writes conflict markers, records `MERGE_CONFLICTS`, and exits 1 on conflict. Refuses dirty worktrees and merge commits. |
+| `stash` | `--message` (`-m`), `--includeUntracked` (`-u`), args | Saves and restores dirty worktree and index state in `.Forrest/stashes/stashes.json`. Subcommands: `push` (default, optional `-m` and `-u` for untracked non-ignored files), `list`, `apply [n]`, `pop [n]`, and `drop [n]` (accepts `n` or `stash@{n}`). `pop` keeps the stash entry on conflict. |
+| `blame` | `--ref` | Prints each line of one tracked file with the commit that introduced it (`<oid8> (<author> <timestamp> <line>) <text>`). `--ref` is a branch, tag, `HEAD`, `HEAD@{n}`, `~N`/`^`, full OID, or 8+ char prefix (default `HEAD`). A binary file prints `binary file:`. |
+| `grep` | `-i`, `-n`, `--ref`, `--literal`, args | Searches tracked file contents at `--ref` (default `HEAD`). The first argument is the pattern; later arguments limit paths. The pattern is a regular expression unless `--literal` is set. `-i` ignores case. `-n` prints `path:line:text`; without it the line number is omitted. A matching binary file prints `Binary file <path> matches`. No matches prints nothing and exits 0. |
+| `cherry_pick` | args | Copies one commit onto `HEAD` as a new single-parent commit, keeping the source message and author. Prints the new OID. A merge commit is refused. An empty result prints `nothing to cherry-pick`. Conflicts write markers, stage the clean parts, and exit 1 without moving `HEAD`. |
+| `rebase` | `--onto`, `--continue`, `--abort`, args | Replays the current branch's first-parent commits that are not in `<upstream>` onto `<upstream>` (or `--onto`). `rebase <upstream> [branch]` checks out `[branch]` first when it is given. A clean replay prints `rebased onto <oid8>`. Conflicts stop with markers and `.Forrest/REBASE_STATE.json`; resolve, `add`, then `--continue`. `--abort` restores the pre-rebase `HEAD` and deletes that file. Already current prints `already up to date`. No commits to replay prints `fast-forward` and moves `HEAD` to the new base. |
+| `log` | `--oid`, `--limit`, `--oneline`, `--stat`, `--path` | Walks commits reachable from `--oid` (default `HEAD`). A commit is printed only after every descendant in that walk, and the newest timestamp is chosen when several commits are ready. Accepts `HEAD`, `HEAD@{n}`, `~N`/`^` parent suffixes, a branch name, a tag name, a full OID, or an 8+ char OID prefix. Prints the OID, author, date, parents, and message. `--oneline` prints an 8-character OID and the subject. `--stat` adds a diffstat against the first parent. `--path` keeps commits whose changes include that path. `--limit N` stops after N printed commits. An unknown ref prints `ref not found:` and exits 1. No commits prints `no commits`. |
 | `diff` | `--staged`, `--from`, `--to`, paths | Unified diff. With no flags, compares the worktree to the index. `--staged` compares the index to `HEAD`. `--from` and `--to` compare two commits (`HEAD`, branch, tag, full OID, or 8+ char OID prefix). `--from` alone compares that commit to the worktree. `--to` alone compares `HEAD` to that commit. Paths limit the files. A NUL in the first 8000 bytes prints `Binary files`. A missing side prints `new file` or `deleted file`. `--staged` with `--from` or `--to` exits 1. |
 | `show` | `--oid` | Prints one commit (default `HEAD`) and the unified diff against its first parent. Accepts `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix. When given an annotated tag, prints the tag header before the commit. |
 | `branch` | `--delete` (`-d`), `--forceDelete` (`-D`), `--move` (`-m`), args | With no args, lists branches (marking the current branch or detached `HEAD` with `* `). With one arg, creates a branch at `HEAD`. `--delete` deletes a branch only when merged into `HEAD`. `--forceDelete` deletes even unmerged branches. `--move` renames `[old] <new>` and updates `HEAD` if renaming the current branch. |
@@ -40,12 +47,19 @@ Two binaries share this command list:
 | `checkout_commit` | `--oid` | Writes that commit's tree into the worktree. Accepts `HEAD`, branch, tag, or 8+ char OID prefix. Does not move the branch. Destructive. |
 | `roll_back_file` | `--fileandpath`, `--oid` | Writes one historical OID of a tracked file. Destructive. |
 | `show_oid_history` | `--fileandpath` | Prints the OID list stored for that path. |
-| `set_remote` | `--remotename`, `--remoteorigin` | Saves a remote name mapped to a local `.Forrest` directory path. |
+| `set_remote` | `--remotename`, `--remoteorigin` | Saves a remote name mapped to a local `.Forrest` directory path or `http(s)://` repository URL. |
 | `list_remotes` | | Prints the remote table. |
-| `clone_repo` | `--remoterepotag` | Copies that remote's `.Forrest` directory onto `./.Forrest`, then reads the tree. Destructive. |
-| `clone_file_full` | `--remoterepotag`, `--fileandpath` | Copies the remote `.Forrest` and writes one file. Records remote `parent`. Destructive. |
-| `clone_file_multi` | `--remoterepotag`, `--filesandpaths` | Copies the remote `.Forrest` and writes a comma-separated file list. Records remote `parent`. Destructive. |
-| `serve` | | Web binary only. Starts the multi-repository server described in `docs/deploy.md` and `docs/api.md`. This revision prints `Forrest serve is not implemented yet` and exits 1. |
+| `remove_remote` | `--remotename`, args | Removes a configured remote and its cached remote-tracking refs. |
+| `rename_remote` | `--oldname`, `--newname`, args | Renames a configured remote and migrates its cached remote-tracking refs. |
+| `set_remote_url` | `--remotename`, `--remoteorigin`, args | Updates the local path or `http(s)://` URL of an existing remote. |
+| `clone_repo` | `--remoterepotag`, `--token` | Clones from a configured remote, local `.Forrest` path, or `http(s)://` URL (initializing `.Forrest/` if run in an empty directory), then materializes the tree. Destructive. |
+| `clone_file_full` | `--remoterepotag`, `--fileandpath`, `--token` | Clones the remote repository (local or HTTP) and writes one specified file to the worktree. Records remote `parent`. Destructive. |
+| `clone_file_multi` | `--remoterepotag`, `--filesandpaths`, `--token` | Clones the remote repository (local or HTTP) and writes a comma-separated list of files to the worktree. Records remote `parent`. Destructive. |
+| `clone_file_sparse` | `--remoterepotag`, `--fileandpath`, `--token` | Sparsely clones only the specified file(s) (single path or comma-separated list) and their OID histories without downloading unrelated blobs or commit history. Works over both local paths and `http(s)://` URLs. |
+| `fetch` | `--remote`, `--branch`, `--token`, args | Downloads missing commits, blobs, and refs from a remote (`origin` by default) into `.Forrest/serialized/remote_refs.json` (`<remote>/<branch>`) and merges remote tags without modifying the worktree. |
+| `pull` | `--remote`, `--branch`, `--token`, args | Fetches from a remote and fast-forwards or performs a 3-way merge into the current branch. Clean 3-way merges auto-commit; conflicts write markers, set `MERGE_HEAD`/`MERGE_CONFLICTS`, and exit 1. |
+| `push` | `--remote`, `--branch`, `--force` (`-f`), `--tags`, `--token`, args | Runs `pre-push`, then uploads missing commits and compressed blobs (and optional `--tags`) to the remote using `FORREST_TOKEN`, `--token`, or `auth.token` config. Rejects non-fast-forward updates unless `--force` is permitted. |
+| `serve` | `--listenAddr`, `--port` | Web binary only (`-d:forrestWeb`). Starts the multi-repository `mummy` HTTP server described in `docs/deploy.md` and `docs/api.md`. Optional flags override `FORREST_LISTEN_ADDR` and `FORREST_LISTEN_PORT`. |
 
 ## `.clearing`
 
@@ -61,12 +75,27 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | `.Forrest/commits/<oid>` | legacy uncompressed commit |
 | `.Forrest/branches/branches.json` | branch name to commit OID. The initial branch comes from `core.defaultBranch` and starts empty |
 | `.Forrest/tags/tags.json` | tag name to `TagObj` (`oid`, `annotated`, `message`, `tagger`, `timestamp`) |
+| `.Forrest/stashes/stashes.json` | stack of `StashObj` entries (`stash@{0}` is newest) capturing index, modified/deleted worktree blobs, and optional untracked files |
+| `.Forrest/reflog.json` | chronological `seq[ReflogEntry]` (`oldOid`, `newOid`, `refName`, `action`, `timestamp`), capped at 1000 entries |
+| `.Forrest/REBASE_STATE.json` | in-progress rebase (`ontoOid`, `upstreamOid`, `origOid`, `branch`, `todo`, `current`). Removed when the replay finishes or `rebase --abort` runs |
+| `.Forrest/COMMIT_EDITMSG` | commit message file passed to the `commit-msg` hook. A successful hook may rewrite it |
+| `.Forrest/hooks/pre-commit` | executable run before a commit object is written. A non-zero exit aborts the commit |
+| `.Forrest/hooks/commit-msg` | executable; argv is the message file path. A non-zero exit aborts the commit |
+| `.Forrest/hooks/pre-push` | executable run by `push` with `<remote> <url>` argv and `<localRef> <localOid> <remoteRef> <remoteOid>` on stdin. Non-zero exit aborts the push |
+| `.Forrest/hooks/post-receive` | executable run on the destination/server repository after a push updates a branch, receiving `<oldOid> <newOid> refs/heads/<branch>` on stdin |
 | `.Forrest/HEAD` | current branch name, or a 64-character commit OID when `HEAD` is detached |
 | `.Forrest/config.json` | local config. Overrides the global file per key |
 | `.Forrest/serialized/Forrest.json` | path to ordered file OIDs. Keys are `./relative/path` with `/` |
 | `.Forrest/serialized/index.json` | staged `IndexEntry` rows |
 | `.Forrest/serialized/deleted.json` | deleted tracked paths |
-| `.Forrest/serialized/remotes.json` | remote name to path |
+| `.Forrest/serialized/remotes.json` | remote name to local path or `http(s)://` URL |
+| `.Forrest/serialized/remote_refs.json` | cached remote-tracking branch tips (`remote -> branch -> oid`) resolvable as `<remote>/<branch>` |
 | `~/.forrestconfig.json` | global config. `FORREST_GLOBAL_CONFIG`, when set, is that file's path instead |
 
 `add` refuses a path that resolves outside the worktree, and a path that contains a NUL, a `..` segment, or a `.git` or `.Forrest` segment. Those commands exit 1.
+
+## Hooks
+
+`.Forrest/hooks/` may contain `pre-commit`, `commit-msg`, `pre-push`, and `post-receive`. A missing hook, or a hook without the executable bit, is skipped. Each hook is started as a process with the hook path as the program and any extra values as argv. The command string is not passed through a shell. The worktree is the working directory. `FORREST_DIR` is the `.Forrest` directory and `FORREST_WORK_TREE` is the worktree.
+
+`commit` (including `--amend`), `cherry_pick`, and `rebase` run `pre-commit` and then `commit-msg`. `commit-msg` receives the path to `.Forrest/COMMIT_EDITMSG`. A non-zero exit aborts before the commit object is written. `rebase` keeps `REBASE_STATE.json` so `--continue` can retry after the hook succeeds. `push` runs `pre-push` with `[remoteName, remoteUrl]` as argv and `refs/heads/<branch> <localOid> refs/heads/<branch> <remoteOid>\n` on stdin, aborting before upload on a non-zero exit. After updating a branch, both local remotes and `Forrest serve` bare repositories invoke `post-receive` with `<oldOid> <newOid> refs/heads/<branch>\n` on stdin.

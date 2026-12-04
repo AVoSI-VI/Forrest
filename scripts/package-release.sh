@@ -79,20 +79,19 @@ if ! help_has serve <<< "$web_help"; then
   exit 1
 fi
 
-stub="Forrest serve is not implemented yet"
-if grep -a -q -F "$stub" "$cli"; then
-  echo "CLI binary contains the serve stub" >&2
+marker="FORREST_LISTEN_ADDR"
+if grep -a -q -F "$marker" "$cli"; then
+  echo "CLI binary contains web server symbols" >&2
   exit 1
 fi
-if ! grep -a -q -F "$stub" "$web"; then
-  echo "web binary is missing the serve stub" >&2
+if ! grep -a -q -F "$marker" "$web"; then
+  echo "web binary is missing web server symbols" >&2
   exit 1
 fi
 
-web_serve="$("$web" serve 2>&1)" || web_serve_code=$?
-web_serve_code="${web_serve_code:-0}"
-if [[ "$web_serve_code" -eq 0 || "$web_serve" != *"$stub"* ]]; then
-  echo "Forrest-web serve did not exit with the stub message" >&2
+web_serve_help="$("$web" serve --help 2>&1)"
+if [[ "$web_serve_help" != *"port"* ]]; then
+  echo "Forrest-web serve --help did not print serve options" >&2
   exit 1
 fi
 

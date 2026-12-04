@@ -2,7 +2,7 @@ import std/[os, strutils, tables]
 
 import jsony
 
-import ../TYPEDEFS/[indexObj, tagObj]
+import ../TYPEDEFS/[indexObj, stashObj, tagObj]
 import repopath
 
 proc repo_file(repoDir, tail: string): string =
@@ -36,8 +36,31 @@ proc return_remotes_as_table*(repoDir: string = ""): Table[string, string] =
 proc serialize_and_write_forrest*(objectMap: Table[string, seq[string]], repoDir: string = "") =
     write_json(repo_file(repoDir, "serialized" / "Forrest.json"), objectMap, "Forrest.json file")
 
+proc merge_forrest_histories*(repoDir: string, snapshot: Table[string, seq[string]]) =
+    ## Merges per-file OID histories from `snapshot` into `serialized/Forrest.json` without dropping existing OIDs.
+    var objectMap = return_forrest_as_table(repoDir)
+    for path, history in snapshot.pairs:
+        if history.len == 0:
+            continue
+        if not objectMap.hasKey(path):
+            objectMap[path] = history
+        else:
+            var cur = objectMap[path]
+            for oid in history:
+                if oid notin cur:
+                    cur.add(oid)
+            objectMap[path] = cur
+    serialize_and_write_forrest(objectMap, repoDir)
+
 proc serialize_and_write_remote*(remoteMap: Table[string, string], repoDir: string = "") =
     write_json(repo_file(repoDir, "serialized" / "remotes.json"), remoteMap, "remotes.json file")
+
+proc return_remote_refs_as_table*(repoDir: string = ""): Table[string, Table[string, string]] =
+    read_json_table(repo_file(repoDir, "serialized" / "remote_refs.json"),
+        initTable[string, Table[string, string]]())
+
+proc serialize_and_write_remote_refs*(refs: Table[string, Table[string, string]], repoDir: string = "") =
+    write_json(repo_file(repoDir, "serialized" / "remote_refs.json"), refs, "remote_refs.json file")
 
 proc return_index_as_table*(repoDir: string = ""): Table[string, IndexEntry] =
     read_json_table(repo_file(repoDir, "serialized" / "index.json"), initTable[string, IndexEntry]())
@@ -70,6 +93,12 @@ proc return_tags_as_table*(repoDir: string = ""): Table[string, TagObj] =
 proc serialize_and_write_tags*(tagMap: Table[string, TagObj], repoDir: string = "") =
     write_json(repo_file(repoDir, "tags" / "tags.json"), tagMap, "tags.json file")
 
+proc return_stashes*(repoDir: string = ""): seq[StashObj] =
+    read_json_table(repo_file(repoDir, "stashes" / "stashes.json"), newSeq[StashObj]())
+
+proc serialize_and_write_stashes*(stashes: seq[StashObj], repoDir: string = "") =
+    write_json(repo_file(repoDir, "stashes" / "stashes.json"), stashes, "stashes.json file")
+
 proc is_oid_hex*(value: string): bool =
     if value.len != 64:
         return false
@@ -94,6 +123,12 @@ proc is_detached_head*(repoDir: string = ""): bool =
     let branches = return_branches_as_table(dir)
     let name = read_head(dir)
     (not branches.hasKey(name)) and is_oid_hex(name)
+
+proc current_ref_label*(repoDir: string = ""): string =
+    let dir = resolve_repo_dir(repoDir)
+    if is_detached_head(dir):
+        return "HEAD"
+    read_head(dir)
 
 proc ensure_head_and_main*(repoDir: string = "", branchName: string = "main") =
     let dir = resolve_repo_dir(repoDir)

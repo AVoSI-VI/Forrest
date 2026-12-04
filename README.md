@@ -1,188 +1,121 @@
-# Version:
-Officially on version - 0.1.2
-Most of the basic functionality has been implemented but the project is still
-very much in flux.
-
-Working on V:0.2.0 includes branching and merging.
-
 # Forrest
-New home of Forrest-python rewritten in nim language
 
-Alternative to git focused on single files and file history being treated as objects as opposed to the entire repo being treated as one singular object
+**Version 1.0**
 
-# Build
+Forrest is a fast, Git-inspired version control system written in Nim that treats individual files and their histories as first-class objects. It ships both as a standalone CLI and as an optional self-hosted web hub (`Forrest-web`) with repository browsing, diffs, HTTP sync, issues, pull requests, moderation tools, and live UI customization.
 
-Nim `>= 2.2.4`.
+> **Can I use Forrest alongside Git?** Yes — Forrest stores its metadata in `.Forrest/`, so you can run both in the same repository by adding `.Forrest/` to your `.gitignore`.
 
-- `nimble buildCli` writes the CLI-only `./Forrest` binary. It has no `serve` command.
-- `nimble buildWeb` writes `./Forrest-web` with `-d:forrestWeb`. That binary adds `serve`.
-- `nimble test` builds both and runs `tests/test_all.nim` and `tests/test_storage_config.nim`.
-- `./scripts/package-release.sh linux-amd64` writes release binaries to `dist/`. `macos-arm64` and `windows-amd64` are the other slugs. `Forrest-cli-*` has no `serve`. `Forrest-web-*` is built with `-d:forrestWeb` and has `serve`. `dist/SHA256SUMS.txt` lists both. `nim c -r tests/test_package.nim` checks that package on the host.
+## Why Forrest?
 
-Pushes and pull requests to `main` and `testing` run `.github/workflows/build-binaries.yml`. That workflow builds `Forrest-cli-*` and `Forrest-web-*` for Linux x86_64, macOS arm64, and Windows x86_64. Pushes publish a rolling GitHub Release: `latest-main`, or `latest-testing` as a pre-release. `docs/deploy.md` has the checksum and host steps.
+Git is great at what it does, but working with single files inside massive repositories can get painfully slow when the entire repository tree is treated as one giant snapshot. Forrest tracks per-file object IDs (`OID`s) directly, keeping single-file history lookups, file rollbacks, sparse single-file clones, and commits snappy even in repositories with tens of millions of files (original Python benchmarks completed commits in under 30 seconds on a 25-million-file repo, and the Nim rewrite takes it further with sharded, compressed object storage).
 
-`docs/cli.md` is the command contract. `docs/api.md`, `docs/deploy.md`, and `docs/switches.md` are the HTTP, host, and switches contracts.
+## Quick Start (CLI)
 
-# CLI Options
-```
-  init [optional-params] 
-    initiallizes an empty Forrest repository under .Forrest/
-  Options:
-  hash_object [REQUIRED,optional-params] 
-    hashes and writes a file into the .Forrest objects directory
-    
-    the generated hash is the file name it is saved under
-  Options:
-      -f=, --filename=  string  REQUIRED  requires a filename to hash
-  cat_file [REQUIRED,optional-params] 
-    gets and prints and object files contents to the console
-  Options:
-      -o=, --oid=  string  REQUIRED  requires the oid of the file
-  write_tree [optional-params] 
-    iterates through the current directory and generates objects for all files
-    
-    under the current directory, and writes a json serialized object map of where
-    
-    the files are located within the directory - under the .Forrest serialized directory
-    
-    does not read or update the staging index
-  Options:
-  read_tree [optional-params] 
-    gets the object map from the .Forrest serialized and writes all
-    
-    newest oid objects tracked within
-    
-    this is a destructive action
-  Options:
-  log [REQUIRED,optional-params] 
-    writes to the console the changes made in a provided commit along with the commit message and parents
-  Options:
-      -o=, --oid=  string  REQUIRED  requires an oid of the commit to print out the log
-  checkout [REQUIRED,optional-params] 
-    switches to a branch and writes that branch's files
-    
-    refuses when the index or tracked files do not match the current commit
-    
-    pass --create to create the branch at the current commit
-  Options:
-      -t=, --tag=  string  REQUIRED  required tagged name of branch to checkout
-      -c, --create bool    false     add this switch to create a branch with the passed in tag name
-  branch [optional-params] 
-    lists branches and marks the current one
-  Options:
-  merge [REQUIRED,optional-params] 
-    merges a branch into the current branch
-    
-    a fast-forward moves the branch pointer
-    
-    other merges are finished by commit
-    
-    when both sides change the same file, conflict markers are written into it
-  Options:
-      -t=, --tag=  string  REQUIRED  branch to merge into the current branch
-  checkout_commit [REQUIRED,optional-params] 
-    gets the object map for the provided oid and writes all to the current directory
-    
-    this is a destructive action
-    
-    does not move the current branch
-  Options:
-      -o=, --oid=  string  REQUIRED  requires an oid of the commit to checkout
-  roll_back_file [REQUIRED,optional-params] 
-    writes provided object file
-    
-    this is a destructive action
-  Options:
-      -f=, --fileandpath=  string  REQUIRED  requires full path of file including filename
-      -o=, --oid=          string  REQUIRED  requires the oid of the file
-  show_oid_history [REQUIRED,optional-params] 
-    list object history for a provided file
-  Options:
-      -f=, --fileandpath=  string  REQUIRED  requires full path of file including filename
-  set_remote [REQUIRED,optional-params] 
-    set a remote location to clone from
-    
-    currently only works for local file system
-  Options:
-      -r=, --remotename=  string  REQUIRED  requires a short hand name for the set remote
-      --remoteorigin=     string  REQUIRED  this is a repo you are setting as the origin, it will either be a file path or a url
-  list_remotes [optional-params] 
-    lists all set remotes
-  Options:
-  clone_repo [REQUIRED,optional-params] 
-    copies .Forrest repo from a set remote to the current directory
-    
-    and reads the tree from the foreign repo
-    
-    this is a destructive action
-  Options:
-      -r=, --remoterepotag=  string  REQUIRED  requires a short hand name for the set remote
-  clone_file_full [REQUIRED,optional-params] 
-    copies .Forrest repo from a set remote to the current directory
-    
-    and writes the provided file to the current location
-    
-    this is a destructive action
-  Options:
-      -r=, --remoterepotag=  string  REQUIRED  requires a short hand name for the set remote
-      -f=, --fileandpath=    string  REQUIRED  requires full path of file including filename
-  clone_file_multi [REQUIRED,optional-params] 
-    copies .Forrest repo from a set remote to the current directory
-    
-    and writes the provided comma seperated list of files to the current location
-    
-    this is a destructive action
-  Options:
-      -r=, --remoterepotag=  string  REQUIRED  requires a short hand name for the set remote
-      -f=, --filesandpaths=  string  REQUIRED  requires a comma separated list of full path of file including filename
-  add [optional-params] 
-    stages files or directories for the next commit
-    
-    a missing tracked file is staged for deletion
-    
-    pass one or more paths after the command; "." stages the worktree
-  Options:
-  unstage [optional-params] 
-    removes paths from the index without changing the worktree
-    
-    "." clears the index; a directory removes staged paths under it
-  Options:
-  status [optional-params] 
-    shows staged, unstaged, and untracked paths
-  Options:
-  commit [REQUIRED,optional-params] 
-    writes a commit from the staged index with a provided message
-    
-    an empty index does not create a commit
-  Options:
-      -m=, --message=  string  REQUIRED  requires a commit message
+Initialize a repository, set your identity, and make your first commit:
+
+```sh
+Forrest init
+Forrest config --set user.name "Your Name"
+Forrest config --set user.email "you@example.com"
+
+Forrest add .
+Forrest status
+Forrest commit -m "Initial commit"
 ```
 
-# .clearing
-A `.clearing` file in the repo root uses gitignore rules: comments, globs, `dir/`, `**`, and `!` to un-ignore. `add`, `status`, and `write_tree` skip untracked paths that match. Files already tracked stay tracked. `.git` and `.Forrest` are always skipped. `read_tree` and `checkout_commit` leave ignored files on disk.
+Common everyday commands:
 
-# Why:
-git is great at what it does but I have run into many issues with needing to change singular files in very large repos and generally needing to treat those singular files as objects themselves as opposed to
-the entire structure as they don't generally need to be in my use case - 25 million files becomes incredibly slow on commits and gets out of hand when there are lots of changes.
+```sh
+# Inspect commit history, diffs, and per-file OID history
+Forrest log --oneline
+Forrest diff
+Forrest show_oid_history -f path/to/file.txt
 
-from testing in the original python repo commits after changes happen in < 30s on a 25 million file repo.
+# Work with branches, tags, and stashes
+Forrest checkout -t feature/login --create
+Forrest merge -t feature/login
+Forrest tag v1.0.0 -m "First release"
+Forrest stash push -m "work in progress"
 
-# Note:
-Forrest doesn't preclude you from using git you can use both at the same time in the same repo. You would just need to add the .Forrest folder to your git ignore.
+# Sync with a remote Forrest server (full or sparse single-file clone)
+Forrest set_remote -r origin --remoteorigin http://127.0.0.1:7070/api/v1/repos/alice/demo
+Forrest push origin main
+Forrest clone_file_sparse -r http://127.0.0.1:7070/api/v1/repos/alice/demo -f README.md
+```
 
-# Contributing:
-- if you want to contribute to the project please open an issue to discuss what you intend to change first before submitting a pull request. Yes even if it is just correcting a spelling mistake.
+Need to ignore build artifacts or local files? Add a `.clearing` file in your repo root — it supports standard `.gitignore`-style patterns (`dir/`, `**`, globs, and `!` negations), and `.Forrest/` and `.git/` are always ignored automatically.
 
-## TODO List:
-- ~~reimplement all features already created in Forrest-python -> creating file tree and objects, setting a remote repo, commits, logs, file rollback, clone from local repo, clone single file~~
-- ~~staging additions for commit - ie: git add ...~~
-- cloneing from a remote repo
-- ~~clone a list of files~~
-- split up object directories for performance
-- only saving diffs to save on storage space
-- compressing file objects to save on space
-- ~~branching and merging~~
-- ~~automatically ignore .git repos~~
-- ~~gitignore equivalent~~
-- documentation, documentation, documentation
-- TBD
+For the complete command list (including `restore`, `reset`, `revert`, `blame`, `grep`, `cherry_pick`, `rebase`, hooks, and all flags), see the **[CLI Reference](docs/cli.md)**.
+
+## Self-Hosted Web Hub (`Forrest-web`)
+
+When built with web support (`-d:forrestWeb`), Forrest includes `Forrest serve`: a lightweight, self-contained repository hub backed by SQLite with no frontend build step or external runtime required.
+
+Highlights:
+
+- **Repository browser & per-file history** — browse trees, files, blame annotations, code search, unified/split diffs, and Forrest's per-file OID timeline.
+- **HTTP remote sync** — push, pull, fetch, full clone, and sparse single-file clones using Personal Access Tokens (`fpat_*`).
+- **Issues & Pull Requests** — labels, comments, thread locking, compare views, and server-side 3-way merges.
+- **Admin & Moderation console (`/admin`)** — user roles, suspensions, repo archiving/quarantine, abuse report queue, comment redaction, and an append-only audit log.
+- **Live Switches (`/admin/switches`)** — customize site branding, announcement banners, theme colors, fonts, layout density, diff defaults, and feature toggles on the fly without restarting the server.
+
+### Default Repository Browser
+
+![Forrest web repository browser with default dark theme](docs/images/web-repo-default.png)
+
+### Live Branding, Theme & Feature Switches
+
+Changes saved in `/admin/switches` apply immediately across the site (here showing custom branding, an announcement banner, a custom purple/orange palette, compact density, and hidden Issues tab):
+
+![Forrest web repository browser after applying live Switches customization](docs/images/web-repo-switches.png)
+
+### Commit View with Default Split Diffs
+
+![Forrest web commit detail view with side-by-side split diff enabled via Switches](docs/images/web-commit-split-diff.png)
+
+### Running the Web Hub Locally
+
+```sh
+nimble buildWeb
+./scripts/dev-serve.sh
+```
+
+Then open `http://127.0.0.1:7070`. The first registered account automatically becomes the site administrator. For production setup, environment variables, and reverse-proxy tips, see **[Deployment & Hosting](docs/deploy.md)**.
+
+## Installation & Building from Source
+
+### Prebuilt Binaries
+
+Prebuilt binaries for **Linux (`x86_64`)**, **macOS (`arm64`)**, and **Windows (`x86_64`)** are published on the GitHub Releases page in two flavors:
+
+- **`Forrest-cli`** — lean, standalone CLI binary with local VCS commands and HTTP sync (no web server or SQLite included).
+- **`Forrest-web`** — full CLI plus the built-in `Forrest serve` web hub.
+
+### Building Locally
+
+You'll need **Nim `2.2.4` or newer** with `nimble`:
+
+```sh
+# Build the standalone CLI (./Forrest)
+nimble buildCli
+
+# Build the CLI + web hub (./Forrest-web)
+nimble buildWeb
+
+# Build both flavors and run the test suite
+nimble test
+```
+
+Check **[Deployment & Hosting](docs/deploy.md)** for release packaging scripts, checksum verification, and server configuration.
+
+## Documentation
+
+- **[CLI Reference](docs/cli.md)** — every command, flag, `.Forrest/` storage layout, `.clearing` rules, and hooks.
+- **[HTTP API](docs/api.md)** — REST `/api/v1` endpoints, authentication, Personal Access Tokens, and HTTP sync protocol.
+- **[Deployment & Hosting](docs/deploy.md)** — running `Forrest serve`, environment variables, admin bootstrap, and release binaries.
+- **[Live UI Switches](docs/switches.md)** — full catalog of all 39 branding, theme, layout, and feature switches.
+
+## Contributing
+
+If you'd like to contribute, please open an issue to discuss what you plan to change before submitting a pull request — even for small typo fixes.

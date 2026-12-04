@@ -73,6 +73,14 @@ proc default_branch_name*(repoDir: string = ""): string =
         return "main"
     name
 
+proc auth_token*(repoDir: string = ""): string =
+    ## `FORREST_TOKEN` when set, otherwise `auth.token` from local or global config.
+    let override = getEnv("FORREST_TOKEN").strip()
+    if override.len > 0:
+        return override
+    let dir = if repoDir.len > 0: repoDir else: find_repo_dir()
+    effective_value(configAuthToken, dir, globalOnly = false).strip()
+
 proc set_config_value*(key, value: string, repoDir: string = "", globalOnly: bool = false): string =
     let invalid = config_value_error(key, value)
     if invalid.len > 0:

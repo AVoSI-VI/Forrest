@@ -1,6 +1,6 @@
 import std/[algorithm, os, tables]
 
-import data, base, commitbase
+import data, base, commitbase, reflog
 import ../lib/[filehasher, repopath, serializeinteractions]
 
 proc fail(message: string) =
@@ -29,7 +29,7 @@ proc worktree_block*(repoDir: string = ""): string =
             return "worktree does not match the current commit"
     ""
 
-proc deleted_for_snapshot(repo: string, snapshot: Table[string, seq[string]]): seq[string] =
+proc deleted_for_snapshot*(repo: string, snapshot: Table[string, seq[string]]): seq[string] =
     result = @[]
     let objectMap = return_forrest_as_table(repo)
     for path in objectMap.keys():
@@ -169,25 +169,33 @@ proc checkout_branch*(tag: string, create: bool = false) =
             fail("invalid branch name: " & tag)
         if branches.hasKey(tag):
             fail("branch already exists: " & tag)
-        branches[tag] = current_commit_oid(repo)
+        let prevLabel = current_ref_label(repo)
+        let prevOid = current_commit_oid(repo)
+        branches[tag] = prevOid
         serialize_and_write_branch(branches, repo)
         write_head(tag, repo)
+        record_reflog(prevOid, prevOid, tag, "checkout: moving from " & prevLabel & " to " & tag, repo)
         echo "switched to new branch " & tag
         return
     if branches.hasKey(tag):
+        let prevLabel = current_ref_label(repo)
         let previous = current_commit_oid(repo)
         let target = branches[tag]
         write_head(tag, repo)
         if target.len == 0:
+            record_reflog(previous, target, tag, "checkout: moving from " & prevLabel & " to " & tag, repo)
             echo "switched to " & tag
             return
         switch_to_commit(target, previous, repo)
+        record_reflog(previous, target, tag, "checkout: moving from " & prevLabel & " to " & tag, repo)
         echo "switched to " & tag
         return
     let loaded = commitbase.load_ref(tag, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
+    let prevLabel = current_ref_label(repo)
     let previous = current_commit_oid(repo)
     switch_to_commit(loaded.oid, previous, repo)
     write_head(loaded.oid, repo)
+    record_reflog(previous, loaded.oid, "HEAD", "checkout: moving from " & prevLabel & " to " & tag, repo)
     echo "HEAD is now at " & loaded.oid[0 .. 7] & " (" & tag & ")"

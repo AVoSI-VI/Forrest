@@ -93,8 +93,8 @@ suite "package release":
     check webHelp.exitCode == 0
     check hasSubcommand(webHelp.output, "serve")
 
-    check "Forrest serve is not implemented yet" notin readFile(cli)
-    check "Forrest serve is not implemented yet" in readFile(web)
+    check "FORREST_LISTEN_ADDR" notin readFile(cli)
+    check "FORREST_LISTEN_ADDR" in readFile(web)
 
     let dir = makeSandbox()
     defer: removeDir(dir)
@@ -107,7 +107,7 @@ suite "package release":
     check "Staged:" in status.output
     check "Untracked:" in status.output
     check run(web, dir, "status").exitCode == 0
-    let serve = run(web, dir, "serve")
-    check serve.exitCode == QuitFailure
-    check "not implemented yet" in serve.output
+    let serveHelp = run(web, dir, "serve", "--help")
+    check serveHelp.exitCode == 0
+    check "port" in serveHelp.output
     check run(cli, dir, "serve").exitCode != 0
