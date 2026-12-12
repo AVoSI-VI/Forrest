@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import base, commitbase, data, stage
-import ../lib/[clearing, repopath, serializeinteractions, statcache]
+import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
@@ -256,7 +256,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
         if parent.len > 0:
             createDir(parent)
         if symlinkExists(srcNative):
-            let linkTarget = expandSymlink(srcNative)
+            let linkTarget = read_symlink_target(srcNative)
             let err = base.write_worktree_entry(repo, item.dstKey, linkTarget, modeSymlink)
             if err.len > 0:
                 fail(err)

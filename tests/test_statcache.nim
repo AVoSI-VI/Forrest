@@ -196,6 +196,8 @@ suite "binary index, stat cache, and pruned worktree walk":
     # Make sure cache entry still thinks it was "aaaa\n" with that exact timestamp/size/ino
     var forced = cacheBefore
     let stNow = lstat_entry(p)
+    forced.writtenSec = stNow.mtimeSec
+    forced.writtenNsec = stNow.mtimeNsec
     forced.entries["./racy.txt"] = StatCacheEntry(
       oid: hash_contents_for_OID("aaaa\n"),
       mode: modeRegular,
@@ -205,7 +207,7 @@ suite "binary index, stat cache, and pruned worktree walk":
       ino: stNow.ino,
       dev: stNow.dev)
     write_file_atomic(statcache_path(repoDir), encode_statcache_bin(forced))
-    setLastModificationTime(statcache_path(repoDir), cacheTs)
+    setLastModificationTime(statcache_path(repoDir), initTime(stNow.mtimeSec, stNow.mtimeNsec))
 
     let stRes = go(dir, "status")
     check stRes.exitCode == 0
@@ -217,7 +219,18 @@ suite "binary index, stat cache, and pruned worktree walk":
     check "+bbbb" in dfRes.output
 
   test "mode and symlink flips are detected despite identical byte lengths":
+    var symlinksOk = false
     when defined(posix):
+      symlinksOk = true
+    else:
+      let probe = makeSandbox()
+      defer: remove_dir_safe(probe)
+      try:
+        create_symlink_entry("target", probe / "lnk")
+        symlinksOk = symlinkExists(probe / "lnk") and read_symlink_target(probe / "lnk") == "target"
+      except CatchableError:
+        symlinksOk = false
+    if symlinksOk:
       let dir = makeSandbox()
       defer: remove_dir_safe(dir)
       check go(dir, "init").exitCode == 0
@@ -231,7 +244,7 @@ suite "binary index, stat cache, and pruned worktree walk":
 
       # Replace regular file "entry" (contents "target", len 6) with symlink -> "target" (len 6)
       removeFile(dir / "entry")
-      createSymlink("target", dir / "entry")
+      create_symlink_entry("target", dir / "entry")
 
       let st1 = go(dir, "status")
       check st1.exitCode == 0
@@ -246,7 +259,7 @@ suite "binary index, stat cache, and pruned worktree walk":
 
       # Retarget symlink to same-length target
       remove_worktree_entry(dir / "entry")
-      createSymlink("other!", dir / "entry")
+      create_symlink_entry("other!", dir / "entry")
       let st2 = go(dir, "status")
       check st2.exitCode == 0
       check "modified: ./entry" in st2.output

@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import data
-import ../lib/[clearing, repopath, serializeinteractions, statcache]
+import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc require_repo(): string =
@@ -107,7 +107,7 @@ proc write_worktree_entry*(repoDir, key, contents: string,
         if contents.len == 0 or '\0' in contents:
             return "invalid symlink target: " & key
         try:
-            createSymlink(contents, native)
+            create_symlink_entry(contents, native)
         except CatchableError as e:
             when defined(windows):
                 try:

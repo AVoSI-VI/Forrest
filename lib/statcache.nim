@@ -73,10 +73,15 @@ proc lstat_entry*(path: string): EntryStat =
             result.isSymlink = info.kind in {pcLinkToFile, pcLinkToDir} or symlinkExists(path)
             result.isDir = (not result.isSymlink) and info.kind == pcDir
             result.size = int64(info.size)
+            if result.isSymlink:
+                try:
+                    result.size = int64(read_symlink_target(path).len)
+                except CatchableError:
+                    discard
             result.mtimeSec = info.lastWriteTime.toUnix()
             result.mtimeNsec = int32(info.lastWriteTime.nanosecond)
-            result.ino = uint64(info.id.file)
-            result.dev = uint64(info.id.device)
+            result.ino = cast[uint64](info.id.file)
+            result.dev = uint64(cast[uint32](info.id.device))
         except CatchableError:
             result.ok = false
 

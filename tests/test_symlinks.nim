@@ -100,8 +100,8 @@ proc canCreateSymlinks(): bool =
     let probe = makeSandbox()
     defer: remove_dir_safe(probe)
     try:
-      createSymlink("target", probe / "lnk")
-      symlinkExists(probe / "lnk")
+      create_symlink_entry("target", probe / "lnk")
+      symlinkExists(probe / "lnk") and read_symlink_target(probe / "lnk") == "target"
     except CatchableError:
       false
 
@@ -114,11 +114,11 @@ if canCreateSymlinks():
       createDir(dir / "arch" / "arm" / "boot" / "dts")
       writeFile(dir / "arch" / "arm" / "boot" / "dts" / "board.dts", "/dts-v1/;\n")
       createDir(dir / "scripts" / "dtc" / "include-prefixes")
-      createSymlink("../../../arch/arm/boot/dts",
+      create_symlink_entry("../../../arch/arm/boot/dts",
         dir / "scripts" / "dtc" / "include-prefixes" / "arm")
       writeFile(dir / "README", "hello kernel\n")
-      createSymlink("README", dir / "AGENTS.md")
-      createSymlink("does/not/exist", dir / "dangling")
+      create_symlink_entry("README", dir / "AGENTS.md")
+      create_symlink_entry("does/not/exist", dir / "dangling")
 
       let addRes = go(dir, "add", ".")
       check addRes.exitCode == 0
@@ -159,7 +159,7 @@ if canCreateSymlinks():
 
       # Changing symlink target IS detected in status and diff
       remove_worktree_entry(dir / "AGENTS.md")
-      createSymlink("arch/arm/boot/dts/board.dts", dir / "AGENTS.md")
+      create_symlink_entry("arch/arm/boot/dts/board.dts", dir / "AGENTS.md")
       let diffLink = go(dir, "diff", "AGENTS.md")
       check diffLink.exitCode == 0
       check "-README" in diffLink.output
@@ -180,14 +180,14 @@ if canCreateSymlinks():
       createDir(dir / "targetdir")
       writeFile(dir / "targetdir" / "keep.txt", "keep\n")
       writeFile(dir / "flip", "README")
-      createSymlink("targetdir", dir / "node")
+      create_symlink_entry("targetdir", dir / "node")
       check go(dir, "add", ".").exitCode == 0
       let c1 = go(dir, "commit", "-m", "initial").output.strip()
       check isOid(c1)
 
       # Replace regular file "flip" containing "README" with symlink -> "README" (same OID, different mode)
       removeFile(dir / "flip")
-      createSymlink("README", dir / "flip")
+      create_symlink_entry("README", dir / "flip")
       let stFlip = go(dir, "status")
       check stFlip.exitCode == 0
       check "modified: ./flip" in stFlip.output
@@ -202,7 +202,7 @@ if canCreateSymlinks():
       check readFile(dir / "flip") == "README"
       check go(dir, "stash", "pop").exitCode == 0
       check symlinkExists(dir / "flip")
-      check expandSymlink(dir / "flip") == "README"
+      check read_symlink_target(dir / "flip") == "README"
 
       check go(dir, "add", "flip").exitCode == 0
       check isOid(go(dir, "commit", "-m", "flip to symlink").output.strip())
@@ -217,7 +217,7 @@ if canCreateSymlinks():
 
       check go(dir, "checkout", "--tag=main").exitCode == 0
       check symlinkExists(dir / "node")
-      check expandSymlink(dir / "node") == "targetdir"
+      check read_symlink_target(dir / "node") == "targetdir"
       check readFile(dir / "targetdir" / "keep.txt") == "keep\n"
 
       check go(dir, "checkout", "--tag=as-dir").exitCode == 0
@@ -230,18 +230,18 @@ if canCreateSymlinks():
       check go(dir, "mv", "node", "moved-node").exitCode == 0
       check not symlinkExists(dir / "node")
       check symlinkExists(dir / "moved-node")
-      check expandSymlink(dir / "moved-node") == "targetdir"
+      check read_symlink_target(dir / "moved-node") == "targetdir"
       check isOid(go(dir, "commit", "-m", "mv symlink").output.strip())
       check go(dir, "rm", "moved-node").exitCode == 0
       check not symlinkExists(dir / "moved-node")
       check readFile(dir / "targetdir" / "keep.txt") == "keep\n"
       check go(dir, "restore", "--staged", "--worktree", "moved-node").exitCode == 0
       check symlinkExists(dir / "moved-node")
-      check expandSymlink(dir / "moved-node") == "targetdir"
+      check read_symlink_target(dir / "moved-node") == "targetdir"
 
       # 3-way merge propagates new symlink from branch
       check go(dir, "checkout", "--create", "--tag=add-link").exitCode == 0
-      createSymlink("targetdir/keep.txt", dir / "merged-link")
+      create_symlink_entry("targetdir/keep.txt", dir / "merged-link")
       check go(dir, "add", "merged-link").exitCode == 0
       check isOid(go(dir, "commit", "-m", "add symlink on branch").output.strip())
       check go(dir, "checkout", "--tag=main").exitCode == 0
@@ -252,7 +252,7 @@ if canCreateSymlinks():
       check mRes.exitCode == 0
       check "merge staged" in mRes.output
       check symlinkExists(dir / "merged-link")
-      check expandSymlink(dir / "merged-link") == "targetdir/keep.txt"
+      check read_symlink_target(dir / "merged-link") == "targetdir/keep.txt"
       let mCommitOid = go(dir, "commit", "-m", "finish merge").output.strip()
       check isOid(mCommitOid)
       check load_commit_obj(mCommitOid, dir / ".Forrest").modes.getOrDefault("./merged-link") == modeSymlink
@@ -266,10 +266,10 @@ if canCreateSymlinks():
       check go(dir, "add", "keepdir/precious.txt").exitCode == 0
       check isOid(go(dir, "commit", "-m", "keep").output.strip())
 
-      createSymlink("keepdir", dir / "untracked-dir-link")
+      create_symlink_entry("keepdir", dir / "untracked-dir-link")
       createDir(dir / "untracked-real-dir")
-      createSymlink("../keepdir", dir / "untracked-real-dir" / "nested-link")
-      createSymlink("missing-target", dir / "untracked-dangling")
+      create_symlink_entry("../keepdir", dir / "untracked-real-dir" / "nested-link")
+      create_symlink_entry("missing-target", dir / "untracked-dangling")
 
       let cln = go(dir, "clean", "-fd")
       check cln.exitCode == 0
@@ -334,7 +334,7 @@ if canCreateSymlinks():
       check go(dir, "add", "sub/file.txt").exitCode == 0
       check isOid(go(dir, "commit", "-m", "add sub").output.strip())
       check go(dir, "checkout", "--tag=main").exitCode == 0
-      createSymlink(outsideDir, dir / "sub")
+      create_symlink_entry(outsideDir, dir / "sub")
 
       let coSub = go(dir, "checkout", "--tag=with-sub")
       check coSub.exitCode == QuitFailure
@@ -407,11 +407,11 @@ if canCreateSymlinks():
       createDir(workDir / "arch" / "arm" / "boot" / "dts")
       writeFile(workDir / "arch" / "arm" / "boot" / "dts" / "soc.dts", "dts\n")
       createDir(workDir / "scripts" / "dtc" / "include-prefixes")
-      createSymlink("../../../arch/arm/boot/dts",
+      create_symlink_entry("../../../arch/arm/boot/dts",
         workDir / "scripts" / "dtc" / "include-prefixes" / "arm")
       writeFile(workDir / "README", "root readme\n")
-      createSymlink("README", workDir / "AGENTS.md")
-      createSymlink("<script>alert(1)</script>", workDir / "xss-link")
+      create_symlink_entry("README", workDir / "AGENTS.md")
+      create_symlink_entry("<script>alert(1)</script>", workDir / "xss-link")
 
       check go(workDir, "add", ".").exitCode == 0
       let commitOid = go(workDir, "commit", "-m", "push symlinks").output.strip()
@@ -461,19 +461,19 @@ if canCreateSymlinks():
       let cloned = goTok(fullCloneDir, token, "clone_repo", "--remoterepotag=" & remoteUrl)
       check cloned.exitCode == 0
       check symlinkExists(fullCloneDir / "AGENTS.md")
-      check expandSymlink(fullCloneDir / "AGENTS.md") == "README"
+      check read_symlink_target(fullCloneDir / "AGENTS.md") == "README"
       check symlinkExists(fullCloneDir / "scripts" / "dtc" / "include-prefixes" / "arm")
-      check expandSymlink(fullCloneDir / "scripts" / "dtc" / "include-prefixes" / "arm") ==
+      check read_symlink_target(fullCloneDir / "scripts" / "dtc" / "include-prefixes" / "arm") ==
         "../../../arch/arm/boot/dts"
       check symlinkExists(fullCloneDir / "xss-link")
-      check expandSymlink(fullCloneDir / "xss-link") == "<script>alert(1)</script>"
+      check read_symlink_target(fullCloneDir / "xss-link") == "<script>alert(1)</script>"
 
       # Sparse HTTP clone preserves symlink mode via sparse_modes
       let sparse = goTok(sparseCloneDir, token, "clone_file_sparse",
         "--remoterepotag=" & remoteUrl, "--fileandpath=AGENTS.md")
       check sparse.exitCode == 0
       check symlinkExists(sparseCloneDir / "AGENTS.md")
-      check expandSymlink(sparseCloneDir / "AGENTS.md") == "README"
+      check read_symlink_target(sparseCloneDir / "AGENTS.md") == "README"
       check not fileExists(sparseCloneDir / "README")
 else:
   suite "symlink tracking (mode 120000)":
