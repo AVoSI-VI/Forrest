@@ -1,5 +1,5 @@
 when compileOption("threads"):
-    import std/[atomics, cpuinfo, typedthreads]
+    import std/[atomics, cpuinfo, typedthreads, typetraits]
 
 import data
 import ../lib/[filehasher, repopath, statcache]
@@ -8,6 +8,7 @@ import ../TYPEDEFS/indexObj
 const
     MaxStageWorkers* = 16
     ParallelMinTasks = 5
+    WorkerErrMax = 256
 
 type
     StageTask* = object
@@ -31,30 +32,6 @@ proc effective_worker_count*(coldCount: int, maxWorkers: int = 0): int =
         discard maxWorkers
         1
 
-proc process_cold_task_direct(task: var StageTask, objectsDir: string,
-        compressOn: bool, pid, workerId, seqNo: int) {.gcsafe.} =
-    ## Reads one regular file or symlink target, computes SHA3-256 OID, and writes
-    ## its blob atomically if missing. Keeps raw and compressed buffers scoped to
-    ## a single file so peak RSS stays bounded across worker threads.
-    let target = openable_path(task.native)
-    var contents = ""
-    var mode = modeRegular
-    try:
-        let entry = read_worktree_entry_bytes(target)
-        contents = entry.data
-        mode = entry.mode
-    except CatchableError as e:
-        task.error = "cannot read " & task.native & ": " & e.msg
-        return
-    let oid = hash_contents_for_OID(contents)
-    try:
-        write_object_direct(objectsDir, oid, contents, compressOn, pid, workerId, seqNo)
-    except CatchableError as e:
-        task.error = e.msg
-        return
-    task.oid = oid
-    task.mode = mode
-
 proc process_cold_task_seq(task: var StageTask, batch: var ObjectWriteBatch) =
     let target = openable_path(task.native)
     var contents = ""
@@ -77,9 +54,18 @@ proc process_cold_task_seq(task: var StageTask, batch: var ObjectWriteBatch) =
 
 when compileOption("threads"):
     type
+        # Pure POD slot (no Nim string/seq/ref) so worker-allocated strings are
+        # always freed on the worker's own thread-local allocator before exit.
+        WorkerSlot = object
+            native: cstring
+            oidBuf: array[64, char]
+            oidLen: uint8
+            isSymlink: bool
+            errLen: uint16
+            errBuf: array[WorkerErrMax, char]
+
         StageWorkerArg = object
-            tasks: ptr UncheckedArray[StageTask]
-            coldIndices: ptr UncheckedArray[int]
+            slots: ptr UncheckedArray[WorkerSlot]
             coldCount: int
             nextIdx: ptr Atomic[int]
             chunkSize: int
@@ -87,6 +73,48 @@ when compileOption("threads"):
             compressOn: bool
             pid: int
             workerId: int
+
+    static:
+        doAssert supportsCopyMem(WorkerSlot)
+        doAssert supportsCopyMem(StageWorkerArg)
+
+    proc copy_to_fixed[N: static[int]](dst: var array[N, char], src: string): int {.inline, gcsafe.} =
+        let n = min(src.len, N)
+        if n > 0:
+            copyMem(addr dst[0], unsafeAddr src[0], n)
+        n
+
+    proc from_fixed[N: static[int]](src: array[N, char], n: int): string {.inline.} =
+        if n <= 0:
+            return ""
+        result = newString(n)
+        copyMem(addr result[0], unsafeAddr src[0], n)
+
+    proc process_worker_slot(slot: var WorkerSlot, objectsDir: string,
+            compressOn: bool, pid, workerId, seqNo: int) {.gcsafe.} =
+        ## Reads one regular file or symlink target, computes SHA3-256 OID, and
+        ## writes its blob atomically if missing. All Nim strings stay local to
+        ## this worker thread and are destroyed before returning.
+        let nativePath = $slot.native
+        let target = openable_path(nativePath)
+        var contents = ""
+        var mode = modeRegular
+        try:
+            let entry = read_worktree_entry_bytes(target)
+            contents = entry.data
+            mode = entry.mode
+        except CatchableError as e:
+            let msg = "cannot read " & nativePath & ": " & e.msg
+            slot.errLen = uint16(copy_to_fixed(slot.errBuf, msg))
+            return
+        let oid = hash_contents_for_OID(contents)
+        try:
+            write_object_direct(objectsDir, oid, contents, compressOn, pid, workerId, seqNo)
+        except CatchableError as e:
+            slot.errLen = uint16(copy_to_fixed(slot.errBuf, e.msg))
+            return
+        slot.oidLen = uint8(copy_to_fixed(slot.oidBuf, oid))
+        slot.isSymlink = is_symlink_mode(mode)
 
     proc stage_worker_proc(arg: StageWorkerArg) {.thread, gcsafe.} =
         let objDir = $arg.objectsDir
@@ -97,10 +125,9 @@ when compileOption("threads"):
                 break
             let stop = min(start + arg.chunkSize, arg.coldCount)
             for pos in start ..< stop:
-                let taskIdx = arg.coldIndices[pos]
                 inc localSeq
-                process_cold_task_direct(
-                    arg.tasks[taskIdx],
+                process_worker_slot(
+                    arg.slots[pos],
                     objDir,
                     arg.compressOn,
                     arg.pid,
@@ -135,17 +162,18 @@ proc hash_worktree_batch*(items: seq[WalkEntry], cache: var StatCache,
     when compileOption("threads"):
         if workers > 1:
             ensure_all_object_shards(batch)
+            var slots = newSeq[WorkerSlot](coldCount)
+            for pos, taskIdx in coldIndices:
+                slots[pos].native = result[taskIdx].native.cstring
             var nextIdx: Atomic[int]
             nextIdx.store(0)
             let chunkSize = clamp(coldCount div (workers * 4), 1, 32)
-            let tasksPtr = cast[ptr UncheckedArray[StageTask]](addr result[0])
-            let coldPtr = cast[ptr UncheckedArray[int]](addr coldIndices[0])
+            let slotsPtr = cast[ptr UncheckedArray[WorkerSlot]](addr slots[0])
             let objDirCstr = batch.objectsDir.cstring
             var threads = newSeq[Thread[StageWorkerArg]](workers)
             for w in 0 ..< workers:
                 let arg = StageWorkerArg(
-                    tasks: tasksPtr,
-                    coldIndices: coldPtr,
+                    slots: slotsPtr,
                     coldCount: coldCount,
                     nextIdx: addr nextIdx,
                     chunkSize: chunkSize,
@@ -155,6 +183,12 @@ proc hash_worktree_batch*(items: seq[WalkEntry], cache: var StatCache,
                     workerId: w + 1)
                 createThread(threads[w], stage_worker_proc, arg)
             joinThreads(threads)
+            for pos, taskIdx in coldIndices:
+                if slots[pos].errLen > 0'u16:
+                    result[taskIdx].error = from_fixed(slots[pos].errBuf, int(slots[pos].errLen))
+                elif slots[pos].oidLen > 0'u8:
+                    result[taskIdx].oid = from_fixed(slots[pos].oidBuf, int(slots[pos].oidLen))
+                    result[taskIdx].mode = if slots[pos].isSymlink: modeSymlink else: modeRegular
         else:
             for idx in coldIndices:
                 process_cold_task_seq(result[idx], batch)
