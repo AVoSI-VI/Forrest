@@ -1,7 +1,7 @@
 import std/[algorithm, strutils, tables]
 
 import commitbase, data, treediff
-import ../lib/[diffengine, filehasher, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[diffengine, filehasher, headcache, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc path_selected(path: string, keys: seq[string]): bool =
@@ -180,6 +180,8 @@ proc head_state(repo: string, keys: seq[string] = @[]): tuple[tips, modes: Table
     if loaded.error.len > 0:
         echo loaded.error
         quit(QuitFailure)
+    if is_unscoped_filters(keys) and loaded.commit.treeOid.len > 0:
+        return headtree_to_tips_and_modes(load_or_build_headtree(repo, loaded.commit.treeOid))
     commit_tips_and_modes(repo, loaded.commit, keys)
 
 proc staged_state(repo: string, head: tuple[tips, modes: Table[string, string]],
@@ -214,7 +216,9 @@ proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
         if path_selected(path, keys):
             paths.add(path)
     paths.sort()
-    let head = head_state(repo, if paths.len > 0: paths else: keys)
+    if paths.len == 0:
+        return ("", "")
+    let head = head_state(repo, paths)
     var parts: seq[string] = @[]
     var rows: seq[StatRow] = @[]
     for path in paths:
@@ -296,7 +300,13 @@ proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string]
     render_worktree_against(repo, staged.tips, staged.modes, @[], keys)
 
 proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
-    let state = commit_tips_and_modes(repo, commit, keys)
+    let state =
+        if is_unscoped_filters(keys) and commit.treeOid.len > 0:
+            let cached = try_load_headtree(repo, commit.treeOid)
+            if cached.hit: headtree_to_tips_and_modes(cached.tree)
+            else: commit_tips_and_modes(repo, commit, keys)
+        else:
+            commit_tips_and_modes(repo, commit, keys)
     var extras: seq[string] = @[]
     for path, entry in return_index_as_table(repo).pairs:
         if entry.action == actionAdd and path notin state.tips and path_selected(path, keys):

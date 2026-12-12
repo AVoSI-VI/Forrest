@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import data, stage_parallel
-import ../lib/[clearing, filehasher, historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[clearing, filehasher, headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc require_repo(): string =
@@ -151,9 +151,14 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
     var trackedKeys = initHashSet[string](max(16, objectMap.len + index.len))
     let head = load_head_commit_raw(repo)
     if head.ok:
-        for leaf in walk_commit_entries(repo, head.commit):
-            if not (index.hasKey(leaf.path) and index[leaf.path].action == actionDelete):
-                trackedKeys.incl(leaf.path)
+        if head.commit.treeOid.len > 0:
+            for e in load_or_build_headtree(repo, head.commit.treeOid).entries:
+                if not (index.hasKey(e.path) and index[e.path].action == actionDelete):
+                    trackedKeys.incl(e.path)
+        else:
+            for leaf in walk_commit_entries(repo, head.commit):
+                if not (index.hasKey(leaf.path) and index[leaf.path].action == actionDelete):
+                    trackedKeys.incl(leaf.path)
     for key in objectMap.keys():
         if key in deleted:
             continue
@@ -238,7 +243,9 @@ proc read_tree*(repoDir: string = "") =
     let root = worktree_root(repo)
     let head = load_head_commit_raw(repo)
     if head.ok:
-        let leaves = walk_commit_entries(repo, head.commit)
+        let leaves =
+            if head.commit.treeOid.len > 0: headtree_to_leaves(load_or_build_headtree(repo, head.commit.treeOid))
+            else: walk_commit_entries(repo, head.commit)
         if leaves.len == 0:
             return
         var keys = newSeqOfCap[string](leaves.len)

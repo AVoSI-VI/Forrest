@@ -9,6 +9,14 @@ const
     FrixMagic = "FRIX"
     FrixVersion = 1'u32
     HexDigits = "0123456789abcdef"
+    ModeByteRegular* = 0'u8
+    ModeByteSymlink* = 1'u8
+
+proc mode_to_byte*(mode: string): uint8 {.inline, gcsafe.} =
+    if is_symlink_mode(mode): ModeByteSymlink else: ModeByteRegular
+
+proc byte_to_mode*(b: uint8): string {.inline, gcsafe.} =
+    if b == ModeByteSymlink: modeSymlink else: modeRegular
 
 proc put_u8*(buf: var string, v: uint8) =
     buf.add(chr(v))

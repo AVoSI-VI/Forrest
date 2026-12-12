@@ -37,3 +37,4 @@ tests/test_parallel_add
 tests/test_merkle_trees
 tests/test_scale_bench
 tests/test_delta_commit
+tests/test_headcache

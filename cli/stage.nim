@@ -4,7 +4,7 @@ when defined(posix):
     import std/posix
 
 import commit_write, data, stage_parallel
-import ../lib/[clearing, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[clearing, headcache, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/indexObj
 
 export commit_write
@@ -74,6 +74,12 @@ proc head_baseline*(repo: string, filters: seq[string] = @[]): Table[string, Bas
     if headOid.len > 0:
         try:
             let c = data.load_commit_obj(headOid, repo)
+            if is_unscoped_filters(filters) and c.treeOid.len > 0:
+                let ht = load_or_build_headtree(repo, c.treeOid)
+                result = initTable[string, BaselineEntry](max(16, ht.entries.len))
+                for e in ht.entries:
+                    result[e.path] = (headtree_entry_oid(e), headtree_entry_mode(e))
+                return
             for leaf in walk_commit_entries(repo, c, filters):
                 result[leaf.path] = (leaf.oid, leaf.mode)
             return

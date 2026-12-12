@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import base, commitbase, data, stage
-import ../lib/[clearing, filehasher, historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[clearing, filehasher, headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
@@ -21,7 +21,11 @@ proc head_state(repo: string, filters: seq[string] = @[]): tuple[hasHead: bool,
     let loaded = load_commit(oid, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
-    let st = commit_tips_and_modes(repo, loaded.commit, filters)
+    let st =
+        if is_unscoped_filters(filters) and loaded.commit.treeOid.len > 0:
+            headtree_to_tips_and_modes(load_or_build_headtree(repo, loaded.commit.treeOid))
+        else:
+            commit_tips_and_modes(repo, loaded.commit, filters)
     result.hasHead = true
     result.tips = st.tips
     result.modes = st.modes

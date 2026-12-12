@@ -1,7 +1,7 @@
 import std/[algorithm, sets, tables]
 
 import base, branch, commitbase, data, merge, reflog, stage, treediff
-import ../lib/[historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
@@ -21,6 +21,8 @@ proc head_tips_and_modes(repo: string, filters: seq[string] = @[]): tuple[
     let loaded = load_commit(headOid, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
+    if is_unscoped_filters(filters) and loaded.commit.treeOid.len > 0:
+        return headtree_to_tips_and_modes(load_or_build_headtree(repo, loaded.commit.treeOid))
     commit_tips_and_modes(repo, loaded.commit, filters)
 
 proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = false, source: string = "") =
@@ -48,7 +50,13 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
         let loaded = load_ref(source, repo)
         if loaded.error.len > 0:
             fail(loaded.error)
-        let st = commit_tips_and_modes(repo, loaded.commit, selected.keys)
+        let st =
+            if is_unscoped_filters(selected.keys) and loaded.commit.treeOid.len > 0:
+                let cached = try_load_headtree(repo, loaded.commit.treeOid)
+                if cached.hit: headtree_to_tips_and_modes(cached.tree)
+                else: commit_tips_and_modes(repo, loaded.commit, selected.keys)
+            else:
+                commit_tips_and_modes(repo, loaded.commit, selected.keys)
         srcTips = st.tips
         srcModes = st.modes
         workSrcTips = srcTips
@@ -141,10 +149,10 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
     if doWorktree and cache.dirty:
         save_statcache(repo, cache)
 
-proc update_deleted_between(repo: string, oldCommit, targetCommit: COMMIT) =
+proc update_deleted_from_diffs(repo: string, diffs: openArray[TreeDiffEntry]) =
     var added: seq[string] = @[]
     var deleted: seq[string] = @[]
-    for d in diff_commits(repo, oldCommit, targetCommit):
+    for d in diffs:
         if not d.newPresent:
             deleted.add(d.path)
         elif not d.oldPresent:
@@ -174,10 +182,11 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
     let oldIndex = return_index_as_table(repo)
 
     if soft:
+        let diffs = diff_commits(repo, oldCommit, loaded.commit)
         var newIndex = initTable[string, IndexEntry]()
-        for d in diff_commits(repo, loaded.commit, oldCommit):
-            if d.newPresent:
-                newIndex[d.path] = IndexEntry(action: actionAdd, oid: d.newOid, mode: d.newMode)
+        for d in diffs:
+            if d.oldPresent:
+                newIndex[d.path] = IndexEntry(action: actionAdd, oid: d.oldOid, mode: d.oldMode)
             else:
                 newIndex[d.path] = IndexEntry(action: actionDelete, oid: "", mode: "")
         for p, entry in oldIndex.pairs:
@@ -196,7 +205,9 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
                     newIndex[p] = IndexEntry(action: actionAdd, oid: entry.oid, mode: m)
         update_head_oid(loaded.oid, repo)
         serialize_and_write_index(newIndex, repo)
-        update_deleted_between(repo, oldCommit, loaded.commit)
+        update_deleted_from_diffs(repo, diffs)
+        refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
+            oldWasEmpty = (oldOid.len == 0))
         clear_merge_state(repo)
     elif hard:
         let root = worktree_root(repo)
@@ -211,9 +222,12 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
         serialize_and_write_index(initTable[string, IndexEntry](), repo)
         clear_merge_state(repo)
     else:
+        let diffs = diff_commits(repo, oldCommit, loaded.commit)
         update_head_oid(loaded.oid, repo)
         serialize_and_write_index(initTable[string, IndexEntry](), repo)
-        update_deleted_between(repo, oldCommit, loaded.commit)
+        update_deleted_from_diffs(repo, diffs)
+        refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
+            oldWasEmpty = (oldOid.len == 0))
         clear_merge_state(repo)
 
     record_reflog(oldOid, loaded.oid, refLabel, "reset: moving to " & targetRef, repo)

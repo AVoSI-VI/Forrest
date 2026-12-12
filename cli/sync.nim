@@ -2,7 +2,7 @@ import std/[algorithm, httpclient, os, sets, strutils, tables, uri]
 
 import jsony
 
-import ../lib/[historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj, syncObj, tagObj]
 import base, branch, commitbase, data, hooks, merge, reflog, remote, stage, sync_http, treediff
 
@@ -294,7 +294,9 @@ proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[ou
   let ourOid = current_commit_oid(repoDir)
   if ourOid.len == 0:
     let theirCommit = get_commit(theirOid, repoDir)
-    let leaves = walk_commit_entries(repoDir, theirCommit)
+    let leaves =
+      if theirCommit.treeOid.len > 0: headtree_to_leaves(load_or_build_headtree(repoDir, theirCommit.treeOid))
+      else: walk_commit_entries(repoDir, theirCommit)
     var theirKeys = newSeqOfCap[string](leaves.len)
     var theirModes = initTable[string, string]()
     for leaf in leaves:

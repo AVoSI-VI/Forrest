@@ -3,12 +3,12 @@ import std/[algorithm, os, sets, strutils, tables, times]
 when defined(posix):
     import std/posix
 
-import filehasher, indexcodec, repopath
-import ../TYPEDEFS/indexObj
+import filehasher, indexcodec, objectcodec, repopath
 
 const
     FrscMagic = "FRSC"
     FrscVersion = 1'u32
+    FrscMinRecordLen = 42     # pathLen(4) + modeByte(1) + oidKind(1) + 5 numeric fields(36)
 
 type
     EntryStat* = object
@@ -22,8 +22,9 @@ type
         dev*: uint64
 
     StatCacheEntry* = object
-        oid*: string
-        mode*: string
+        oidRaw*: array[32, uint8]
+        modeByte*: uint8
+        hasOid*: bool
         size*: int64
         mtimeSec*: int64
         mtimeNsec*: int32
@@ -35,6 +36,25 @@ type
         writtenNsec*: int32
         entries*: Table[string, StatCacheEntry]
         dirty*: bool
+
+proc entry_oid_hex*(e: StatCacheEntry): string {.inline, gcsafe.} =
+    if not e.hasOid: "" else: raw32_to_hex(e.oidRaw)
+
+proc entry_mode*(e: StatCacheEntry): string {.inline, gcsafe.} =
+    byte_to_mode(e.modeByte)
+
+proc make_statcache_entry*(oidHex, mode: string, st: EntryStat): StatCacheEntry {.gcsafe.} =
+    var oidRaw: array[32, uint8]
+    let valid = hex_to_raw32(oidHex, oidRaw)
+    StatCacheEntry(
+        oidRaw: oidRaw,
+        modeByte: mode_to_byte(mode),
+        hasOid: valid,
+        size: st.size,
+        mtimeSec: st.mtimeSec,
+        mtimeNsec: st.mtimeNsec,
+        ino: st.ino,
+        dev: st.dev)
 
 proc ts_ge*(aSec: int64, aNsec: int32, bSec: int64, bNsec: int32): bool =
     (aSec > bSec) or (aSec == bSec and aNsec >= bNsec)
@@ -90,10 +110,14 @@ proc statcache_path*(repoDir: string): string =
 
 proc encode_statcache_bin*(cache: StatCache): string =
     var keys = newSeqOfCap[string](cache.entries.len)
-    for k in cache.entries.keys():
-        keys.add(k)
+    for k, e in cache.entries.pairs:
+        if e.hasOid:
+            keys.add(k)
     keys.sort()
-    result = newStringOfCap(24 + cache.entries.len * 96)
+    var total = 24
+    for k in keys:
+        total += 4 + k.len + 1 + 1 + 32 + 36
+    result = newStringOfCap(total)
     result.add(FrscMagic)
     put_u32(result, FrscVersion)
     put_i64(result, cache.writtenSec)
@@ -102,9 +126,11 @@ proc encode_statcache_bin*(cache: StatCache): string =
     for k in keys:
         let e = cache.entries[k]
         put_str_u32(result, k)
-        let modeByte = if is_symlink_mode(e.mode): 1'u8 else: 0'u8
-        put_u8(result, modeByte)
-        put_oid(result, e.oid)
+        put_u8(result, if e.modeByte == ModeByteSymlink: ModeByteSymlink else: ModeByteRegular)
+        put_u8(result, 1'u8)
+        let prevLen = result.len
+        result.setLen(prevLen + 32)
+        copyMem(addr result[prevLen], unsafeAddr e.oidRaw[0], 32)
         put_i64(result, e.size)
         put_i64(result, e.mtimeSec)
         put_i32(result, e.mtimeNsec)
@@ -121,25 +147,50 @@ proc decode_statcache_bin*(raw: string): StatCache =
     result.writtenSec = read_i64(raw, pos)
     result.writtenNsec = read_i32(raw, pos)
     let count = int(read_u32(raw, pos))
+    if count < 0 or uint64(count) * uint64(FrscMinRecordLen) > uint64(raw.len - pos):
+        raise newException(ValueError, "invalid statcache.bin entry count")
     result.entries = initTable[string, StatCacheEntry](max(16, count))
     for i in 0 ..< count:
         discard i
         let path = read_str_u32(raw, pos)
         let modeByte = read_u8(raw, pos)
-        let oid = read_oid(raw, pos)
+        let oidKind = read_u8(raw, pos)
+        var oidRaw: array[32, uint8]
+        var hasOid = false
+        case oidKind
+        of 0'u8:
+            hasOid = false
+        of 1'u8:
+            if pos + 32 > raw.len:
+                raise newException(ValueError, "truncated raw OID in statcache.bin")
+            copyMem(addr oidRaw[0], unsafeAddr raw[pos], 32)
+            pos += 32
+            hasOid = true
+        of 2'u8:
+            let n = int(read_u16(raw, pos))
+            if pos + n > raw.len:
+                raise newException(ValueError, "truncated fallback OID in statcache.bin")
+            pos += n
+            hasOid = false
+        else:
+            raise newException(ValueError, "invalid OID kind byte in statcache.bin")
         let size = read_i64(raw, pos)
         let mtimeSec = read_i64(raw, pos)
         let mtimeNsec = read_i32(raw, pos)
         let ino = read_u64(raw, pos)
         let dev = read_u64(raw, pos)
-        result.entries[path] = StatCacheEntry(
-            oid: oid,
-            mode: if modeByte == 1'u8: modeSymlink else: modeRegular,
-            size: size,
-            mtimeSec: mtimeSec,
-            mtimeNsec: mtimeNsec,
-            ino: ino,
-            dev: dev)
+        if hasOid:
+            result.entries[path] = StatCacheEntry(
+                oidRaw: oidRaw,
+                modeByte: if modeByte == ModeByteSymlink: ModeByteSymlink else: ModeByteRegular,
+                hasOid: true,
+                size: size,
+                mtimeSec: mtimeSec,
+                mtimeNsec: mtimeNsec,
+                ino: ino,
+                dev: dev)
+    if pos != raw.len:
+        raise newException(ValueError, "trailing bytes in statcache.bin")
 
 proc init_statcache*(): StatCache =
     StatCache(entries: initTable[string, StatCacheEntry](), dirty: false)
@@ -168,7 +219,7 @@ proc save_statcache*(repoDir: string, cache: var StatCache) =
     let parent = parentDir(path)
     if parent.len > 0:
         createDir(parent)
-    let tmp = path & ".tmp." & $getCurrentProcessId()
+    let tmp = path & ".tmp." & $getCurrentProcessId() & "." & $next_tmp_seq()
     try:
         # Probe the filesystem clock via the temp file's own lstat mtime so coarse
         # filesystem timestamps never lag wall-clock time (preventing racy-stat misses).
@@ -196,31 +247,38 @@ proc is_racy*(cache: StatCache, st: EntryStat): bool =
         return true
     ts_ge(st.mtimeSec, st.mtimeNsec, cache.writtenSec, cache.writtenNsec)
 
-proc stat_matches*(cache: StatCache, key: string, st: EntryStat): tuple[hit: bool, oid, mode: string] =
+proc stat_matches_raw*(cache: StatCache, key: string, st: EntryStat): tuple[
+        hit: bool, oidRaw: array[32, uint8], modeByte: uint8] =
     if not st.ok or st.isDir or not cache.entries.hasKey(key):
-        return (false, "", "")
+        return
     if is_racy(cache, st):
-        return (false, "", "")
+        return
     let e = cache.entries[key]
-    if e.oid.len == 0:
-        return (false, "", "")
-    let actualMode = if st.isSymlink: modeSymlink else: modeRegular
-    if e.mode == actualMode and
+    if not e.hasOid:
+        return
+    let actualModeByte = if st.isSymlink: ModeByteSymlink else: ModeByteRegular
+    if e.modeByte == actualModeByte and
             e.size == st.size and
             e.mtimeSec == st.mtimeSec and
             e.mtimeNsec == st.mtimeNsec and
             e.ino == st.ino and
             e.dev == st.dev:
-        return (true, e.oid, e.mode)
-    (false, "", "")
+        return (true, e.oidRaw, e.modeByte)
 
-proc record_stat_from*(cache: var StatCache, key: string, st: EntryStat, oid, mode: string) =
-    if not st.ok or st.isDir or oid.len == 0:
+proc stat_matches*(cache: StatCache, key: string, st: EntryStat): tuple[hit: bool, oid, mode: string] =
+    let m = stat_matches_raw(cache, key, st)
+    if not m.hit:
+        return (false, "", "")
+    (true, raw32_to_hex(m.oidRaw), byte_to_mode(m.modeByte))
+
+proc record_stat_from_raw*(cache: var StatCache, key: string, st: EntryStat,
+        oidRaw: array[32, uint8], modeByte: uint8) =
+    if not st.ok or st.isDir:
         return
-    let normMode = normalize_mode(mode)
     let next = StatCacheEntry(
-        oid: oid,
-        mode: normMode,
+        oidRaw: oidRaw,
+        modeByte: if modeByte == ModeByteSymlink: ModeByteSymlink else: ModeByteRegular,
+        hasOid: true,
         size: st.size,
         mtimeSec: st.mtimeSec,
         mtimeNsec: st.mtimeNsec,
@@ -232,6 +290,19 @@ proc record_stat_from*(cache: var StatCache, key: string, st: EntryStat, oid, mo
         return
     cache.entries[key] = next
     cache.dirty = true
+
+proc record_stat_from*(cache: var StatCache, key: string, st: EntryStat, oid, mode: string) =
+    if not st.ok or st.isDir or oid.len == 0:
+        return
+    var oidRaw: array[32, uint8]
+    if not hex_to_raw32(oid, oidRaw):
+        return
+    record_stat_from_raw(cache, key, st, oidRaw, mode_to_byte(mode))
+
+proc record_stat_raw*(cache: var StatCache, key, nativePath: string,
+        oidRaw: array[32, uint8], modeByte: uint8) =
+    let st = lstat_entry(nativePath)
+    record_stat_from_raw(cache, key, st, oidRaw, modeByte)
 
 proc record_stat*(cache: var StatCache, key, nativePath, oid, mode: string) =
     let st = lstat_entry(nativePath)

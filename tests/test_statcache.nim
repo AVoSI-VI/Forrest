@@ -198,14 +198,8 @@ suite "binary index, stat cache, and pruned worktree walk":
     let stNow = lstat_entry(p)
     forced.writtenSec = stNow.mtimeSec
     forced.writtenNsec = stNow.mtimeNsec
-    forced.entries["./racy.txt"] = StatCacheEntry(
-      oid: hash_contents_for_OID("aaaa\n"),
-      mode: modeRegular,
-      size: stNow.size,
-      mtimeSec: stNow.mtimeSec,
-      mtimeNsec: stNow.mtimeNsec,
-      ino: stNow.ino,
-      dev: stNow.dev)
+    forced.entries["./racy.txt"] = make_statcache_entry(
+      hash_contents_for_OID("aaaa\n"), modeRegular, stNow)
     write_file_atomic(statcache_path(repoDir), encode_statcache_bin(forced))
     setLastModificationTime(statcache_path(repoDir), initTime(stNow.mtimeSec, stNow.mtimeNsec))
 

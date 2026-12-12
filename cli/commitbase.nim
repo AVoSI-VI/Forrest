@@ -1,11 +1,17 @@
 import std/[algorithm, os, strutils, tables]
 
 import data, base, hooks, stage, reflog
-import ../lib/[repopath, serializeinteractions, statcache, treestore]
+import ../lib/[headcache, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc read_tree_commit(repo: string, commit: COMMIT) =
-    let leaves = walk_commit_entries(repo, commit)
+    let leaves =
+        if commit.treeOid.len > 0:
+            let cached = try_load_headtree(repo, commit.treeOid)
+            if cached.hit: headtree_to_leaves(cached.tree)
+            else: walk_commit_entries(repo, commit)
+        else:
+            walk_commit_entries(repo, commit)
     var keys = newSeqOfCap[string](leaves.len)
     var modes = initTable[string, string]()
     for leaf in leaves:

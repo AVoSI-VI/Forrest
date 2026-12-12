@@ -3,7 +3,7 @@ import std/[sets, tables, times]
 import jsony
 
 import data, configcmd, treediff
-import ../lib/[historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[indexObj, commitObj]
 
 proc rfc3339_utc_now*(): string =
@@ -130,6 +130,9 @@ proc commit_staged*(message: string, parents: seq[string],
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
     update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
+    if not is_bare_repo(repo):
+        update_headtree_from_changes(repo, effectiveBaseTree, nextTree.oid,
+            nextTree.changes, oldWasEmpty = (effectiveBaseTree.len == 0))
     if hasDeletes and not is_bare_repo(repo):
         var cache = load_statcache(repo)
         for ch in nextTree.changes:

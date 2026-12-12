@@ -267,14 +267,8 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     var forced = cacheBefore
     forced.writtenSec = stNow.mtimeSec
     forced.writtenNsec = stNow.mtimeNsec
-    forced.entries["./" & racyRel] = StatCacheEntry(
-      oid: hash_contents_for_OID(origRacy),
-      mode: modeRegular,
-      size: stNow.size,
-      mtimeSec: stNow.mtimeSec,
-      mtimeNsec: stNow.mtimeNsec,
-      ino: stNow.ino,
-      dev: stNow.dev)
+    forced.entries["./" & racyRel] = make_statcache_entry(
+      hash_contents_for_OID(origRacy), modeRegular, stNow)
     write_file_atomic(statcache_path(repo), encode_statcache_bin(forced))
     setLastModificationTime(statcache_path(repo), initTime(stNow.mtimeSec, stNow.mtimeNsec))
     check ("modified: ./" & racyRel) in go(dir, "status").output

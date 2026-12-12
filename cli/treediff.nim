@@ -1,7 +1,7 @@
 import std/[algorithm, sets, tables]
 
 import ../TYPEDEFS/[commitObj, indexObj]
-import ../lib/[historystore, repopath, treestore]
+import ../lib/[headcache, historystore, indexcodec, repopath, treestore]
 
 type
     TreeDiffEntry* = object
@@ -334,3 +334,25 @@ proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe
                     preserve_deleted_history(repoDir, d.path, d.oldOid, d.oldMode)
                 else:
                     append_path_history(repoDir, d.path, d.newOid, d.newMode, d.oldOid, d.oldMode)
+
+proc refresh_headtree_from_diffs*(repoDir, oldTreeOid, newTreeOid: string,
+        diffs: openArray[TreeDiffEntry], oldWasEmpty: bool = false) {.gcsafe.} =
+    ## Incrementally updates `.Forrest/serialized/headtree.bin` from `diff_commits`
+    ## output without re-walking Merkle trees.
+    if newTreeOid.len == 0 or is_bare_repo(repoDir):
+        return
+    var deltas = newSeqOfCap[HeadTreeDelta](diffs.len)
+    for d in diffs:
+        if not d.newPresent:
+            deltas.add(HeadTreeDelta(path: d.path, present: false))
+        else:
+            var oidRaw: array[32, uint8]
+            if not hex_to_raw32(d.newOid, oidRaw):
+                discard load_or_build_headtree(repoDir, newTreeOid)
+                return
+            deltas.add(HeadTreeDelta(
+                path: d.path,
+                present: true,
+                oidRaw: oidRaw,
+                modeByte: mode_to_byte(d.newMode)))
+    update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)
