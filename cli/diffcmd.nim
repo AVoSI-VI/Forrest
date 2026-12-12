@@ -1,7 +1,7 @@
 import std/[algorithm, strutils, tables]
 
-import commitbase, data, treediff
-import ../lib/[diffengine, filehasher, headcache, repopath, serializeinteractions, statcache, treestore]
+import commitbase, data, treediff, worktree_scan
+import ../lib/[diffengine, filehasher, headcache, indexcodec, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc path_selected(path: string, keys: seq[string]): bool =
@@ -295,18 +295,166 @@ proc render_worktree_against(repo: string, tips, modes: Table[string, string],
         save_statcache(repo, cache)
     finish(parts, rows)
 
+type
+    StreamRef = object
+        fromIndex: bool
+        oldPresent: bool
+        srcIdx: int32
+
+proc render_worktree_stream(repo: string, ht: HeadTree, sortedIdx: seq[SortedIndexEntry],
+        overlayIndex: bool): tuple[body, stat: string] =
+    if ht.entries.len == 0 and sortedIdx.len == 0:
+        return ("", "")
+    let root = worktree_root(repo)
+    let cache = load_statcache_sorted(repo)
+    let est = ht.entries.len + sortedIdx.len
+    var refs = newSeqOfCap[StreamRef](est)
+    var slots = newSeqOfCap[TrackedScanSlot](est)
+    var ancestry = init_dir_ancestry()
+    var hi = 0
+    var ii = 0
+    var si = 0
+
+    template pushEntry(p: string, fromIdx, oldPres, hasRaw: bool, idxVal: int,
+            tRaw: array[32, uint8], tMode: uint8) =
+        while si < cache.entries.len and cmp(cache.entries[si].path, p) < 0:
+            inc si
+        let hasSt = si < cache.entries.len and cache.entries[si].path == p
+        var dirIdx = -1'i32
+        var initOut = scanNeedHash
+        if needs_fallback_key(p):
+            if has_symlink_ancestor(root, p):
+                initOut = scanBlocked
+        else:
+            dirIdx = intern_parent(ancestry, p)
+        refs.add(StreamRef(fromIndex: fromIdx, oldPresent: oldPres, srcIdx: int32(idxVal)))
+        slots.add(TrackedScanSlot(
+            pathPtr: p.cstring, pathLen: int32(p.len), dirIdx: dirIdx,
+            hasTargetRaw: hasRaw, targetModeByte: tMode, targetOidRaw: tRaw,
+            hasStat: hasSt, scEntry: (if hasSt: cache.entries[si].entry else: StatCacheEntry()),
+            outcome: initOut))
+
+    var zeroRaw: array[32, uint8]
+    while hi < ht.entries.len or ii < sortedIdx.len:
+        let c =
+            if ii >= sortedIdx.len: -1
+            elif hi >= ht.entries.len: 1
+            else: cmp(ht.entries[hi].path, sortedIdx[ii].path)
+        if c < 0:
+            let h = ht.entries[hi]
+            pushEntry(ht.entries[hi].path, false, true, true, hi, h.oidRaw, h.modeByte)
+            inc hi
+        elif c > 0:
+            let e = sortedIdx[ii].entry
+            if e.action == actionAdd:
+                if overlayIndex:
+                    var raw: array[32, uint8]
+                    let ok = hex_to_raw32(e.oid, raw)
+                    pushEntry(sortedIdx[ii].path, true, true, ok, ii, raw, mode_to_byte(e.mode))
+                else:
+                    pushEntry(sortedIdx[ii].path, true, false, false, ii, zeroRaw, ModeByteRegular)
+            inc ii
+        else:
+            let e = sortedIdx[ii].entry
+            if overlayIndex:
+                if e.action != actionDelete:
+                    var raw: array[32, uint8]
+                    let ok = hex_to_raw32(e.oid, raw)
+                    pushEntry(sortedIdx[ii].path, true, true, ok, ii, raw, mode_to_byte(e.mode))
+            else:
+                let h = ht.entries[hi]
+                pushEntry(ht.entries[hi].path, false, true, true, hi, h.oidRaw, h.modeByte)
+            inc hi
+            inc ii
+
+    let dirBlocked = resolve_blocked_dirs(ancestry, root)
+    for i in 0 ..< slots.len:
+        if slots[i].dirIdx >= 0'i32 and dirBlocked[slots[i].dirIdx]:
+            slots[i].outcome = scanBlocked
+    parallel_scan_tracked(slots, root, useJoinRoot = true, cache.writtenSec, cache.writtenNsec)
+
+    var parts: seq[string] = @[]
+    var rows: seq[StatRow] = @[]
+    var statDeltas: seq[StatCacheDelta] = @[]
+    var forceSave = false
+    for i in 0 ..< slots.len:
+        let outcome = slots[i].outcome
+        if outcome == scanClean:
+            continue
+        let r = refs[i]
+        var path, oldOid, oldMode: string
+        if not r.oldPresent:
+            path = sortedIdx[r.srcIdx].path
+        elif r.fromIndex:
+            path = sortedIdx[r.srcIdx].path
+            oldOid = sortedIdx[r.srcIdx].entry.oid
+            oldMode = normalize_mode(sortedIdx[r.srcIdx].entry.mode)
+        else:
+            let h = ht.entries[r.srcIdx]
+            path = h.path
+            oldOid = headtree_entry_oid(h)
+            oldMode = headtree_entry_mode(h)
+        var work = absent_side()
+        if outcome == scanDirtyStatHit:
+            if r.oldPresent and slots[i].hasStat and
+                    entry_oid_hex(slots[i].scEntry) == oldOid and
+                    entry_mode(slots[i].scEntry) == oldMode:
+                continue
+            work = side_from_worktree(repo, path)
+        elif outcome == scanNeedHash:
+            work = side_from_worktree(repo, path)
+            if work.present and not work.missing:
+                let workOid = hash_contents_for_OID(work.data)
+                var workRaw: array[32, uint8]
+                if hex_to_raw32(workOid, workRaw):
+                    let nextE = make_statcache_entry_raw(workRaw, mode_to_byte(work.mode), slots[i].st)
+                    if slots[i].hasStat and slots[i].scEntry == nextE:
+                        if is_racy_ts(cache.writtenSec, cache.writtenNsec, slots[i].st):
+                            forceSave = true
+                    else:
+                        statDeltas.add(StatCacheDelta(path: path, present: true, entry: nextE))
+                if r.oldPresent and work.mode == oldMode and workOid == oldOid:
+                    continue
+        let compared = emit_pair(path, side_from_oid(repo, oldOid, r.oldPresent, oldMode), work)
+        if compared.changed:
+            parts.add(compared.body)
+            rows.add(compared.row)
+    apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
+    finish(parts, rows)
+
 proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string] =
+    if is_unscoped_filters(keys):
+        let headOid = current_commit_oid(repo)
+        let idx = return_index_as_table(repo)
+        if headOid.len == 0:
+            return render_worktree_stream(repo, HeadTree(), sort_index_entries(idx), overlayIndex = true)
+        let loaded = load_commit(headOid, repo)
+        if loaded.error.len > 0:
+            echo loaded.error
+            quit(QuitFailure)
+        if loaded.commit.treeOid.len > 0:
+            let ht = load_or_build_headtree(repo, loaded.commit.treeOid)
+            return render_worktree_stream(repo, ht, sort_index_entries(idx), overlayIndex = true)
     let staged = staged_state(repo, head_state(repo, keys), keys)
     render_worktree_against(repo, staged.tips, staged.modes, @[], keys)
 
 proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
-    let state =
-        if is_unscoped_filters(keys) and commit.treeOid.len > 0:
-            let cached = try_load_headtree(repo, commit.treeOid)
-            if cached.hit: headtree_to_tips_and_modes(cached.tree)
-            else: commit_tips_and_modes(repo, commit, keys)
+    if is_unscoped_filters(keys) and commit.treeOid.len > 0:
+        let cached = try_load_headtree(repo, commit.treeOid)
+        var ht: HeadTree
+        if cached.hit:
+            ht = cached.tree
         else:
-            commit_tips_and_modes(repo, commit, keys)
+            let headOid = current_commit_oid(repo)
+            let headLoaded = if headOid.len > 0: load_commit(headOid, repo)
+                             else: (commit: COMMIT(), error: "none")
+            if headLoaded.error.len == 0 and headLoaded.commit.treeOid == commit.treeOid:
+                ht = load_or_build_headtree(repo, commit.treeOid)
+            else:
+                ht = build_headtree_from_tree(repo, commit.treeOid)
+        return render_worktree_stream(repo, ht, sort_index_entries(return_index_as_table(repo)),
+            overlayIndex = false)
+    let state = commit_tips_and_modes(repo, commit, keys)
     var extras: seq[string] = @[]
     for path, entry in return_index_as_table(repo).pairs:
         if entry.action == actionAdd and path notin state.tips and path_selected(path, keys):

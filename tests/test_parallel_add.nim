@@ -2,8 +2,8 @@ import std/[os, strutils, tables, times, unittest]
 
 import helpers
 import ../TYPEDEFS/indexObj
-import ../cli/[data, stage_parallel]
-import ../lib/[filehasher, objectcodec, repopath, serializeinteractions, statcache]
+import ../cli/[data, stage_parallel, worktree_scan]
+import ../lib/[filehasher, headcache, indexcodec, objectcodec, repopath, serializeinteractions, statcache]
 
 proc go(dir: string, cmd: varargs[string]): RunResult =
   run(cliBin(), dir, cmd)
@@ -314,3 +314,152 @@ suite "parallel blob staging and release cli isolation":
     check not hasSubcommand(help.output, "serve")
     check run(cli, repoRoot(), "serve").exitCode != 0
     check "FORREST_LISTEN_ADDR" notin readFile(cli)
+
+  test "parallel lstat scanner and precheck parity across clean, dirty, mode-flip, racy, self-heal, and chmod 000":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repoDir = dir / ".Forrest"
+
+    var rels: seq[string] = @[]
+    for d in 0 ..< 4:
+      createDir(dir / ("g" & $d))
+      for f in 0 ..< 10:
+        let rel = "g" & $d & "/f" & $f & ".txt"
+        writeFile(dir / rel, "seed " & $d & "-" & $f & "\n")
+        rels.add(rel)
+    let symOk = can_create_symlinks()
+    if symOk:
+      create_symlink_entry("g0/f0.txt", dir / "link_entry")
+      rels.add("link_entry")
+
+    check go(dir, "add", ".").exitCode == 0
+    let c1 = go(dir, "commit", "-m", "base").output.strip()
+    backdate_and_refresh(dir, repoDir, rels)
+
+    let ht = load_or_build_headtree(repoDir, load_commit_obj(c1, repoDir).treeOid)
+    check ht.entries.len == rels.len
+
+    # Prepare mixed mutations: modify 2, delete 1, untracked 1, missing blob 1, mode-flip 1, racy 1
+    writeFile(dir / "g0" / "f1.txt", "modified body 1\n")
+    writeFile(dir / "g1" / "f2.txt", "modified body 2\n")
+    removeFile(dir / "g2" / "f3.txt")
+    writeFile(dir / "untracked.txt", "hello untracked\n")
+    if symOk:
+      remove_worktree_entry(dir / "link_entry")
+      writeFile(dir / "link_entry", "g0/f0.txt") # same length (9), mode 120000 -> 100644
+
+    # Delete blob for g0/f4.txt to verify parallel missing-blob self-heal
+    let healOid = hash_contents_for_OID("seed 0-4\n")
+    let healBlob = repoDir / "objects" / healOid[0 .. 1] / healOid[2 .. ^1]
+    removeFile(healBlob)
+    check not fileExists(healBlob)
+
+    # Force same-tick racy same-length edit on g3/f5.txt
+    let racyPath = dir / "g3" / "f5.txt"
+    let scBefore = load_statcache_sorted(repoDir)
+    writeFile(racyPath, "XXXX 3-5\n")
+    let racySt = lstat_entry(racyPath)
+    var racyCache = scBefore
+    racyCache.writtenSec = racySt.mtimeSec
+    racyCache.writtenNsec = racySt.mtimeNsec
+    let racyIdx = find_statcache_entry(racyCache, "./g3/f5.txt")
+    check racyIdx >= 0
+    racyCache.entries[racyIdx].entry = make_statcache_entry(
+      hash_contents_for_OID("seed 3-5\n"), modeRegular, racySt)
+    write_file_atomic(statcache_path(repoDir), encode_sorted_statcache_bin(racyCache))
+    setLastModificationTime(statcache_path(repoDir), initTime(racySt.mtimeSec, racySt.mtimeNsec))
+
+    # Direct multi-worker parallel_scan_tracked (4 threads) verification
+    let scLoaded = load_statcache_sorted(repoDir)
+    var trackSlots = newSeq[TrackedScanSlot](ht.entries.len)
+    for i, e in ht.entries:
+      let sci = find_statcache_entry(scLoaded, e.path)
+      trackSlots[i] = TrackedScanSlot(
+        pathPtr: ht.entries[i].path.cstring, pathLen: int32(ht.entries[i].path.len),
+        dirIdx: -1'i32, hasTargetRaw: true, targetModeByte: e.modeByte, targetOidRaw: e.oidRaw,
+        hasStat: sci >= 0, scEntry: (if sci >= 0: scLoaded.entries[sci].entry else: StatCacheEntry()),
+        outcome: scanNeedHash)
+    parallel_scan_tracked(trackSlots, dir, useJoinRoot = true,
+      scLoaded.writtenSec, scLoaded.writtenNsec, maxWorkers = 4)
+    check trackSlots[find_headtree_entry(ht, "./g0/f0.txt")].outcome == scanClean
+    check trackSlots[find_headtree_entry(ht, "./g0/f1.txt")].outcome == scanNeedHash
+    check trackSlots[find_headtree_entry(ht, "./g2/f3.txt")].outcome == scanMissing
+    check trackSlots[find_headtree_entry(ht, "./g3/f5.txt")].outcome == scanNeedHash
+    if symOk:
+      check trackSlots[find_headtree_entry(ht, "./link_entry")].outcome == scanNeedHash
+
+    # Direct multi-worker parallel_precheck_add (4 threads) verification
+    var walkItems: seq[WalkEntry] = @[]
+    for e in ht.entries:
+      if e.path == "./g2/f3.txt": continue
+      walkItems.add(WalkEntry(key: e.path, native: worktree_file(dir, e.path), mode: ""))
+    var addSlots = newSeq[AddScanSlot](walkItems.len)
+    for i, item in walkItems:
+      let hi = find_headtree_entry(ht, item.key)
+      let sci = find_statcache_entry(scLoaded, item.key)
+      addSlots[i] = AddScanSlot(
+        nativePtr: walkItems[i].native.cstring, nativeLen: int32(walkItems[i].native.len),
+        hasStat: sci >= 0, scEntry: (if sci >= 0: scLoaded.entries[sci].entry else: StatCacheEntry()),
+        hasHeadEntry: hi >= 0, headModeByte: ht.entries[hi].modeByte, headOidRaw: ht.entries[hi].oidRaw,
+        inIndexOrConflict: (item.key == "./g0/f2.txt"))
+    parallel_precheck_add(addSlots, repoDir / "objects",
+      scLoaded.writtenSec, scLoaded.writtenNsec, maxWorkers = 4)
+    for i, item in walkItems:
+      if item.key == "./g0/f0.txt": check addSlots[i].outcome == addCleanSkip
+      elif item.key == "./g0/f2.txt": check addSlots[i].outcome == addStatHit
+      elif item.key == "./g0/f4.txt": check addSlots[i].outcome == addCold # missing blob
+      elif item.key == "./g0/f1.txt": check addSlots[i].outcome == addCold
+      elif item.key == "./g3/f5.txt": check addSlots[i].outcome == addCold # racy mtime
+
+    # End-to-end CLI parity: status, diff, and add . (delta-only index + blob self-heal)
+    let stRes = go(dir, "status")
+    check stRes.exitCode == 0
+    check "modified: ./g0/f1.txt" in stRes.output
+    check "modified: ./g1/f2.txt" in stRes.output
+    check "modified: ./g3/f5.txt" in stRes.output
+    check "deleted: ./g2/f3.txt" in stRes.output
+    check "./untracked.txt" in stRes.output
+    if symOk: check "modified: ./link_entry" in stRes.output
+
+    let dfRes = go(dir, "diff")
+    check dfRes.exitCode == 0
+    check "+modified body 1" in dfRes.output
+    check "+XXXX 3-5" in dfRes.output
+    if symOk:
+      check "old mode 120000" in dfRes.output
+      check "new mode 100644" in dfRes.output
+
+    check go(dir, "add", ".").exitCode == 0
+    check fileExists(healBlob)
+    check get_object(healOid, repoDir) == "seed 0-4\n"
+    let idx = return_index_as_table(repoDir)
+    let expectedDirty = (if symOk: 6 else: 5) # 2 mods + 1 racy + 1 del + 1 untracked (+ 1 mode flip)
+    check idx.len == expectedDirty
+    check not idx.hasKey("./g0/f0.txt")
+    check not idx.hasKey("./g0/f4.txt")
+
+    # POSIX chmod 000 on clean stat-cached vs dirty tracked file
+    when defined(posix):
+      if getEnv("USER") != "root":
+        let cleanLocked = dir / "g0" / "f0.txt"
+        let dirtyLocked = dir / "g0" / "f5.txt"
+        writeFile(dirtyLocked, "dirty before chmod\n")
+        setFilePermissions(cleanLocked, {})
+        setFilePermissions(dirtyLocked, {})
+        defer:
+          if fileExists(cleanLocked): setFilePermissions(cleanLocked, {fpUserRead, fpUserWrite})
+          if fileExists(dirtyLocked): setFilePermissions(dirtyLocked, {fpUserRead, fpUserWrite})
+        var readable = true
+        try: discard readFile(dirtyLocked)
+        except CatchableError: readable = false
+        if not readable:
+          let stBad = go(dir, "status")
+          check stBad.exitCode != 0
+          check "cannot read ./g0/f5.txt" in stBad.output
+          check "cannot read ./g0/f0.txt" notin stBad.output
+          let addBad = go(dir, "add", ".")
+          check addBad.exitCode != 0
+          check "cannot read" in addBad.output
+          check "g0/f0.txt" notin addBad.output
+

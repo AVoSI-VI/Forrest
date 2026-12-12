@@ -1,13 +1,15 @@
-when compileOption("threads"):
-    import std/[atomics, cpuinfo, typedthreads, typetraits]
+import std/tables
 
-import data
+when compileOption("threads"):
+    import std/[atomics, typedthreads, typetraits]
+
+import data, worktree_scan
 import ../lib/[filehasher, repopath, statcache]
 import ../TYPEDEFS/indexObj
 
+export MaxStageWorkers, effective_worker_count
+
 const
-    MaxStageWorkers* = 16
-    ParallelMinTasks = 5
     WorkerErrMax = 256
 
 type
@@ -19,18 +21,6 @@ type
         mode*: string
         error*: string
         fromCache*: bool
-
-proc effective_worker_count*(coldCount: int, maxWorkers: int = 0): int =
-    when compileOption("threads"):
-        if coldCount < ParallelMinTasks:
-            return 1
-        let cap = if maxWorkers > 0: min(maxWorkers, MaxStageWorkers)
-                  else: clamp(countProcessors(), 1, MaxStageWorkers)
-        min(max(1, cap), coldCount)
-    else:
-        discard coldCount
-        discard maxWorkers
-        1
 
 proc process_cold_task_seq(task: var StageTask, batch: var ObjectWriteBatch) =
     let target = openable_path(task.native)
@@ -134,6 +124,58 @@ when compileOption("threads"):
                     arg.workerId,
                     localSeq)
 
+proc hash_cold_worktree_entries*(tasks: var seq[StageTask], coldIndices: seq[int],
+        batch: var ObjectWriteBatch, maxWorkers: int = 0) =
+    let coldCount = coldIndices.len
+    if coldCount == 0:
+        return
+    let workers = effective_worker_count(coldCount, maxWorkers)
+    when compileOption("threads"):
+        if workers > 1:
+            ensure_all_object_shards(batch)
+            var slots = newSeq[WorkerSlot](coldCount)
+            for pos, taskIdx in coldIndices:
+                slots[pos].native = tasks[taskIdx].native.cstring
+            var nextIdx: Atomic[int]
+            nextIdx.store(0)
+            let chunkSize = clamp(coldCount div (workers * 4), 1, 32)
+            let slotsPtr = cast[ptr UncheckedArray[WorkerSlot]](addr slots[0])
+            let objDirCstr = batch.objectsDir.cstring
+            var threads = newSeq[Thread[StageWorkerArg]](workers)
+            for w in 0 ..< workers:
+                createThread(threads[w], stage_worker_proc, StageWorkerArg(
+                    slots: slotsPtr, coldCount: coldCount, nextIdx: addr nextIdx,
+                    chunkSize: chunkSize, objectsDir: objDirCstr,
+                    compressOn: batch.compressOn, pid: batch.pid, workerId: w + 1))
+            joinThreads(threads)
+            for pos, taskIdx in coldIndices:
+                if slots[pos].errLen > 0'u16:
+                    tasks[taskIdx].error = from_fixed(slots[pos].errBuf, int(slots[pos].errLen))
+                elif slots[pos].oidLen > 0'u8:
+                    tasks[taskIdx].oid = from_fixed(slots[pos].oidBuf, int(slots[pos].oidLen))
+                    tasks[taskIdx].mode = if slots[pos].isSymlink: modeSymlink else: modeRegular
+            return
+    for idx in coldIndices:
+        process_cold_task_seq(tasks[idx], batch)
+
+proc hash_cold_items*(items: seq[WalkEntry], scanSlots: seq[AddScanSlot],
+        coldIndices: seq[int], batch: var ObjectWriteBatch,
+        maxWorkers: int = 0): seq[StageTask] =
+    ## Allocates and hashes only the `coldIndices` subset, avoiding per-file
+    ## `StageTask` / hex-string allocations for clean pre-filtered worktree entries.
+    let n = coldIndices.len
+    if n == 0:
+        return @[]
+    result = newSeq[StageTask](n)
+    var localIdx = newSeq[int](n)
+    for pos, itemIdx in coldIndices:
+        result[pos] = StageTask(
+            key: items[itemIdx].key,
+            native: items[itemIdx].native,
+            st: scanSlots[itemIdx].st)
+        localIdx[pos] = pos
+    hash_cold_worktree_entries(result, localIdx, batch, maxWorkers)
+
 proc hash_worktree_batch*(items: seq[WalkEntry], cache: var StatCache,
         batch: var ObjectWriteBatch, maxWorkers: int = 0): seq[StageTask] =
     ## Resolves a batch of worktree entries, skipping disk reads on non-racy
@@ -142,60 +184,26 @@ proc hash_worktree_batch*(items: seq[WalkEntry], cache: var StatCache,
     result = newSeq[StageTask](items.len)
     if items.len == 0:
         return
+    var scanSlots = newSeq[AddScanSlot](items.len)
+    for i, item in items:
+        let hasSt = cache.entries.hasKey(item.key)
+        scanSlots[i] = AddScanSlot(
+            nativePtr: items[i].native.cstring,
+            nativeLen: int32(items[i].native.len),
+            hasStat: hasSt,
+            scEntry: (if hasSt: cache.entries[item.key] else: StatCacheEntry()))
+    parallel_precheck_add(scanSlots, batch.objectsDir, cache.writtenSec,
+        cache.writtenNsec, maxWorkers)
     var coldIndices = newSeqOfCap[int](items.len)
     for i, item in items:
-        let st = lstat_entry(item.native)
-        result[i] = StageTask(key: item.key, native: item.native, st: st)
-        let hit = stat_matches(cache, item.key, st)
-        if hit.hit and batch_has_object(batch.objectsDir, hit.oid):
-            result[i].oid = hit.oid
-            result[i].mode = hit.mode
+        result[i] = StageTask(key: item.key, native: item.native, st: scanSlots[i].st)
+        if scanSlots[i].outcome == addStatHit:
+            result[i].oid = entry_oid_hex(scanSlots[i].scEntry)
+            result[i].mode = entry_mode(scanSlots[i].scEntry)
             result[i].fromCache = true
         else:
             coldIndices.add(i)
-
-    let coldCount = coldIndices.len
-    if coldCount == 0:
-        return
-
-    let workers = effective_worker_count(coldCount, maxWorkers)
-    when compileOption("threads"):
-        if workers > 1:
-            ensure_all_object_shards(batch)
-            var slots = newSeq[WorkerSlot](coldCount)
-            for pos, taskIdx in coldIndices:
-                slots[pos].native = result[taskIdx].native.cstring
-            var nextIdx: Atomic[int]
-            nextIdx.store(0)
-            let chunkSize = clamp(coldCount div (workers * 4), 1, 32)
-            let slotsPtr = cast[ptr UncheckedArray[WorkerSlot]](addr slots[0])
-            let objDirCstr = batch.objectsDir.cstring
-            var threads = newSeq[Thread[StageWorkerArg]](workers)
-            for w in 0 ..< workers:
-                let arg = StageWorkerArg(
-                    slots: slotsPtr,
-                    coldCount: coldCount,
-                    nextIdx: addr nextIdx,
-                    chunkSize: chunkSize,
-                    objectsDir: objDirCstr,
-                    compressOn: batch.compressOn,
-                    pid: batch.pid,
-                    workerId: w + 1)
-                createThread(threads[w], stage_worker_proc, arg)
-            joinThreads(threads)
-            for pos, taskIdx in coldIndices:
-                if slots[pos].errLen > 0'u16:
-                    result[taskIdx].error = from_fixed(slots[pos].errBuf, int(slots[pos].errLen))
-                elif slots[pos].oidLen > 0'u8:
-                    result[taskIdx].oid = from_fixed(slots[pos].oidBuf, int(slots[pos].oidLen))
-                    result[taskIdx].mode = if slots[pos].isSymlink: modeSymlink else: modeRegular
-        else:
-            for idx in coldIndices:
-                process_cold_task_seq(result[idx], batch)
-    else:
-        for idx in coldIndices:
-            process_cold_task_seq(result[idx], batch)
-
+    hash_cold_worktree_entries(result, coldIndices, batch, maxWorkers)
     for idx in coldIndices:
         if result[idx].error.len == 0 and result[idx].oid.len > 0:
             record_stat_from(cache, result[idx].key, result[idx].st,

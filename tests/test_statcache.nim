@@ -4,7 +4,8 @@ import jsony
 
 import helpers
 import ../TYPEDEFS/indexObj
-import ../lib/[clearing, filehasher, indexcodec, repopath, serializeinteractions, statcache]
+import ../cli/[data, worktree_scan]
+import ../lib/[clearing, filehasher, headcache, indexcodec, repopath, serializeinteractions, statcache]
 
 proc go(dir: string, cmd: varargs[string]): RunResult =
   run(cliBin(), dir, cmd)
@@ -355,3 +356,129 @@ suite "binary index, stat cache, and pruned worktree walk":
     check cAfterReset.entries.hasKey("./a.txt")
     check not cAfterReset.entries.hasKey("./b.txt")
     check "modified:" notin go(dir, "status").output
+
+  test "SortedStatCache unsorted recovery, delta merge, and symlink-ancestor memoization":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    let oA = hash_contents_for_OID("a\n")
+    let oZ1 = hash_contents_for_OID("z1\n")
+    let oZ2 = hash_contents_for_OID("z2\n")
+    let oM = hash_contents_for_OID("m\n")
+    let stA = EntryStat(ok: true, size: 2, mtimeSec: 100, mtimeNsec: 1, ino: 1, dev: 1)
+    let stZ1 = EntryStat(ok: true, size: 3, mtimeSec: 101, mtimeNsec: 2, ino: 2, dev: 1)
+    let stZ2 = EntryStat(ok: true, size: 4, mtimeSec: 102, mtimeNsec: 3, ino: 2, dev: 1)
+    let stM = EntryStat(ok: true, size: 5, mtimeSec: 103, mtimeNsec: 4, ino: 3, dev: 1)
+    # Encode unsorted + duplicate-key FRSC stream directly
+    var raw = SortedStatCache(writtenSec: 200, writtenNsec: 0, entries: @[
+      SortedStatEntry(path: "./z.txt", entry: make_statcache_entry(oZ1, modeRegular, stZ1)),
+      SortedStatEntry(path: "./a.txt", entry: make_statcache_entry(oA, modeRegular, stA)),
+      SortedStatEntry(path: "./z.txt", entry: make_statcache_entry(oZ2, modeRegular, stZ2))])
+    let decoded = decode_statcache_sorted(encode_sorted_statcache_bin(raw))
+    check decoded.entries.len == 2
+    check decoded.entries[0].path == "./a.txt"
+    check decoded.entries[1].path == "./z.txt"
+    check decoded.entries[1].entry.size == 4
+    check find_statcache_entry(decoded, "./a.txt") == 0
+    check find_statcache_entry(decoded, "./z.txt") == 1
+    check find_statcache_entry(decoded, "./missing.txt") == -1
+    let merged = apply_statcache_deltas(decoded, @[
+      StatCacheDelta(path: "./a.txt", present: false),
+      StatCacheDelta(path: "./m.txt", present: true, entry: make_statcache_entry(oM, modeRegular, stM))])
+    check merged.entries.len == 2
+    check merged.entries[0].path == "./m.txt"
+    check merged.entries[1].path == "./z.txt"
+
+    createDir(dir / "realdir" / "nested")
+    writeFile(dir / "realdir" / "nested" / "a.txt", "a\n")
+    writeFile(dir / "realdir" / "nested" / "b.txt", "b\n")
+    var symlinksOk = false
+    when defined(posix):
+      symlinksOk = true
+    else:
+      try:
+        create_symlink_entry("realdir", dir / "probe_lnk")
+        symlinksOk = symlinkExists(dir / "probe_lnk")
+        remove_worktree_entry(dir / "probe_lnk")
+      except CatchableError:
+        symlinksOk = false
+    if symlinksOk:
+      create_symlink_entry("realdir", dir / "linkdir")
+      var memo = init_symlink_ancestor_memo(dir)
+      check not memo.is_blocked("./top.txt")
+      check not memo.is_blocked("./realdir/nested/a.txt")
+      check not memo.is_blocked("./realdir/nested/b.txt")
+      check memo.is_blocked("./linkdir/nested/a.txt")
+      check memo.is_blocked("./linkdir/nested/b.txt")
+      var anc = init_dir_ancestry()
+      let d1 = anc.intern_parent("./realdir/nested/a.txt")
+      let d2 = anc.intern_parent("./realdir/nested/b.txt")
+      let d3 = anc.intern_parent("./linkdir/nested/a.txt")
+      check d1 == d2
+      let blocked = resolve_blocked_dirs(anc, dir)
+      check not blocked[d1]
+      check blocked[d3]
+
+  test "streaming unscoped diff and diff --from handle overlay, symlink-ancestor, and headtree":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repoDir = dir / ".Forrest"
+
+    createDir(dir / "sub" / "deep")
+    writeFile(dir / "keep.txt", "v1\n")
+    writeFile(dir / "delme.txt", "gone soon\n")
+    writeFile(dir / "sub" / "deep" / "x.txt", "deep v1\n")
+    check go(dir, "add", ".").exitCode == 0
+    let c1 = go(dir, "commit", "-m", "c1").output.strip()
+
+    writeFile(dir / "keep.txt", "v2\n")
+    check go(dir, "add", "keep.txt").exitCode == 0
+    let c2 = go(dir, "commit", "-m", "c2").output.strip()
+    let c2Tree = load_commit_obj(c2, repoDir).treeOid
+    check headtree_header_matches(repoDir, c2Tree)
+
+    # Stage delete of delme.txt, stage new extra.txt, stage edit of keep.txt then edit again
+    removeFile(dir / "delme.txt")
+    check go(dir, "add", "delme.txt").exitCode == 0
+    writeFile(dir / "extra.txt", "brand new\n")
+    check go(dir, "add", "extra.txt").exitCode == 0
+    writeFile(dir / "keep.txt", "v3 staged\n")
+    check go(dir, "add", "keep.txt").exitCode == 0
+    writeFile(dir / "keep.txt", "v4 worktree\n")
+
+    # Unscoped diff overlays index (omits staged delme.txt, diffs keep.txt vs v3 staged)
+    let dfWork = go(dir, "diff")
+    check dfWork.exitCode == 0
+    check "delme.txt" notin dfWork.output
+    check "-v3 staged" in dfWork.output
+    check "+v4 worktree" in dfWork.output
+
+    # Unscoped diff --from=HEAD uses HEAD (includes deleted delme.txt, extra.txt, keep.txt vs v2)
+    let dfHead = go(dir, "diff", "--from=HEAD")
+    check dfHead.exitCode == 0
+    check "delme.txt" in dfHead.output
+    check "extra.txt" in dfHead.output
+    check "-v2" in dfHead.output
+    check "+v4 worktree" in dfHead.output
+
+    # diff --from=c1 must NOT clobber headtree.bin (still keyed by HEAD c2Tree)
+    let dfC1 = go(dir, "diff", "--from=" & c1)
+    check dfC1.exitCode == 0
+    check "-v1" in dfC1.output
+    check headtree_header_matches(repoDir, c2Tree)
+
+    # Symlink-ancestor replacement blocks worktree side in both diff and diff --from=HEAD
+    when defined(posix):
+      createDir(dir / "other" / "deep")
+      writeFile(dir / "other" / "deep" / "x.txt", "deep v1\n")
+      remove_dir_safe(dir / "sub")
+      create_symlink_entry("other", dir / "sub")
+      let dfBlocked = go(dir, "diff")
+      check dfBlocked.exitCode == 0
+      check "deleted file" in dfBlocked.output
+      check "+++ /dev/null" in dfBlocked.output
+      check "-deep v1" in dfBlocked.output
+      let dfBlockedHead = go(dir, "diff", "--from=HEAD")
+      check dfBlockedHead.exitCode == 0
+      check "-deep v1" in dfBlockedHead.output
+
