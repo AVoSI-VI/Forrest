@@ -5,8 +5,8 @@ when defined(posix):
 
 import jsony
 
-import data, configcmd, stage_parallel
-import ../lib/[clearing, repopath, serializeinteractions, statcache]
+import data, configcmd, stage_parallel, treediff
+import ../lib/[clearing, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[indexObj, commitObj]
 
 type
@@ -45,20 +45,14 @@ proc stage_add*(repo: string, index: var Table[string, IndexEntry], key: string)
 proc stage_delete*(index: var Table[string, IndexEntry], key: string) =
     index[key] = IndexEntry(action: actionDelete, oid: "", mode: "")
 
-proc latest_oid(history: seq[string]): string =
-    if history.len == 0:
-        return ""
-    history[^1]
-
-proc head_baseline*(repo: string): Table[string, BaselineEntry] =
+proc head_baseline*(repo: string, filters: seq[string] = @[]): Table[string, BaselineEntry] =
     result = initTable[string, BaselineEntry]()
     let headOid = current_commit_oid(repo)
     if headOid.len > 0:
         try:
             let c = data.load_commit_obj(headOid, repo)
-            for path, history in c.commitContent.pairs:
-                if history.len > 0:
-                    result[path] = (history[^1], commit_mode_of(c, path))
+            for leaf in walk_commit_entries(repo, c, filters):
+                result[leaf.path] = (leaf.oid, leaf.mode)
             return
         except CatchableError:
             discard
@@ -67,11 +61,13 @@ proc head_baseline*(repo: string): Table[string, BaselineEntry] =
     for path, history in objectMap.pairs:
         if path in deleted or history.len == 0:
             continue
+        if filters.len > 0 and not filter_matches(filters, path):
+            continue
         result[path] = (history[^1], modeRegular)
 
-proc head_baseline_tips*(repo: string): Table[string, string] =
+proc head_baseline_tips*(repo: string, filters: seq[string] = @[]): Table[string, string] =
     result = initTable[string, string]()
-    for path, entry in head_baseline(repo).pairs:
+    for path, entry in head_baseline(repo, filters).pairs:
         result[path] = entry.oid
 
 proc tracked_keys_for_clearing(baseline: Table[string, BaselineEntry],
@@ -165,6 +161,17 @@ proc collect_add_one(repo, root: string, matcher: ClearingMatcher,
         return false
     true
 
+proc baseline_filters_for_add(root: string, paths: seq[string]): seq[string] =
+    ## Uses O(depth) scoped tree lookups when adding specific files/subtrees instead of `.`.
+    result = @[]
+    for raw in paths:
+        let classed = classify_repo_path(raw, root)
+        if classed.kind != pathOk:
+            continue
+        if classed.key == ".":
+            return @[]
+        result.add(classed.key)
+
 proc add_paths*(paths: seq[string]) =
     ## stages files, symlinks, or directories for the next commit
     ##
@@ -175,10 +182,11 @@ proc add_paths*(paths: seq[string]) =
     if paths.len == 0:
         echo "requires a path"
         quit(QuitFailure)
-    var index = return_index_as_table(repo)
-    let baseline = head_baseline(repo)
-    let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
     let root = worktree_root(repo)
+    var index = return_index_as_table(repo)
+    let filters = baseline_filters_for_add(root, paths)
+    let baseline = head_baseline(repo, filters)
+    let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
     var cache = load_statcache(repo)
     var batch = init_object_write_batch(repo)
     var pending: seq[WalkEntry] = @[]
@@ -352,104 +360,119 @@ proc show_status*() =
 proc rfc3339_utc_now*(): string =
     now().utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'")
 
-proc copy_snapshot(source: Table[string, seq[string]]): Table[string, seq[string]] =
-    result = initTable[string, seq[string]]()
-    for path, history in source.pairs:
-        result[path] = history
-
-proc copy_modes(source: Table[string, string], snapshot: Table[string, seq[string]]): Table[string, string] =
-    result = initTable[string, string]()
-    for path, mode in source.pairs:
-        if snapshot.hasKey(path) and is_symlink_mode(mode):
-            result[path] = modeSymlink
+proc snapshot_to_tree(repo: string, batch: var TreeWriteBatch,
+        snap: Table[string, seq[string]], modes: Table[string, string]): tuple[oid, error: string] =
+    if snap.len == 0:
+        return ("", "")
+    var idx = initTable[string, IndexEntry](max(16, snap.len))
+    for path, hist in snap.pairs:
+        if hist.len > 0:
+            idx[path] = IndexEntry(action: actionAdd, oid: hist[^1], mode: mode_of(modes, path))
+    apply_index_to_tree(repo, batch, "", idx)
 
 proc commit_staged*(message: string, parents: seq[string],
-        baseSnapshot: Table[string, seq[string]], repoDir: string = "",
+        baseSnapshot: Table[string, seq[string]] = initTable[string, seq[string]](),
+        repoDir: string = "",
         allowEmpty: bool = false,
         useDiffBase: bool = false,
         diffBaseSnapshot: Table[string, seq[string]] = initTable[string, seq[string]](),
         authorName: string = "",
         authorEmail: string = "",
         baseModes: Table[string, string] = initTable[string, string](),
-        diffBaseModes: Table[string, string] = initTable[string, string]()): string =
+        diffBaseModes: Table[string, string] = initTable[string, string](),
+        baseTreeOid: string = "",
+        diffBaseTreeOid: string = ""): string =
     let repo = resolve_repo_dir(repoDir)
     let index = return_index_as_table(repo)
     if index.len == 0 and parents.len < 2 and not allowEmpty:
         return "nothing to commit"
-    var objectMap = return_forrest_as_table(repo)
-    var snapshot = copy_snapshot(baseSnapshot)
-    var modes = copy_modes(baseModes, snapshot)
-    var changes: Table[string, seq[string]] = initTable[string, seq[string]]()
+
+    var batch = init_tree_write_batch(repo, compression_enabled(repo))
+    var effectiveBaseTree = baseTreeOid
+    if effectiveBaseTree.len == 0:
+        if baseSnapshot.len > 0:
+            let built = snapshot_to_tree(repo, batch, baseSnapshot, baseModes)
+            if built.error.len > 0:
+                return built.error
+            effectiveBaseTree = built.oid
+        elif (not useDiffBase) and parents.len > 0 and parents[0].len > 0 and data.has_commit(parents[0], repo):
+            let pCommit = data.load_commit_obj(parents[0], repo)
+            if pCommit.treeOid.len > 0:
+                effectiveBaseTree = pCommit.treeOid
+            elif pCommit.commitContent.len > 0:
+                let built = build_tree_from_v1_commit(repo, batch, pCommit)
+                if built.error.len > 0:
+                    return built.error
+                effectiveBaseTree = built.oid
+
+    let nextTree = apply_index_to_tree(repo, batch, effectiveBaseTree, index)
+    if nextTree.error.len > 0:
+        return nextTree.error
+
+    var changes = initTable[string, seq[string]]()
+    var changedCount = 0
+    var addedPaths: seq[string] = @[]
+    var deletedPaths: seq[string] = @[]
 
     for path, entry in index.pairs:
+        let prev = if effectiveBaseTree.len > 0: lookup_tree_entry(repo, effectiveBaseTree, path)
+                   else: (false, "", "")
         if entry.action == actionDelete:
-            if snapshot.hasKey(path):
-                snapshot.del(path)
-                changes[path] = @[]
-            if modes.hasKey(path):
-                modes.del(path)
+            if prev.found:
+                deletedPaths.add(path)
+                inc changedCount
+                if changedCount <= MaxInlineCommitChanges:
+                    changes[path] = @[]
+                preserve_deleted_history(repo, path, prev.oid, prev.mode)
+            elif parents.len >= 2:
+                deletedPaths.add(path)
+                inc changedCount
+                if changedCount <= MaxInlineCommitChanges:
+                    changes[path] = @[]
         elif entry.action == actionAdd:
-            let entryMode = normalize_mode(entry.mode)
-            let prevMode = mode_of(modes, path)
-            var history = if snapshot.hasKey(path): snapshot[path] else: @[]
-            let wasAbsent = not snapshot.hasKey(path)
-            let modeChanged = (not wasAbsent) and (prevMode != entryMode)
-            if wasAbsent and objectMap.hasKey(path) and objectMap[path].len > 0:
-                history = objectMap[path]
-            if history.len == 0 or history[^1] != entry.oid:
-                history.add(entry.oid)
-                snapshot[path] = history
-                changes[path] = @[entry.oid]
-            elif wasAbsent or modeChanged:
-                snapshot[path] = history
-                changes[path] = @[entry.oid]
-            if is_symlink_mode(entryMode):
-                modes[path] = modeSymlink
-            elif modes.hasKey(path):
-                modes.del(path)
-            if not objectMap.hasKey(path):
-                objectMap[path] = @[entry.oid]
-            elif objectMap[path].len == 0 or objectMap[path][^1] != entry.oid:
-                objectMap[path].add(entry.oid)
+            let m = normalize_mode(entry.mode)
+            let isDiff = (not prev.found) or prev.oid != entry.oid or prev.mode != m
+            if isDiff or parents.len >= 2:
+                addedPaths.add(path)
+                inc changedCount
+                if changedCount <= MaxInlineCommitChanges:
+                    changes[path] = @[entry.oid]
+            if isDiff:
+                append_path_history(repo, path, entry.oid, m, prev.oid, prev.mode)
 
     if useDiffBase:
+        var effectiveDiffBase = diffBaseTreeOid
+        if effectiveDiffBase.len == 0 and diffBaseSnapshot.len > 0:
+            let built = snapshot_to_tree(repo, batch, diffBaseSnapshot, diffBaseModes)
+            if built.error.len > 0:
+                return built.error
+            effectiveDiffBase = built.oid
+        let diffs = diff_trees(repo, effectiveDiffBase, nextTree.oid)
+        changedCount = diffs.len
         changes = initTable[string, seq[string]]()
-        for path, history in snapshot.pairs:
-            let curTip = latest_oid(history)
-            let baseTip = if diffBaseSnapshot.hasKey(path): latest_oid(diffBaseSnapshot[path]) else: ""
-            let curMode = mode_of(modes, path)
-            let baseMode = if diffBaseSnapshot.hasKey(path): mode_of(diffBaseModes, path) else: ""
-            if curTip != baseTip or curMode != baseMode:
-                changes[path] = @[curTip]
-        for path in diffBaseSnapshot.keys():
-            if not snapshot.hasKey(path):
-                changes[path] = @[]
-    elif parents.len >= 2:
-        for path, entry in index.pairs:
-            if path in changes:
-                continue
-            if entry.action == actionDelete:
-                changes[path] = @[]
-            elif entry.action == actionAdd:
-                changes[path] = @[entry.oid]
-    if changes.len == 0 and parents.len < 2 and not allowEmpty:
+        if changedCount <= MaxInlineCommitChanges:
+            for d in diffs:
+                if not d.newPresent:
+                    changes[d.path] = @[]
+                else:
+                    changes[d.path] = @[d.newOid]
+
+    if changedCount > MaxInlineCommitChanges:
+        changes.clear()
+    if changedCount == 0 and parents.len < 2 and not allowEmpty:
         return "nothing to commit"
 
-    var deleted: seq[string] = @[]
-    for path in objectMap.keys():
-        if path notin snapshot:
-            deleted.add(path)
-
-    serialize_and_write_forrest(objectMap, repo)
-    serialize_and_write_deleted(deleted, repo)
+    update_deleted_incremental(repo, addedPaths, deletedPaths)
     let commitRecord = COMMIT(
         commitMessage: message,
         authorName: if authorName.len > 0: authorName else: author_name(repo),
         authorEmail: if authorEmail.len > 0: authorEmail else: author_email(repo),
         timestamp: rfc3339_utc_now(),
-        commitContent: snapshot,
+        treeOid: nextTree.oid,
+        changedCount: changedCount,
+        commitContent: initTable[string, seq[string]](),
         changes: changes,
-        modes: modes,
+        modes: initTable[string, string](),
         parents: parents)
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
     update_head_oid(oid, repo)

@@ -4,7 +4,7 @@ import jsony
 
 import helpers
 import ../cli/data
-import ../lib/[filehasher, repopath, serializeinteractions]
+import ../lib/[filehasher, repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 buildBinaries()
@@ -136,14 +136,18 @@ if canCreateSymlinks():
 
       let repo = dir / ".Forrest"
       let cObj = load_commit_obj(oid1, repo)
-      check cObj.modes.getOrDefault("./AGENTS.md") == modeSymlink
-      check cObj.modes.getOrDefault("./dangling") == modeSymlink
-      check cObj.modes.getOrDefault("./scripts/dtc/include-prefixes/arm") == modeSymlink
-      check not cObj.modes.hasKey("./README")
-      check cObj.commitContent["./AGENTS.md"][^1] == hash_contents_for_OID("README")
-      check cObj.commitContent["./dangling"][^1] == hash_contents_for_OID("does/not/exist")
-      check cObj.commitContent["./scripts/dtc/include-prefixes/arm"][^1] ==
-        hash_contents_for_OID("../../../arch/arm/boot/dts")
+      check cObj.treeOid.len == 64
+      let eAgents = lookup_commit_entry(repo, cObj, "./AGENTS.md")
+      let eDangling = lookup_commit_entry(repo, cObj, "./dangling")
+      let eArm = lookup_commit_entry(repo, cObj, "./scripts/dtc/include-prefixes/arm")
+      let eReadme = lookup_commit_entry(repo, cObj, "./README")
+      check eAgents.found and eAgents.mode == modeSymlink
+      check eDangling.found and eDangling.mode == modeSymlink
+      check eArm.found and eArm.mode == modeSymlink
+      check eReadme.found and eReadme.mode == modeRegular
+      check eAgents.oid == hash_contents_for_OID("README")
+      check eDangling.oid == hash_contents_for_OID("does/not/exist")
+      check eArm.oid == hash_contents_for_OID("../../../arch/arm/boot/dts")
 
       let showRes = go(dir, "show", "--oid=" & oid1)
       check showRes.exitCode == 0
@@ -255,7 +259,8 @@ if canCreateSymlinks():
       check read_symlink_target(dir / "merged-link") == "targetdir/keep.txt"
       let mCommitOid = go(dir, "commit", "-m", "finish merge").output.strip()
       check isOid(mCommitOid)
-      check load_commit_obj(mCommitOid, dir / ".Forrest").modes.getOrDefault("./merged-link") == modeSymlink
+      check lookup_commit_entry(dir / ".Forrest",
+        load_commit_obj(mCommitOid, dir / ".Forrest"), "./merged-link").mode == modeSymlink
 
     test "clean -fd unlinks directory symlinks without touching target contents":
       let dir = makeSandbox()

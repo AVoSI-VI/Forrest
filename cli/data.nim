@@ -1,4 +1,4 @@
-import std/[atomics, os, strutils, tables]
+import std/[os, strutils, tables]
 
 import jsony
 
@@ -6,8 +6,7 @@ import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
 import ../TYPEDEFS/[commitObj, indexObj]
 import configcmd
 
-const
-    ShardHexDigits = "0123456789abcdef"
+export oid_shard_byte, shard_hex_name, write_object_atomic
 
 type
     ObjectWriteBatch* = object
@@ -19,70 +18,14 @@ type
         pid*: int
         seqNo*: int
 
-var atomicTmpSeq: Atomic[int]
-
-proc next_tmp_seq(): int {.inline, gcsafe.} =
-    atomicTmpSeq.fetchAdd(1)
-
-proc hex_nibble_byte(ch: char): int {.inline, gcsafe.} =
-    if ch >= '0' and ch <= '9':
-        return ord(ch) - ord('0')
-    if ch >= 'a' and ch <= 'f':
-        return ord(ch) - ord('a') + 10
-    -1
-
-proc oid_shard_byte*(oid: string): int {.inline, gcsafe.} =
-    if oid.len < 3:
-        return -1
-    let hi = hex_nibble_byte(oid[0])
-    let lo = hex_nibble_byte(oid[1])
-    if hi < 0 or lo < 0:
-        return -1
-    (hi shl 4) or lo
-
-proc shard_hex_name*(b: uint8): string {.inline, gcsafe.} =
-    result = newString(2)
-    result[0] = ShardHexDigits[int(b shr 4)]
-    result[1] = ShardHexDigits[int(b and 0x0f'u8)]
-
 proc object_sharded_path*(objectsDir, oid: string): string {.inline, gcsafe.} =
-    if oid.len >= 3:
-        return objectsDir / oid[0 .. 1] / oid[2 .. ^1]
-    ""
+    kind_sharded_path(objectsDir, oid)
 
 proc object_legacy_path*(objectsDir, oid: string): string {.inline, gcsafe.} =
-    objectsDir / oid
+    kind_legacy_path(objectsDir, oid)
 
 proc batch_has_object*(objectsDir, oid: string): bool {.inline, gcsafe.} =
-    if oid.len == 0:
-        return false
-    if oid.len >= 3 and fileExists(objectsDir / oid[0 .. 1] / oid[2 .. ^1]):
-        return true
-    fileExists(objectsDir / oid)
-
-proc write_object_atomic*(dest, payload: string, pid, workerId, seqNo: int) {.gcsafe.} =
-    ## Writes an immutable content-addressed object via unique temp-and-rename so
-    ## concurrent writers hashing identical blobs never race or corrupt the object.
-    let tmp = dest & ".tmp." & $pid & "." & $workerId & "." & $seqNo
-    try:
-        writeFile(tmp, payload)
-    except CatchableError:
-        if fileExists(tmp):
-            try:
-                removeFile(tmp)
-            except CatchableError:
-                discard
-        raise
-    try:
-        moveFile(tmp, dest)
-    except CatchableError:
-        if fileExists(tmp):
-            try:
-                removeFile(tmp)
-            except CatchableError:
-                discard
-        if not fileExists(dest):
-            raise
+    has_sharded_in(objectsDir, oid)
 
 proc init_object_write_batch*(repoDir: string = ""): ObjectWriteBatch =
     let dir = resolve_repo_dir(repoDir)
@@ -149,29 +92,12 @@ proc initialize_repo*(repoDir: string = "", bare: bool = false, defaultBranch: s
         ensure_staging_files(dir)
     ensure_head_and_main(dir, branch)
 
-proc kind_paths(repoDir, kind, oid: string): tuple[sharded, legacy: string] =
-    result.legacy = repoDir / kind / oid
-    if oid.len >= 3:
-        result.sharded = repoDir / kind / oid[0 .. 1] / oid[2 .. ^1]
-
 proc read_kind(repoDir, kind, oid: string): string =
-    let dir = resolve_repo_dir(repoDir)
-    let paths = kind_paths(dir, kind, oid)
-    if paths.sharded.len > 0 and fileExists(paths.sharded):
-        return decode_object(readFile(paths.sharded))
-    if fileExists(paths.legacy):
-        return decode_object(readFile(paths.legacy))
-    raise newException(IOError, "cannot open: " & oid)
+    read_sharded_kind(resolve_repo_dir(repoDir), kind, oid)
 
 proc write_kind(repoDir, kind, oid, raw: string) =
     let dir = resolve_repo_dir(repoDir)
-    let paths = kind_paths(dir, kind, oid)
-    if (paths.sharded.len > 0 and fileExists(paths.sharded)) or fileExists(paths.legacy):
-        return
-    let dest = if paths.sharded.len > 0: paths.sharded else: paths.legacy
-    createDir(parentDir(dest))
-    write_object_atomic(dest, encode_object(raw, compression_enabled(dir)),
-        getCurrentProcessId(), 0, next_tmp_seq())
+    write_sharded_kind(dir, kind, oid, raw, compression_enabled(dir))
 
 proc openable_path*(raw: string): string =
     if symlinkExists(raw) or fileExists(raw) or dirExists(raw):
@@ -212,18 +138,14 @@ proc hash_object*(filename: string, repoDir: string = ""): string =
         echo res.error
     res.oid
 
-proc has_kind(repoDir, kind, oid: string): bool =
-    if oid.len == 0:
-        return false
-    let dir = resolve_repo_dir(repoDir)
-    let paths = kind_paths(dir, kind, oid)
-    (paths.sharded.len > 0 and fileExists(paths.sharded)) or fileExists(paths.legacy)
-
 proc has_object*(oid: string, repoDir: string = ""): bool =
-    has_kind(repoDir, "objects", oid)
+    has_sharded_kind(resolve_repo_dir(repoDir), "objects", oid)
 
 proc has_commit*(oid: string, repoDir: string = ""): bool =
-    has_kind(repoDir, "commits", oid)
+    has_sharded_kind(resolve_repo_dir(repoDir), "commits", oid)
+
+proc has_tree*(oid: string, repoDir: string = ""): bool =
+    has_sharded_kind(resolve_repo_dir(repoDir), "trees", oid)
 
 proc write_object_raw*(oid, raw: string, repoDir: string = "") =
     write_kind(repoDir, "objects", oid, raw)
@@ -231,8 +153,14 @@ proc write_object_raw*(oid, raw: string, repoDir: string = "") =
 proc write_commit_raw*(oid, raw: string, repoDir: string = "") =
     write_kind(repoDir, "commits", oid, raw)
 
+proc write_tree_raw*(oid, raw: string, repoDir: string = "") =
+    write_kind(repoDir, "trees", oid, raw)
+
 proc get_object*(oid: string, repoDir: string = ""): string =
     read_kind(repoDir, "objects", oid)
+
+proc get_tree_raw*(oid: string, repoDir: string = ""): string =
+    read_kind(repoDir, "trees", oid)
 
 proc write_commit_objects*(data: string, repoDir: string = ""): string =
     result = hash_contents_for_OID(data)
@@ -245,8 +173,8 @@ proc get_commit_objects*(oid: string, repoDir: string = ""): string =
     read_kind(repoDir, "commits", oid)
 
 proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT =
-    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, `modes`, and
-    ## `parents` stay empty so commits written before those fields existed still load.
+    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, `treeOid`,
+    ## `changedCount`, `modes`, and `parents` stay empty/zero so older commits still load.
     let raw = get_commit_objects(oid, repoDir).strip()
     if raw.len == 0:
         raise newException(ValueError, "commit not found: " & oid)
@@ -257,6 +185,8 @@ proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT =
             authorName: "",
             authorEmail: "",
             timestamp: "",
+            treeOid: "",
+            changedCount: 0,
             commitContent: old.commitContent,
             changes: old.changes,
             modes: initTable[string, string](),

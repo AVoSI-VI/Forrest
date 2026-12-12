@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import data, stage_parallel
-import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
+import ../lib/[clearing, filehasher, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc require_repo(): string =
@@ -12,14 +12,16 @@ proc require_repo(): string =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc head_modes(repo: string): Table[string, string] =
-    result = initTable[string, string]()
-    let headOid = current_commit_oid(repo)
-    if headOid.len > 0 and data.has_commit(headOid, repo):
-        try:
-            return data.load_commit_obj(headOid, repo).modes
-        except CatchableError:
-            discard
+proc head_entry_mode(repo, key: string): string =
+    let head = load_head_commit_raw(repo)
+    if head.ok:
+        let found = lookup_commit_entry(repo, head.commit, key)
+        if found.found:
+            return found.mode
+    let sh = read_history_shard(repo, key)
+    if sh.found and sh.shard.modes.len > 0:
+        return normalize_mode(sh.shard.modes[^1])
+    modeRegular
 
 proc validate_tree_materialization*(root: string, keys: seq[string],
         modes: Table[string, string],
@@ -147,6 +149,11 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
     let deleted = toHashSet(return_deleted(repo))
     let index = return_index_as_table(repo)
     var trackedKeys = initHashSet[string](max(16, objectMap.len + index.len))
+    let head = load_head_commit_raw(repo)
+    if head.ok:
+        for leaf in walk_commit_entries(repo, head.commit):
+            if not (index.hasKey(leaf.path) and index[leaf.path].action == actionDelete):
+                trackedKeys.incl(leaf.path)
     for key in objectMap.keys():
         if key in deleted:
             continue
@@ -228,17 +235,43 @@ proc empty_current_directory*(repoDir: string = "") =
 
 proc read_tree*(repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
+    let root = worktree_root(repo)
+    let head = load_head_commit_raw(repo)
+    if head.ok:
+        let leaves = walk_commit_entries(repo, head.commit)
+        if leaves.len == 0:
+            return
+        var keys = newSeqOfCap[string](leaves.len)
+        var modes = initTable[string, string]()
+        for leaf in leaves:
+            keys.add(leaf.path)
+            if is_symlink_mode(leaf.mode):
+                modes[leaf.path] = modeSymlink
+        let checkErr = validate_tree_materialization(root, keys, modes)
+        if checkErr.len > 0:
+            echo checkErr
+            quit(QuitFailure)
+        empty_current_directory(repo)
+        var cache = init_statcache()
+        for leaf in leaves:
+            let err = write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
+            if err.len > 0:
+                echo err
+                quit(QuitFailure)
+            record_stat(cache, leaf.path, fs(repo, leaf.path), leaf.oid, leaf.mode)
+        save_statcache(repo, cache)
+        return
+
     let objectMap = return_forrest_as_table(repo)
     let deleted = toHashSet(return_deleted(repo))
     if objectMap.len == 0:
         return
-    let modes = head_modes(repo)
     var keys: seq[string] = @[]
     for key, hist in objectMap.pairs:
         if key notin deleted and hist.len > 0:
             keys.add(key)
     keys.sort()
-    let root = worktree_root(repo)
+    let modes = initTable[string, string]()
     let checkErr = validate_tree_materialization(root, keys, modes)
     if checkErr.len > 0:
         echo checkErr
@@ -247,28 +280,36 @@ proc read_tree*(repoDir: string = "") =
     var cache = init_statcache()
     for key in keys:
         let oid = objectMap[key][^1]
-        let mode = mode_of(modes, key)
-        let err = write_worktree_entry(repo, key, data.get_object(oid, repo), mode)
+        let err = write_worktree_entry(repo, key, data.get_object(oid, repo), modeRegular)
         if err.len > 0:
             echo err
             quit(QuitFailure)
-        record_stat(cache, key, fs(repo, key), oid, mode)
+        record_stat(cache, key, fs(repo, key), oid, modeRegular)
     save_statcache(repo, cache)
 
 proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "",
         explicitMode: string = "") =
     let repo = resolve_repo_dir(repoDir)
-    let objectMap = return_forrest_as_table(repo)
-    let deleted = toHashSet(return_deleted(repo))
-    var keys: seq[string] = @[]
-    for key in objectMap.keys():
-        keys.add(key)
-    let key = resolve_repo_path(keys, fileAndPathToClone, worktree_root(repo))
-    if key in deleted or not objectMap.hasKey(key) or objectMap[key].len == 0:
-        return
-    let oid = objectMap[key][^1]
-    let mode = if explicitMode.len > 0: normalize_mode(explicitMode)
-               else: mode_of(head_modes(repo), key)
+    let key = resolve_history_key(repo, fileAndPathToClone)
+    var oid = ""
+    var mode = if explicitMode.len > 0: normalize_mode(explicitMode) else: modeRegular
+    let head = load_head_commit_raw(repo)
+    if head.ok:
+        let found = lookup_commit_entry(repo, head.commit, key)
+        if found.found:
+            oid = found.oid
+            if explicitMode.len == 0:
+                mode = found.mode
+    if oid.len == 0:
+        let deleted = toHashSet(return_deleted(repo))
+        if key in deleted:
+            return
+        let hist = get_path_history(repo, key)
+        if hist.len == 0:
+            return
+        oid = hist[^1]
+        if explicitMode.len == 0:
+            mode = head_entry_mode(repo, key)
     let err = write_worktree_entry(repo, key, data.get_object(oid, repo), mode)
     if err.len > 0:
         echo err
@@ -279,17 +320,14 @@ proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "",
 
 proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
-    let objectMap = return_forrest_as_table(repo)
-    var keys: seq[string] = @[]
-    for key in objectMap.keys():
-        keys.add(key)
-    let key = resolve_repo_path(keys, fileAndPath, worktree_root(repo))
-    if not objectMap.hasKey(key):
+    let key = resolve_history_key(repo, fileAndPath)
+    let hist = get_path_history(repo, key)
+    if hist.len == 0:
         return
-    let oidIndex = find(objectMap[key], oid)
+    let oidIndex = find(hist, oid)
     if oidIndex != -1:
-        let targetOid = objectMap[key][oidIndex]
-        let mode = mode_of(head_modes(repo), key)
+        let targetOid = hist[oidIndex]
+        let mode = head_entry_mode(repo, key)
         let err = write_worktree_entry(repo, key, data.get_object(targetOid, repo), mode)
         if err.len > 0:
             echo err
@@ -300,12 +338,9 @@ proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
 
 proc show_oid_history*(fileAndPath: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
-    let objectMap = return_forrest_as_table(repo)
-    var keys: seq[string] = @[]
-    for key in objectMap.keys():
-        keys.add(key)
-    let key = resolve_repo_path(keys, fileAndPath, worktree_root(repo))
-    if objectMap.hasKey(key):
-        echo objectMap[key]
+    let key = resolve_history_key(repo, fileAndPath)
+    let hist = get_path_history(repo, key)
+    if hist.len > 0:
+        echo hist
     else:
         echo "file and path does not exist in repo"

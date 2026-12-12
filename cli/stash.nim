@@ -1,7 +1,7 @@
 import std/[algorithm, sets, strutils, tables]
 
 import base, commitbase, data, merge, stage
-import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
+import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj, stashObj]
 
 proc fail(message: string) =
@@ -36,8 +36,9 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
         let loaded = load_commit(headOid, repo)
         if loaded.error.len > 0:
             fail(loaded.error)
-        headTips = snapshot_tips(loaded.commit.commitContent)
-        headModes = loaded.commit.modes
+        let st = commit_tips_and_modes(repo, loaded.commit)
+        headTips = st.tips
+        headModes = st.modes
         headSubj = commit_subject(loaded.commit.commitMessage)
 
     let index = return_index_as_table(repo)
@@ -219,8 +220,9 @@ proc stash_apply(repo: string, idx: int, dropAfter: bool) =
     if entry.baseOid.len > 0:
         let loaded = load_commit(entry.baseOid, repo)
         if loaded.error.len == 0:
-            baseTips = snapshot_tips(loaded.commit.commitContent)
-            baseModes = loaded.commit.modes
+            let st = commit_tips_and_modes(repo, loaded.commit)
+            baseTips = st.tips
+            baseModes = st.modes
 
     var conflicts: seq[string] = @[]
     var workKeys: seq[string] = @[]

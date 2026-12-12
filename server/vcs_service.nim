@@ -1,7 +1,7 @@
-import std/[algorithm, hashes, locks, os, sets, strutils, tables]
+import std/[algorithm, hashes, locks, os, strutils, tables]
 
 import ../cli/[commitbase, data, diffcmd, inspect, logcmd, tagcmd]
-import ../lib/[diffengine, repopath, serializeinteractions]
+import ../lib/[diffengine, historystore, repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 import errors, vcs_pr, vcs_types
 
@@ -66,7 +66,7 @@ proc toCommitSummary*(oid: string, c: COMMIT): CommitSummaryDto {.gcsafe.} =
     author_email: c.authorEmail,
     timestamp: c.timestamp,
     parents: c.parents,
-    changed_files: c.changes.len
+    changed_files: commit_changed_count(c)
   )
 
 proc listRepoRefs*(repoDir: string): RepoRefs {.gcsafe.} =
@@ -150,49 +150,35 @@ proc getRepoTree*(repoDir, rawRef, rawPath, defaultBranch: string): TreeView {.g
   result.latest_commit = toCommitSummary(resolved.commitOid, resolved.commit)
   result.has_latest_commit = true
 
+  let listed = list_commit_dir(repoDir, resolved.commit, pathKey)
+  if not listed.found:
+    if cleanPath.len > 0:
+      raise errNotFound("blob.not_found", "directory not found: " & cleanPath)
+    return
+
   let dirPrefix = if cleanPath.len > 0: cleanPath & "/" else: ""
-  var seenDirs = initHashSet[string]()
   var dirs: seq[TreeEntryDto] = @[]
   var files: seq[TreeEntryDto] = @[]
 
-  for k, history in resolved.commit.commitContent.pairs:
-    if history.len == 0:
-      continue
-    let rel = displayPath(k)
-    var sub: string
-    if dirPrefix.len > 0:
-      if not rel.startsWith(dirPrefix):
-        continue
-      sub = rel[dirPrefix.len .. ^1]
+  for e in listed.entries:
+    let rel = dirPrefix & e.name
+    if e.kind == TreeKindDir:
+      dirs.add(TreeEntryDto(name: e.name, path: rel, kind: "dir"))
     else:
-      sub = rel
-    if sub.len == 0:
-      continue
-    let slash = sub.find('/')
-    if slash >= 0:
-      let dName = sub[0 ..< slash]
-      if dName notin seenDirs:
-        seenDirs.incl(dName)
-        dirs.add(TreeEntryDto(
-          name: dName,
-          path: dirPrefix & dName,
-          kind: "dir"
-        ))
-    else:
-      let tipOid = history[^1]
-      let isLink = is_symlink_mode(commit_mode_of(resolved.commit, k))
+      let isLink = (e.kind == TreeKindLink)
+      let fullKey = "./" & rel
       var rawBytes = ""
       try:
-        rawBytes = get_object(tipOid, repoDir)
+        rawBytes = get_object(e.oid, repoDir)
       except CatchableError:
         rawBytes = ""
       files.add(TreeEntryDto(
-        name: sub,
+        name: e.name,
         path: rel,
         kind: if isLink: "symlink" else: "file",
-        oid: tipOid,
+        oid: e.oid,
         size: rawBytes.len,
-        oid_count: history.len,
+        oid_count: get_path_history_at_commit(repoDir, resolved.commit, fullKey, e.oid).len,
         symlink_target: if isLink: rawBytes else: ""
       ))
 
@@ -203,7 +189,6 @@ proc getRepoTree*(repoDir, rawRef, rawPath, defaultBranch: string): TreeView {.g
   files.sort(proc(a, b: TreeEntryDto): int = cmp(a.name, b.name))
   result.entries = dirs & files
 
-  # Pick best README file in this directory
   var bestPrio = 99
   var bestEntry = TreeEntryDto()
   for f in files:
@@ -226,7 +211,6 @@ proc getRepoTree*(repoDir, rawRef, rawPath, defaultBranch: string): TreeView {.g
 
 proc buildFileHistory(repoDir, startOid, pathKey: string,
     oidSeq: seq[string]): seq[OidRevisionDto] {.gcsafe.} =
-  # Map blob OID -> commit that introduced/wrote it in this ref's commit graph
   var oidCommit = initTable[string, tuple[oid, subject, author, ts: string]]()
   let walked = walk_commits(startOid, repoDir, pathKey, 250)
   if walked.error.len == 0:
@@ -236,12 +220,11 @@ proc buildFileHistory(repoDir, startOid, pathKey: string,
         for chOid in item.commit.changes[pathKey]:
           if chOid.len > 0 and not oidCommit.hasKey(chOid):
             oidCommit[chOid] = (item.oid, subj, item.commit.authorName, item.commit.timestamp)
-      elif item.commit.commitContent.hasKey(pathKey) and item.commit.commitContent[pathKey].len > 0:
-        let tip = item.commit.commitContent[pathKey][^1]
-        if tip.len > 0 and not oidCommit.hasKey(tip):
-          oidCommit[tip] = (item.oid, subj, item.commit.authorName, item.commit.timestamp)
+      else:
+        let found = lookup_commit_entry(repoDir, item.commit, pathKey)
+        if found.found and found.oid.len > 0 and not oidCommit.hasKey(found.oid):
+          oidCommit[found.oid] = (item.oid, subj, item.commit.authorName, item.commit.timestamp)
 
-  # Emit newest-first with 1-based revision index
   for idx in countdown(oidSeq.high, 0):
     let oid = oidSeq[idx]
     var sz = 0
@@ -265,24 +248,22 @@ proc buildFileHistory(repoDir, startOid, pathKey: string,
     ))
 
 proc resolveBlobOids(repoDir, rawRef, rawPath, requestedOid,
-    defaultBranch: string): tuple[resolved: ResolvedRef, pathKey, targetOid: string, oidSeq: seq[string]] {.gcsafe.} =
+    defaultBranch: string): tuple[resolved: ResolvedRef, pathKey, targetOid, mode: string, oidSeq: seq[string]] {.gcsafe.} =
   let pathKey = parseRepoPath(rawPath, allowEmpty = false)
   let resolved = resolveRepoRef(repoDir, rawRef, defaultBranch)
-  if resolved.empty or not resolved.commit.commitContent.hasKey(pathKey):
+  if resolved.empty:
     raise errNotFound("blob.not_found", "file not found: " & displayPath(pathKey))
-  var oidSeq = resolved.commit.commitContent[pathKey]
-  if oidSeq.len == 0:
-    let forrestMap = return_forrest_as_table(repoDir)
-    oidSeq = forrestMap.getOrDefault(pathKey)
-  if oidSeq.len == 0:
+  let entry = lookup_commit_entry(repoDir, resolved.commit, pathKey)
+  if not entry.found or entry.oid.len == 0:
     raise errNotFound("blob.not_found", "file not found: " & displayPath(pathKey))
-  var targetOid = oidSeq[^1]
+  let oidSeq = get_path_history_at_commit(repoDir, resolved.commit, pathKey, entry.oid)
+  var targetOid = entry.oid
   let want = requestedOid.strip()
   if want.len > 0:
     if want notin oidSeq:
       raise errNotFound("blob.not_found", "oid not in file history: " & want)
     targetOid = want
-  (resolved, pathKey, targetOid, oidSeq)
+  (resolved, pathKey, targetOid, entry.mode, oidSeq)
 
 proc getRepoBlob*(repoDir, rawRef, rawPath, requestedOid,
     defaultBranch: string): BlobView {.gcsafe.} =
@@ -292,8 +273,7 @@ proc getRepoBlob*(repoDir, rawRef, rawPath, requestedOid,
     raw = get_object(found.targetOid, repoDir)
   except CatchableError:
     raise errNotFound("blob.not_found", "blob object missing: " & found.targetOid)
-  let entryMode = commit_mode_of(found.resolved.commit, found.pathKey)
-  let isLink = is_symlink_mode(entryMode)
+  let isLink = is_symlink_mode(found.mode)
   let bin = (not isLink) and is_binary(raw)
   var content = ""
   var truncated = false
@@ -309,7 +289,7 @@ proc getRepoBlob*(repoDir, rawRef, rawPath, requestedOid,
     oid: found.targetOid,
     path: displayPath(found.pathKey),
     kind: if isLink: "symlink" else: "file",
-    mode: entryMode,
+    mode: found.mode,
     symlink_target: if isLink: raw else: "",
     size: raw.len,
     is_binary: bin,

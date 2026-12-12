@@ -1,20 +1,10 @@
 import std/[algorithm, os, tables]
 
-import data, base, branch, commitbase, reflog
-import ../lib/[repopath, serializeinteractions, statcache]
+import data, base, branch, commitbase, configcmd, reflog, treediff
+import ../lib/[repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
-type
-    ConflictEntry* = object
-        path*: string
-        oursOid*: string
-        theirsOid*: string
-
-    ThreeWayResult* = object
-        adds*: Table[string, string]
-        addModes*: Table[string, string]
-        deletes*: seq[string]
-        conflicts*: seq[ConflictEntry]
+export ConflictEntry, ThreeWayResult
 
 proc require_repo(): string =
     result = find_repo_dir()
@@ -83,55 +73,9 @@ proc take_delete(repo: string, index: var Table[string, IndexEntry], path: strin
 
 type
     ComputedMerge* = object
-        snapshot*: Table[string, seq[string]]
-        modes*: Table[string, string]
+        mergedTreeOid*: string
         updates*: ThreeWayResult
         error*: string
-
-proc copy_history(history: seq[string]): seq[string] =
-    result = @[]
-    for oid in history:
-        result.add(oid)
-
-proc apply_updates_to_snapshot(ourSnap: Table[string, seq[string]],
-        ourModes: Table[string, string],
-        updates: ThreeWayResult): tuple[snap: Table[string, seq[string]], modes: Table[string, string]] =
-    ## Ours, plus clean adds and deletes. Conflicted paths keep our history and mode.
-    result.snap = initTable[string, seq[string]]()
-    result.modes = initTable[string, string]()
-    for path, history in ourSnap.pairs:
-        result.snap[path] = copy_history(history)
-    for path, m in ourModes.pairs:
-        if result.snap.hasKey(path) and is_symlink_mode(m):
-            result.modes[path] = modeSymlink
-    for path, oid in updates.adds.pairs:
-        var history = if result.snap.hasKey(path): result.snap[path] else: @[]
-        if history.len == 0 or history[^1] != oid:
-            history.add(oid)
-        result.snap[path] = history
-        let m = mode_of(updates.addModes, path)
-        if is_symlink_mode(m):
-            result.modes[path] = modeSymlink
-        elif result.modes.hasKey(path):
-            result.modes.del(path)
-    for path in updates.deletes:
-        if result.snap.hasKey(path):
-            result.snap.del(path)
-        if result.modes.hasKey(path):
-            result.modes.del(path)
-
-proc snapshot_of(repo, oid: string): tuple[snap: Table[string, seq[string]],
-        modes: Table[string, string], error: string] =
-    result.snap = initTable[string, seq[string]]()
-    result.modes = initTable[string, string]()
-    if oid.len == 0:
-        return
-    let loaded = commitbase.load_commit(oid, repo)
-    if loaded.error.len > 0:
-        result.error = loaded.error
-        return
-    result.snap = loaded.commit.commitContent
-    result.modes = loaded.commit.modes
 
 proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]],
         baseModes: Table[string, string] = initTable[string, string](),
@@ -168,26 +112,77 @@ proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]],
         else:
             result.conflicts.add(ConflictEntry(path: path, oursOid: ourTip, theirsOid: theirTip))
 
+proc load_commit_opt(repo, oid: string): tuple[c: COMMIT, error: string] =
+    if oid.len == 0:
+        return (COMMIT(), "")
+    let loaded = commitbase.load_commit(oid, repo)
+    (loaded.commit, loaded.error)
+
+proc updates_to_index(updates: ThreeWayResult): Table[string, IndexEntry] =
+    result = initTable[string, IndexEntry](max(16, updates.adds.len + updates.deletes.len))
+    for p in updates.deletes:
+        result[p] = IndexEntry(action: actionDelete, oid: "", mode: "")
+    for p, oid in updates.adds.pairs:
+        result[p] = IndexEntry(action: actionAdd, oid: oid, mode: mode_of(updates.addModes, p))
+
 proc compute_three_way_merge*(repoDir, baseOid, ourOid, theirOid: string): ComputedMerge =
     ## Pure 3-way merge of three commits. Does not read or write the worktree or index.
-    ## `snapshot` and `modes` are the merged commit tree when `updates.conflicts` is empty.
+    ## Uses O(1) subtree-skipping Merkle merge for v2 commits and builds `mergedTreeOid`.
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     if repo.len == 0 or not dirExists(repo):
         return ComputedMerge(error: "not a Forrest repository")
-    let baseSnap = snapshot_of(repo, baseOid)
-    if baseSnap.error.len > 0:
-        return ComputedMerge(error: baseSnap.error)
-    let ourSnap = snapshot_of(repo, ourOid)
-    if ourSnap.error.len > 0:
-        return ComputedMerge(error: ourSnap.error)
-    let theirSnap = snapshot_of(repo, theirOid)
-    if theirSnap.error.len > 0:
-        return ComputedMerge(error: theirSnap.error)
-    result.updates = merge_snapshots(baseSnap.snap, ourSnap.snap, theirSnap.snap,
-        baseSnap.modes, ourSnap.modes, theirSnap.modes)
-    let applied = apply_updates_to_snapshot(ourSnap.snap, ourSnap.modes, result.updates)
-    result.snapshot = applied.snap
-    result.modes = applied.modes
+    let bRes = load_commit_opt(repo, baseOid)
+    if bRes.error.len > 0:
+        return ComputedMerge(error: bRes.error)
+    let oRes = load_commit_opt(repo, ourOid)
+    if oRes.error.len > 0:
+        return ComputedMerge(error: oRes.error)
+    let tRes = load_commit_opt(repo, theirOid)
+    if tRes.error.len > 0:
+        return ComputedMerge(error: tRes.error)
+
+    let bIsTree = bRes.c.treeOid.len > 0 or bRes.c.commitContent.len == 0
+    let oIsTree = oRes.c.treeOid.len > 0 or oRes.c.commitContent.len == 0
+    let tIsTree = tRes.c.treeOid.len > 0 or tRes.c.commitContent.len == 0
+
+    var batch = init_tree_write_batch(repo, compression_enabled(repo))
+    var ourTree = oRes.c.treeOid
+    if bIsTree and oIsTree and tIsTree:
+        result.updates = three_way_merge_trees(repo, bRes.c.treeOid, oRes.c.treeOid, tRes.c.treeOid)
+    else:
+        var bSnap = bRes.c.commitContent
+        var bModes = bRes.c.modes
+        if bRes.c.treeOid.len > 0:
+            let st = commit_tips_and_modes(repo, bRes.c)
+            bSnap = initTable[string, seq[string]]()
+            for p, oid in st.tips.pairs: bSnap[p] = @[oid]
+            bModes = st.modes
+        var oSnap = oRes.c.commitContent
+        var oModes = oRes.c.modes
+        if oRes.c.treeOid.len > 0:
+            let st = commit_tips_and_modes(repo, oRes.c)
+            oSnap = initTable[string, seq[string]]()
+            for p, oid in st.tips.pairs: oSnap[p] = @[oid]
+            oModes = st.modes
+        var tSnap = tRes.c.commitContent
+        var tModes = tRes.c.modes
+        if tRes.c.treeOid.len > 0:
+            let st = commit_tips_and_modes(repo, tRes.c)
+            tSnap = initTable[string, seq[string]]()
+            for p, oid in st.tips.pairs: tSnap[p] = @[oid]
+            tModes = st.modes
+        result.updates = merge_snapshots(bSnap, oSnap, tSnap, bModes, oModes, tModes)
+        if ourTree.len == 0 and oRes.c.commitContent.len > 0:
+            let built = build_tree_from_v1_commit(repo, batch, oRes.c)
+            if built.error.len > 0:
+                return ComputedMerge(error: built.error)
+            ourTree = built.oid
+
+    if result.updates.conflicts.len == 0:
+        let applied = apply_index_to_tree(repo, batch, ourTree, updates_to_index(result.updates))
+        if applied.error.len > 0:
+            return ComputedMerge(error: applied.error)
+        result.mergedTreeOid = applied.oid
 
 proc apply_three_way*(repo: string, res: ThreeWayResult, label: string,
         index: var Table[string, IndexEntry]): seq[string] =

@@ -75,7 +75,9 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | --- | --- |
 | `.Forrest/objects/<aa>/<rest>` | new blob. `FRZ1` plus zlib when `storage.compress` is true (the default); raw bytes when it is false |
 | `.Forrest/objects/<oid>` | legacy uncompressed blob, still read when the sharded file is absent |
-| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `authorName`, `authorEmail`, `timestamp` (RFC 3339 UTC), `commitContent`, `changes`, `modes` (sparse map of `"120000"` symlink paths), `parents`. Older objects may omit `modes` or the author fields or be a JSON array without `parents`; those load with empty author, email, timestamp, modes, and parents |
+| `.Forrest/trees/<aa>/<rest>` | Merkle directory tree node (`FRT1` binary sorted `D`/`F`/`L` entries, compressed with `FRZ1` when `storage.compress` is true), enabling $O(\text{depth})$ commits, diffs, merges, and web directory views |
+| `.Forrest/histories/<aa>/<rest>` | lazy sharded per-file OID history (`SHA3-256("path:" & key)`); materialized on multi-revision edits, deletes, `mv`, and sparse clones (single-revision paths resolve from `HEAD`'s Merkle tree in $O(\text{depth})$; falls back to legacy `Forrest.json`) |
+| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `authorName`, `authorEmail`, `timestamp` (RFC 3339 UTC), `treeOid` (v2 root Merkle tree OID), `changedCount`, `commitContent` (empty in v2; populated in legacy v1 commits), `changes` (inline map for `<= 1024` changed files, omitted on larger commits in favor of Merkle tree diff), `modes` (sparse `"120000"` map in v1; stored in tree entries in v2), `parents` |
 | `.Forrest/commits/<oid>` | legacy uncompressed commit |
 | `.Forrest/branches/branches.json` | branch name to commit OID. The initial branch comes from `core.defaultBranch` and starts empty |
 | `.Forrest/tags/tags.json` | tag name to `TagObj` (`oid`, `annotated`, `message`, `tagger`, `timestamp`) |

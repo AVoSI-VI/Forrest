@@ -3,6 +3,7 @@ import std/[algorithm, os, tables]
 import jsony
 
 import ../TYPEDEFS/indexObj
+import objectcodec
 
 const
     FrixMagic = "FRIX"
@@ -140,11 +141,11 @@ proc read_oid*(raw: string, pos: var int): string =
     else:
         raise newException(ValueError, "invalid OID kind byte")
 
-proc write_file_atomic*(path, data: string) =
+proc write_file_atomic*(path, data: string) {.gcsafe.} =
     let parent = parentDir(path)
     if parent.len > 0:
         createDir(parent)
-    let tmp = path & ".tmp." & $getCurrentProcessId()
+    let tmp = path & ".tmp." & $getCurrentProcessId() & "." & $next_tmp_seq()
     try:
         writeFile(tmp, data)
         moveFile(tmp, path)

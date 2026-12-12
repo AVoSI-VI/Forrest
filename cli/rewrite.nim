@@ -3,7 +3,7 @@ import std/[os, sets, strutils, tables]
 import jsony
 
 import branch, commitbase, hooks, merge, reflog, stage
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 type
@@ -52,16 +52,6 @@ proc short_oid(oid: string): string =
 proc pick_label(oid, message: string): string =
     let sub = commit_subject(message)
     if sub.len > 0: short_oid(oid) & " " & sub else: short_oid(oid)
-
-proc our_snapshot(repo, oid: string): Table[string, seq[string]] =
-    if oid.len == 0:
-        return initTable[string, seq[string]]()
-    get_commit(oid, repo).commitContent
-
-proc our_modes(repo, oid: string): Table[string, string] =
-    if oid.len == 0:
-        return initTable[string, string]()
-    get_commit(oid, repo).modes
 
 proc parent_oid(commit: COMMIT): string =
     if commit.parents.len > 0 and commit.parents[0].len > 0:
@@ -119,9 +109,18 @@ proc finish_pick(repo, message, authorName, authorEmail: string): tuple[oid, err
         return ("", hookErr)
     let head = current_commit_oid(repo)
     let parents = if head.len > 0: @[head] else: @[]
-    let oid = stage.commit_staged(msg, parents, our_snapshot(repo, head), repo,
+    var baseSnap = initTable[string, seq[string]]()
+    var baseModes = initTable[string, string]()
+    var baseTree = ""
+    if head.len > 0:
+        let hc = get_commit(head, repo)
+        baseTree = hc.treeOid
+        if baseTree.len == 0:
+            baseSnap = hc.commitContent
+            baseModes = hc.modes
+    let oid = stage.commit_staged(msg, parents, baseSnap, repo,
         authorName = authorName, authorEmail = authorEmail,
-        baseModes = our_modes(repo, head))
+        baseModes = baseModes, baseTreeOid = baseTree)
     if oid == "nothing to commit":
         return ("", "")
     if not is_oid_hex(oid):
@@ -169,13 +168,13 @@ proc run_cherry_pick*(args: seq[string]) =
     echo made.oid
 
 proc remove_extra_files(repo, origOid: string) =
-    let origSnap = our_snapshot(repo, origOid)
+    let origCommit = if origOid.len > 0: get_commit(origOid, repo) else: COMMIT()
     var extras: seq[string] = @[]
     for path, entry in return_index_as_table(repo).pairs:
-        if entry.action == actionAdd and path notin origSnap and path notin extras:
+        if entry.action == actionAdd and (not lookup_commit_entry(repo, origCommit, path).found) and path notin extras:
             extras.add(path)
     for path in read_merge_conflicts(repo):
-        if path notin origSnap and path notin extras:
+        if (not lookup_commit_entry(repo, origCommit, path).found) and path notin extras:
             extras.add(path)
     let root = worktree_root(repo)
     for path in extras:
@@ -190,7 +189,7 @@ proc abort_rebase(repo: string, state: RebaseState) =
     let head = current_commit_oid(repo)
     let label = current_ref_label(repo)
     remove_extra_files(repo, state.origOid)
-    branch.switch_to_commit(state.origOid, head, repo)
+    branch.switch_to_commit(state.origOid, head, repo, forceRewriteDirty = true)
     update_head_oid(state.origOid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     clear_merge_state(repo)

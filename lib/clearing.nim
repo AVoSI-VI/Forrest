@@ -1,6 +1,6 @@
 import std/[os, sets, strutils, tables]
 
-import repopath, serializeinteractions
+import repopath, serializeinteractions, treestore
 import ../TYPEDEFS/indexObj
 
 type
@@ -156,15 +156,22 @@ proc load_clearing_from*(repoDir: string, trackedKeys: HashSet[string]): Clearin
 
 proc load_clearing*(repoDir: string): ClearingMatcher =
     ## One matcher for one repository. No process-wide cache, so callers stay thread-safe.
-    let deleted = toHashSet(return_deleted(repoDir))
     let index = return_index_as_table(repoDir)
     var trackedKeys = initHashSet[string]()
-    for key in return_forrest_as_table(repoDir).keys():
-        if key in deleted:
-            continue
-        if index.hasKey(key) and index[key].action == actionDelete:
-            continue
-        trackedKeys.incl(key)
+    let head = load_head_commit_raw(repoDir)
+    if head.ok:
+        for leaf in walk_commit_entries(repoDir, head.commit):
+            if index.hasKey(leaf.path) and index[leaf.path].action == actionDelete:
+                continue
+            trackedKeys.incl(leaf.path)
+    else:
+        let deleted = toHashSet(return_deleted(repoDir))
+        for key in return_forrest_as_table(repoDir).keys():
+            if key in deleted:
+                continue
+            if index.hasKey(key) and index[key].action == actionDelete:
+                continue
+            trackedKeys.incl(key)
     for key, entry in index.pairs:
         if entry.action == actionAdd:
             trackedKeys.incl(key)

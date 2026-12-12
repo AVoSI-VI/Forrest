@@ -1,6 +1,6 @@
 import std/[algorithm, os, strutils, tables]
 
-import ../lib/[repopath, serializeinteractions, statcache]
+import ../lib/[historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 import ./[base, commitbase, data, remote, sync]
 
@@ -27,10 +27,6 @@ proc finalize_http_clone(repo, alias, target, token: string): string =
     let headName = if fetched.refs.head.len > 0: fetched.refs.head else: "main"
     write_head(headName, repo)
     serialize_and_write_branch(fetched.refs.branches, repo)
-    let headOid = fetched.refs.branches.getOrDefault(headName, fetched.refs.head_oid)
-    if headOid.len > 0 and data.has_commit(headOid, repo):
-        let c = get_commit(headOid, repo)
-        serialize_and_write_forrest(c.commitContent, repo)
     serialize_and_write_deleted(@[], repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     ""
@@ -94,15 +90,12 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
     let srcRepo = resolve_local_remote_dir(target)
     if srcRepo.len == 0:
         return "local remote not found: " & target
-    var sourceMap = initTable[string, seq[string]]()
-    var sourceModes = initTable[string, string]()
     let headOid = current_commit_oid(srcRepo)
+    var hasHead = false
+    var headCommit = COMMIT()
     if headOid.len > 0 and data.has_commit(headOid, srcRepo):
-        let headCommit = get_commit(headOid, srcRepo)
-        sourceMap = headCommit.commitContent
-        sourceModes = headCommit.modes
-    else:
-        sourceMap = return_forrest_as_table(srcRepo)
+        headCommit = get_commit(headOid, srcRepo)
+        hasHead = true
 
     var sparseMap = initTable[string, seq[string]]()
     var sparseModes = initTable[string, string]()
@@ -113,10 +106,19 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
         let classed = normalize_bare_repo_path(trimmed)
         if classed.kind != pathOk or classed.key == ".":
             return "path is invalid: " & trimmed
-        if not sourceMap.hasKey(classed.key) or sourceMap[classed.key].len == 0:
+        var oids: seq[string] = @[]
+        var mode = modeRegular
+        if hasHead:
+            let found = lookup_commit_entry(srcRepo, headCommit, classed.key)
+            if found.found:
+                oids = get_path_history_at_commit(srcRepo, headCommit, classed.key, found.oid)
+                mode = found.mode
+        if oids.len == 0:
+            oids = get_path_history(srcRepo, classed.key)
+        if oids.len == 0:
             return "file not found in remote: " & trimmed
-        sparseMap[classed.key] = sourceMap[classed.key]
-        if is_symlink_mode(mode_of(sourceModes, classed.key)):
+        sparseMap[classed.key] = oids
+        if is_symlink_mode(mode):
             sparseModes[classed.key] = modeSymlink
 
     if sparseMap.len == 0:
@@ -128,7 +130,8 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
                 data.write_object_raw(oid, data.get_object(oid, srcRepo), repo)
 
     write_head(read_head(srcRepo), repo)
-    serialize_and_write_forrest(sparseMap, repo)
+    for pathKey, oids in sparseMap.pairs:
+        write_history_shard(repo, pathKey, oids, @[mode_of(sparseModes, pathKey)])
     serialize_and_write_deleted(@[], repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     remote.set_remote(alias, target, repo)

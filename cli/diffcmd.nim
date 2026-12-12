@@ -1,16 +1,11 @@
 import std/[algorithm, strutils, tables]
 
-import commitbase, data
-import ../lib/[diffengine, filehasher, repopath, serializeinteractions, statcache]
+import commitbase, data, treediff
+import ../lib/[diffengine, filehasher, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc path_selected(path: string, keys: seq[string]): bool =
-    if keys.len == 0:
-        return true
-    for key in keys:
-        if path_is_under(key, path):
-            return true
-    false
+    filter_matches(keys, path)
 
 proc sorted_union(left, right: Table[string, string]): seq[string] =
     for path in left.keys:
@@ -27,6 +22,18 @@ type
         mode: string
         data: string
         missing: bool
+
+    CommitFileDiff* = object
+        path*: string
+        status*: string
+        oldOid*: string
+        newOid*: string
+        oldMode*: string
+        newMode*: string
+        additions*: int
+        deletions*: int
+        binary*: bool
+        patch*: string
 
 proc absent_side(): FileSide =
     FileSide(present: false)
@@ -71,83 +78,39 @@ proc emit_pair(path: string, oldSide, newSide: FileSide): tuple[body: string, ro
 proc finish(parts: seq[string], rows: seq[StatRow]): tuple[body, stat: string] =
     (parts.join(""), render_stat(rows))
 
-proc diff_tips(repo: string, oldTips, newTips: Table[string, string], keys: seq[string],
-        oldModes: Table[string, string] = initTable[string, string](),
-        newModes: Table[string, string] = initTable[string, string]()): tuple[body, stat: string] =
-    var parts: seq[string] = @[]
-    var rows: seq[StatRow] = @[]
-    for path in sorted_union(oldTips, newTips):
-        if not path_selected(path, keys):
-            continue
-        let oldPresent = oldTips.hasKey(path)
-        let newPresent = newTips.hasKey(path)
-        let oldOid = if oldPresent: oldTips[path] else: ""
-        let newOid = if newPresent: newTips[path] else: ""
-        let oldMode = if oldPresent: mode_of(oldModes, path) else: ""
-        let newMode = if newPresent: mode_of(newModes, path) else: ""
-        if oldPresent and newPresent and oldOid == newOid and oldMode == newMode:
-            continue
-        let compared = emit_pair(path,
-            side_from_oid(repo, oldOid, oldPresent, oldMode),
-            side_from_oid(repo, newOid, newPresent, newMode))
+proc render_tree_diffs(repo: string, diffs: seq[TreeDiffEntry]): seq[CommitFileDiff] =
+    result = @[]
+    for d in diffs:
+        let compared = emit_pair(d.path,
+            side_from_oid(repo, d.oldOid, d.oldPresent, d.oldMode),
+            side_from_oid(repo, d.newOid, d.newPresent, d.newMode))
         if compared.changed:
-            parts.add(compared.body)
-            rows.add(compared.row)
-    finish(parts, rows)
+            let st =
+                if not d.oldPresent: "added"
+                elif not d.newPresent: "deleted"
+                else: "modified"
+            result.add(CommitFileDiff(
+                path: d.path,
+                status: st,
+                oldOid: d.oldOid,
+                newOid: d.newOid,
+                oldMode: d.oldMode,
+                newMode: d.newMode,
+                additions: compared.row.additions,
+                deletions: compared.row.deletions,
+                binary: compared.row.binary,
+                patch: compared.body))
 
-proc head_state(repo: string): tuple[tips, modes: Table[string, string]] =
-    result.tips = initTable[string, string]()
-    result.modes = initTable[string, string]()
-    let oid = current_commit_oid(repo)
-    if oid.len == 0:
-        return
-    let loaded = load_commit(oid, repo)
-    if loaded.error.len > 0:
-        echo loaded.error
-        quit(QuitFailure)
-    result.tips = snapshot_tips(loaded.commit.commitContent)
-    result.modes = loaded.commit.modes
-
-proc staged_state(repo: string, head: tuple[tips, modes: Table[string, string]]): tuple[tips, modes: Table[string, string]] =
-    result.tips = initTable[string, string]()
-    result.modes = initTable[string, string]()
-    for path, oid in head.tips.pairs:
-        result.tips[path] = oid
-    for path, mode in head.modes.pairs:
-        if is_symlink_mode(mode):
-            result.modes[path] = modeSymlink
-    for path, entry in return_index_as_table(repo).pairs:
-        if entry.action == actionDelete:
-            if result.tips.hasKey(path):
-                result.tips.del(path)
-            if result.modes.hasKey(path):
-                result.modes.del(path)
-        else:
-            result.tips[path] = entry.oid
-            let m = normalize_mode(entry.mode)
-            if is_symlink_mode(m):
-                result.modes[path] = modeSymlink
-            elif result.modes.hasKey(path):
-                result.modes.del(path)
-
-type
-    CommitFileDiff* = object
-        path*: string
-        status*: string
-        oldOid*: string
-        newOid*: string
-        oldMode*: string
-        newMode*: string
-        additions*: int
-        deletions*: int
-        binary*: bool
-        patch*: string
+proc diff_commit_pair_files*(repo: string, oldCommit, newCommit: COMMIT,
+        keys: seq[string] = @[]): seq[CommitFileDiff] =
+    ## Per-file diffs between two commits using O(1) subtree-skipping Merkle diff.
+    render_tree_diffs(repo, diff_commits(repo, oldCommit, newCommit, keys))
 
 proc diff_snapshot_files*(repo: string, oldSnap, newSnap: Table[string, seq[string]],
         keys: seq[string] = @[],
         oldModes: Table[string, string] = initTable[string, string](),
         newModes: Table[string, string] = initTable[string, string]()): seq[CommitFileDiff] =
-    ## Per-file diffs between two snapshots (pure read, zero worktree access).
+    ## Per-file diffs between two v1 snapshots (pure read, zero worktree access).
     let oldTips = snapshot_tips(oldSnap)
     let newTips = snapshot_tips(newSnap)
     for path in sorted_union(oldTips, newTips):
@@ -179,45 +142,82 @@ proc diff_snapshot_files*(repo: string, oldSnap, newSnap: Table[string, seq[stri
                 additions: compared.row.additions,
                 deletions: compared.row.deletions,
                 binary: compared.row.binary,
-                patch: compared.body
-            ))
+                patch: compared.body))
 
-proc diff_commit_files*(repo: string, commit: COMMIT, keys: seq[string] = @[]): tuple[files: seq[CommitFileDiff], error: string] =
+proc diff_commit_files*(repo: string, commit: COMMIT,
+        keys: seq[string] = @[]): tuple[files: seq[CommitFileDiff], error: string] =
     ## Per-file diffs of `commit` against its first parent (pure read, zero worktree access).
-    var oldSnap = initTable[string, seq[string]]()
-    var oldModes = initTable[string, string]()
+    var parentCommit = COMMIT()
     if commit.parents.len > 0 and commit.parents[0].len > 0:
         let parent = load_commit(commit.parents[0], repo)
         if parent.error.len > 0:
             return (@[], "missing commit " & commit.parents[0])
-        oldSnap = parent.commit.commitContent
-        oldModes = parent.commit.modes
-    result.files = diff_snapshot_files(repo, oldSnap, commit.commitContent, keys, oldModes, commit.modes)
+        parentCommit = parent.commit
+    result.files = diff_commit_pair_files(repo, parentCommit, commit, keys)
+
+proc files_to_rendered(files: seq[CommitFileDiff]): tuple[body, stat: string] =
+    var parts = newSeqOfCap[string](files.len)
+    var rows = newSeqOfCap[StatRow](files.len)
+    for f in files:
+        parts.add(f.patch)
+        rows.add(StatRow(path: f.path, additions: f.additions, deletions: f.deletions, binary: f.binary))
+    finish(parts, rows)
 
 proc render_commit*(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
     ## Unified diff and diffstat of `commit` against its first parent.
     let diffed = diff_commit_files(repo, commit, keys)
     if diffed.error.len > 0:
         return (diffed.error & "\n", "")
-    var parts: seq[string] = @[]
-    var rows: seq[StatRow] = @[]
-    for f in diffed.files:
-        parts.add(f.patch)
-        rows.add(StatRow(path: f.path, additions: f.additions, deletions: f.deletions, binary: f.binary))
-    finish(parts, rows)
+    files_to_rendered(diffed.files)
+
+proc head_state(repo: string, keys: seq[string] = @[]): tuple[tips, modes: Table[string, string]] =
+    result.tips = initTable[string, string]()
+    result.modes = initTable[string, string]()
+    let oid = current_commit_oid(repo)
+    if oid.len == 0:
+        return
+    let loaded = load_commit(oid, repo)
+    if loaded.error.len > 0:
+        echo loaded.error
+        quit(QuitFailure)
+    commit_tips_and_modes(repo, loaded.commit, keys)
+
+proc staged_state(repo: string, head: tuple[tips, modes: Table[string, string]],
+        keys: seq[string]): tuple[tips, modes: Table[string, string]] =
+    result.tips = initTable[string, string]()
+    result.modes = initTable[string, string]()
+    for path, oid in head.tips.pairs:
+        result.tips[path] = oid
+    for path, mode in head.modes.pairs:
+        if is_symlink_mode(mode):
+            result.modes[path] = modeSymlink
+    for path, entry in return_index_as_table(repo).pairs:
+        if not path_selected(path, keys):
+            continue
+        if entry.action == actionDelete:
+            if result.tips.hasKey(path):
+                result.tips.del(path)
+            if result.modes.hasKey(path):
+                result.modes.del(path)
+        else:
+            result.tips[path] = entry.oid
+            let m = normalize_mode(entry.mode)
+            if is_symlink_mode(m):
+                result.modes[path] = modeSymlink
+            elif result.modes.hasKey(path):
+                result.modes.del(path)
 
 proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
-    let head = head_state(repo)
     let index = return_index_as_table(repo)
     var paths: seq[string] = @[]
     for path in index.keys:
-        paths.add(path)
+        if path_selected(path, keys):
+            paths.add(path)
     paths.sort()
+    let head = head_state(repo, if paths.len > 0: paths else: keys)
     var parts: seq[string] = @[]
     var rows: seq[StatRow] = @[]
     for path in paths:
-        if not path_selected(path, keys):
-            continue
         let entry = index[path]
         let oldPresent = head.tips.hasKey(path)
         let oldOid = if oldPresent: head.tips[path] else: ""
@@ -239,60 +239,16 @@ proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
             rows.add(compared.row)
     finish(parts, rows)
 
-proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string] =
-    let staged = staged_state(repo, head_state(repo))
+proc render_worktree_against(repo: string, tips, modes: Table[string, string],
+        extraPaths: seq[string], keys: seq[string]): tuple[body, stat: string] =
     let root = worktree_root(repo)
     var cache = load_statcache(repo)
     var dirCache = initTable[string, bool]()
-    var paths: seq[string] = @[]
-    for path in staged.tips.keys:
-        paths.add(path)
-    paths.sort()
-    var parts: seq[string] = @[]
-    var rows: seq[StatRow] = @[]
-    for path in paths:
-        if not path_selected(path, keys):
-            continue
-        let basePresent = staged.tips.hasKey(path)
-        let baseOid = if basePresent: staged.tips[path] else: ""
-        let baseMode = if basePresent: mode_of(staged.modes, path) else: ""
-        var work = absent_side()
-        if not cached_has_symlink_ancestor(root, path, dirCache):
-            let native = worktree_file(root, path)
-            let st = lstat_entry(native)
-            if st.ok and not st.isDir:
-                let hit = stat_matches(cache, path, st)
-                if hit.hit:
-                    if basePresent and hit.oid == baseOid and hit.mode == baseMode:
-                        continue
-                    work = side_from_worktree(repo, path)
-                else:
-                    work = side_from_worktree(repo, path)
-                    if work.present and not work.missing:
-                        let workOid = hash_contents_for_OID(work.data)
-                        record_stat_from(cache, path, st, workOid, work.mode)
-                        if basePresent and work.mode == baseMode and workOid == baseOid:
-                            continue
-        let oldSide = if basePresent: side_from_oid(repo, baseOid, true, baseMode) else: absent_side()
-        let compared = emit_pair(path, oldSide, work)
-        if compared.changed:
-            parts.add(compared.body)
-            rows.add(compared.row)
-    if cache.dirty:
-        save_statcache(repo, cache)
-    finish(parts, rows)
-
-proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
-    let tips = snapshot_tips(commit.commitContent)
-    let index = return_index_as_table(repo)
-    let root = worktree_root(repo)
-    var cache = load_statcache(repo)
-    var dirCache = initTable[string, bool]()
-    var paths: seq[string] = @[]
+    var paths = newSeqOfCap[string](tips.len + extraPaths.len)
     for path in tips.keys:
         paths.add(path)
-    for path, entry in index.pairs:
-        if entry.action == actionAdd and path notin tips:
+    for path in extraPaths:
+        if path notin tips:
             paths.add(path)
     paths.sort()
     var parts: seq[string] = @[]
@@ -302,7 +258,7 @@ proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tu
             continue
         let oldPresent = tips.hasKey(path)
         let oldOid = if oldPresent: tips[path] else: ""
-        let oldMode = if oldPresent: commit_mode_of(commit, path) else: ""
+        let oldMode = if oldPresent: mode_of(modes, path) else: ""
         var work = absent_side()
         if not cached_has_symlink_ancestor(root, path, dirCache):
             let native = worktree_file(root, path)
@@ -328,6 +284,18 @@ proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tu
         save_statcache(repo, cache)
     finish(parts, rows)
 
+proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string] =
+    let staged = staged_state(repo, head_state(repo, keys), keys)
+    render_worktree_against(repo, staged.tips, staged.modes, @[], keys)
+
+proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
+    let state = commit_tips_and_modes(repo, commit, keys)
+    var extras: seq[string] = @[]
+    for path, entry in return_index_as_table(repo).pairs:
+        if entry.action == actionAdd and path notin state.tips and path_selected(path, keys):
+            extras.add(path)
+    render_worktree_against(repo, state.tips, state.modes, extras, keys)
+
 proc must_ref(name, repo: string): tuple[oid: string, commit: COMMIT] =
     let loaded = load_ref(name, repo)
     if loaded.error.len > 0:
@@ -351,9 +319,7 @@ proc run_diff*(paths: seq[string], staged: bool, fromRef, toRef: string) =
     elif fromRef.len > 0 or toRef.len > 0:
         let left = must_ref(if fromRef.len > 0: fromRef else: "HEAD", repo)
         let right = must_ref(if toRef.len > 0: toRef else: "HEAD", repo)
-        rendered = diff_tips(repo, snapshot_tips(left.commit.commitContent),
-            snapshot_tips(right.commit.commitContent), selected.keys,
-            left.commit.modes, right.commit.modes)
+        rendered = files_to_rendered(diff_commit_pair_files(repo, left.commit, right.commit, selected.keys))
     elif staged:
         rendered = render_staged(repo, selected.keys)
     else:

@@ -34,3 +34,4 @@ tests/test_switches
 tests/test_symlinks
 tests/test_statcache
 tests/test_parallel_add
+tests/test_merkle_trees

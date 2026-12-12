@@ -1,30 +1,30 @@
 import std/[algorithm, os, strutils, tables]
 
 import data, base, hooks, stage, reflog
-import ../lib/[repopath, serializeinteractions, statcache]
-import ../TYPEDEFS/commitObj
+import ../lib/[repopath, serializeinteractions, statcache, treestore]
+import ../TYPEDEFS/[commitObj, indexObj]
 
 proc read_tree_commit(repo: string, commit: COMMIT) =
-    var keys: seq[string] = @[]
-    for key, history in commit.commitContent.pairs:
-        if history.len > 0:
-            keys.add(key)
-    keys.sort()
+    let leaves = walk_commit_entries(repo, commit)
+    var keys = newSeqOfCap[string](leaves.len)
+    var modes = initTable[string, string]()
+    for leaf in leaves:
+        keys.add(leaf.path)
+        if is_symlink_mode(leaf.mode):
+            modes[leaf.path] = modeSymlink
     let root = worktree_root(repo)
-    let checkErr = base.validate_tree_materialization(root, keys, commit.modes)
+    let checkErr = base.validate_tree_materialization(root, keys, modes)
     if checkErr.len > 0:
         echo checkErr
         quit(QuitFailure)
     base.empty_current_directory(repo)
     var cache = init_statcache()
-    for key in keys:
-        let oid = commit.commitContent[key][^1]
-        let mode = commit_mode_of(commit, key)
-        let err = base.write_worktree_entry(repo, key, data.get_object(oid, repo), mode)
+    for leaf in leaves:
+        let err = base.write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
         if err.len > 0:
             echo err
             quit(QuitFailure)
-        record_stat(cache, key, worktree_file(root, key), oid, mode)
+        record_stat(cache, leaf.path, worktree_file(root, leaf.path), leaf.oid, leaf.mode)
     save_statcache(repo, cache)
 
 proc is_hex_prefix(value: string): bool =
@@ -237,20 +237,25 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
             return hookErr
         var diffBase = initTable[string, seq[string]]()
         var diffBaseModes = initTable[string, string]()
+        var diffBaseTree = ""
         if prev.parents.len > 0 and prev.parents[0].len > 0:
             let pCommit = get_commit(prev.parents[0], repo)
-            diffBase = pCommit.commitContent
-            diffBaseModes = pCommit.modes
+            diffBaseTree = pCommit.treeOid
+            if diffBaseTree.len == 0:
+                diffBase = pCommit.commitContent
+                diffBaseModes = pCommit.modes
         let oid = stage.commit_staged(
             finalMsg,
             prev.parents,
-            prev.commitContent,
+            if prev.treeOid.len > 0: initTable[string, seq[string]]() else: prev.commitContent,
             repo,
             allowEmpty = true,
             useDiffBase = true,
             diffBaseSnapshot = diffBase,
             baseModes = prev.modes,
-            diffBaseModes = diffBaseModes)
+            diffBaseModes = diffBaseModes,
+            baseTreeOid = prev.treeOid,
+            diffBaseTreeOid = diffBaseTree)
         if is_oid_hex(oid):
             clear_merge_state(repo)
             record_reflog(headOid, oid, refLabel, "commit (amend): " & commit_subject(finalMsg), repo)
@@ -266,12 +271,15 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
         return hookErr
     var baseSnapshot = initTable[string, seq[string]]()
     var baseModes = initTable[string, string]()
+    var baseTree = ""
     if headOid.len > 0:
         let headCommit = get_commit(headOid, repo)
-        baseSnapshot = headCommit.commitContent
-        baseModes = headCommit.modes
+        baseTree = headCommit.treeOid
+        if baseTree.len == 0:
+            baseSnapshot = headCommit.commitContent
+            baseModes = headCommit.modes
     let oid = stage.commit_staged(finalMsg, parents_for_next_commit(repo), baseSnapshot, repo,
-        baseModes = baseModes)
+        baseModes = baseModes, baseTreeOid = baseTree)
     if is_oid_hex(oid):
         clear_merge_state(repo)
         let actionPrefix = if merging: "commit (merge): " else: "commit: "

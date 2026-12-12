@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import base, commitbase, data, stage
-import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
+import ../lib/[clearing, filehasher, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
@@ -11,7 +11,8 @@ proc fail(message: string) =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc head_state(repo: string): tuple[tips, modes: Table[string, string]] =
+proc head_state(repo: string, filters: seq[string] = @[]): tuple[hasHead: bool,
+        tips, modes: Table[string, string]] =
     result.tips = initTable[string, string]()
     result.modes = initTable[string, string]()
     let oid = current_commit_oid(repo)
@@ -20,8 +21,15 @@ proc head_state(repo: string): tuple[tips, modes: Table[string, string]] =
     let loaded = load_commit(oid, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
-    result.tips = snapshot_tips(loaded.commit.commitContent)
-    result.modes = loaded.commit.modes
+    let st = commit_tips_and_modes(repo, loaded.commit, filters)
+    result.hasHead = true
+    result.tips = st.tips
+    result.modes = st.modes
+
+proc legacy_map_if_unborn(repo: string, hasHead: bool): Table[string, seq[string]] =
+    if hasHead:
+        return initTable[string, seq[string]]()
+    return_forrest_as_table(repo)
 
 proc is_tracked_key(key: string, headTips: Table[string, string],
         objectMap: Table[string, seq[string]], deleted: HashSet[string],
@@ -35,7 +43,7 @@ proc is_tracked_key(key: string, headTips: Table[string, string],
 proc all_tracked_keys(headTips: Table[string, string],
         objectMap: Table[string, seq[string]], deleted: HashSet[string],
         index: Table[string, IndexEntry]): seq[string] =
-    var seen = initHashSet[string]()
+    var seen = initHashSet[string](max(16, headTips.len + index.len))
     for k in headTips.keys():
         if not (index.hasKey(k) and index[k].action == actionDelete):
             seen.incl(k)
@@ -119,21 +127,29 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
     if paths.len == 0:
         fail("requires a path")
     let root = worktree_root(repo)
-    let head = head_state(repo)
-    let headTips = head.tips
-    let objectMap = return_forrest_as_table(repo)
-    let deleted = toHashSet(return_deleted(repo))
-    var index = return_index_as_table(repo)
-    let tracked = all_tracked_keys(headTips, objectMap, deleted, index)
-
-    var targetSet = initHashSet[string]()
+    var normInputs: seq[string] = @[]
+    var filters: seq[string] = @[]
+    var hasDot = false
     for raw in paths:
         let classed = classify_repo_path(raw, root)
         if classed.kind == pathOutside:
             fail("path is outside the repository: " & raw)
         if classed.kind == pathInvalid:
             fail("path is invalid: " & raw)
-        let key = classed.key
+        normInputs.add(classed.key)
+        if classed.key == ".":
+            hasDot = true
+        else:
+            filters.add(classed.key)
+    let head = head_state(repo, if hasDot: @[] else: filters)
+    let headTips = head.tips
+    let objectMap = legacy_map_if_unborn(repo, head.hasHead)
+    let deleted = if head.hasHead: initHashSet[string]() else: toHashSet(return_deleted(repo))
+    var index = return_index_as_table(repo)
+    let tracked = all_tracked_keys(headTips, objectMap, deleted, index)
+
+    var targetSet = initHashSet[string]()
+    for key in normInputs:
         var matched: seq[string] = @[]
         if key != "." and is_tracked_key(key, headTips, objectMap, deleted, index):
             matched.add(key)
@@ -184,9 +200,8 @@ proc run_mv*(args: seq[string], force: bool = false) =
     let root = worktree_root(repo)
     let head = head_state(repo)
     let headTips = head.tips
-    var objectMap = return_forrest_as_table(repo)
-    var deleted = return_deleted(repo)
-    var deletedSet = toHashSet(deleted)
+    let objectMap = legacy_map_if_unborn(repo, head.hasHead)
+    let deletedSet = if head.hasHead: initHashSet[string]() else: toHashSet(return_deleted(repo))
     var index = return_index_as_table(repo)
     let tracked = all_tracked_keys(headTips, objectMap, deletedSet, index)
 
@@ -249,6 +264,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
             fail("destination already exists: " & item.dstKey & " (use --force to overwrite)")
 
     var cache = load_statcache(repo)
+    var newDeleted: seq[string] = @[]
     for item in moves:
         let srcNative = fs(repo, item.srcKey)
         let targetNative = fs(repo, item.dstKey)
@@ -280,22 +296,13 @@ proc run_mv*(args: seq[string], force: bool = false) =
         index[item.dstKey] = IndexEntry(action: actionAdd, oid: newOid, mode: hashed.mode)
         record_stat(cache, item.dstKey, targetNative, newOid, hashed.mode)
 
-        var chain: seq[string] = @[]
-        if objectMap.hasKey(item.srcKey):
-            chain = objectMap[item.srcKey]
-        elif headTips.hasKey(item.srcKey):
-            chain = @[headTips[item.srcKey]]
-        if chain.len == 0 or chain[^1] != newOid:
-            chain.add(newOid)
-        let dstWasTracked = objectMap.hasKey(item.dstKey) and item.dstKey notin deletedSet
-        objectMap[item.dstKey] = chain
-        if (not dstWasTracked) and item.dstKey notin deletedSet:
-            deleted.add(item.dstKey)
-            deletedSet.incl(item.dstKey)
+        let srcTip = if headTips.hasKey(item.srcKey): headTips[item.srcKey] else: ""
+        copy_path_history(repo, item.srcKey, item.dstKey, newOid, hashed.mode, srcTip)
+        if not headTips.hasKey(item.dstKey):
+            newDeleted.add(item.dstKey)
         echo "mv '" & item.srcKey & "' -> '" & item.dstKey & "'"
 
-    serialize_and_write_forrest(objectMap, repo)
-    serialize_and_write_deleted(deleted, repo)
+    update_deleted_incremental(repo, @[], newDeleted)
     serialize_and_write_index(index, repo)
     if cache.dirty:
         save_statcache(repo, cache)
@@ -395,11 +402,11 @@ proc run_clean*(paths: seq[string], dryRun: bool = false, force: bool = false,
     let selected = user_path_keys(paths, root)
     if selected.error.len > 0:
         fail(selected.error)
-    let headTips = head_state(repo).tips
-    let objectMap = return_forrest_as_table(repo)
-    let deleted = toHashSet(return_deleted(repo))
+    let head = head_state(repo)
+    let objectMap = legacy_map_if_unborn(repo, head.hasHead)
+    let deleted = if head.hasHead: initHashSet[string]() else: toHashSet(return_deleted(repo))
     let index = return_index_as_table(repo)
-    let tracked = all_tracked_keys(headTips, objectMap, deleted, index)
+    let tracked = all_tracked_keys(head.tips, objectMap, deleted, index)
     var trackedSet = initHashSet[string](max(16, tracked.len))
     for k in tracked:
         trackedSet.incl(k)

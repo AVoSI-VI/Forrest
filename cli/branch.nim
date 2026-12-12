@@ -1,8 +1,8 @@
 import std/[algorithm, sets, tables]
 
-import data, base, commitbase, reflog
-import ../lib/[repopath, serializeinteractions, statcache]
-import ../TYPEDEFS/commitObj
+import data, base, commitbase, reflog, treediff
+import ../lib/[historystore, repopath, serializeinteractions, statcache, treestore]
+import ../TYPEDEFS/indexObj
 
 proc fail(message: string) =
     echo message
@@ -23,16 +23,14 @@ proc worktree_block*(repoDir: string = ""): string =
     let commit = commitbase.get_commit(oid, repo)
     var cache = load_statcache(repo)
     var dirCache = initTable[string, bool]()
-    for path, history in commit.commitContent.pairs:
-        if history.len == 0:
-            continue
-        if cached_has_symlink_ancestor(root, path, dirCache):
+    for leaf in walk_commit_entries(repo, commit):
+        if cached_has_symlink_ancestor(root, leaf.path, dirCache):
             if cache.dirty:
                 save_statcache(repo, cache)
             return "worktree does not match the current commit"
-        let native = fs(repo, path)
-        let res = resolve_worktree_oid(cache, path, native)
-        if res.error.len > 0 or res.oid != history[^1] or res.mode != commit_mode_of(commit, path):
+        let native = fs(repo, leaf.path)
+        let res = resolve_worktree_oid(cache, leaf.path, native)
+        if res.error.len > 0 or res.oid != leaf.oid or res.mode != leaf.mode:
             if cache.dirty:
                 save_statcache(repo, cache)
             return "worktree does not match the current commit"
@@ -40,35 +38,82 @@ proc worktree_block*(repoDir: string = ""): string =
         save_statcache(repo, cache)
     ""
 
-proc deleted_for_snapshot*(repo: string, snapshot: Table[string, seq[string]]): seq[string] =
-    result = @[]
-    let objectMap = return_forrest_as_table(repo)
-    for path in objectMap.keys():
-        if path notin snapshot:
-            result.add(path)
-
-proc switch_to_commit*(oid, previousOid: string, repoDir: string = "") =
+proc switch_to_commit*(oid, previousOid: string, repoDir: string = "",
+        forceRewriteDirty: bool = false) =
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     let root = worktree_root(repo)
-    var previous = initTable[string, seq[string]]()
-    if previousOid.len > 0:
-        previous = commitbase.get_commit(previousOid, repo).commitContent
     let targetCommit = commitbase.get_commit(oid, repo)
-    let target = targetCommit.commitContent
+
+    if previousOid.len > 0 and not forceRewriteDirty:
+        let prevCommit = commitbase.get_commit(previousOid, repo)
+        let diffs = diff_commits(repo, prevCommit, targetCommit)
+        var removing = initHashSet[string]()
+        var removeList: seq[string] = @[]
+        var writeDiffs: seq[TreeDiffEntry] = @[]
+        var writeKeys: seq[string] = @[]
+        var writeModes = initTable[string, string]()
+        var addedPaths: seq[string] = @[]
+        var deletedPaths: seq[string] = @[]
+        for d in diffs:
+            if not d.newPresent:
+                removing.incl(d.path)
+                removeList.add(d.path)
+                deletedPaths.add(d.path)
+            else:
+                writeDiffs.add(d)
+                writeKeys.add(d.path)
+                if is_symlink_mode(d.newMode):
+                    writeModes[d.path] = modeSymlink
+                if not d.oldPresent:
+                    addedPaths.add(d.path)
+        let checkErr = base.validate_tree_materialization(root, writeKeys, writeModes, removing)
+        if checkErr.len > 0:
+            fail(checkErr)
+        var cache = load_statcache(repo)
+        removeList.sort(proc(a, b: string): int = cmp(b.len, a.len))
+        for path in removeList:
+            let native = fs(repo, path)
+            if native.len > 0 and entry_exists(native):
+                remove_worktree_entry(native)
+                remove_empty_parents(root, native)
+            remove_stat(cache, path)
+        for d in writeDiffs:
+            let err = base.write_worktree_entry(repo, d.path, data.get_object(d.newOid, repo), d.newMode)
+            if err.len > 0:
+                fail(err)
+            record_stat(cache, d.path, fs(repo, d.path), d.newOid, d.newMode)
+        if cache.dirty:
+            save_statcache(repo, cache)
+        update_deleted_incremental(repo, addedPaths, deletedPaths)
+        return
+
     var removing = initHashSet[string]()
     var removeList: seq[string] = @[]
-    for path in previous.keys():
-        if path notin target:
-            removing.incl(path)
-            removeList.add(path)
-    var targetKeys: seq[string] = @[]
-    var keepKeys = initHashSet[string](max(16, target.len))
-    for path, history in target.pairs:
-        if history.len > 0:
-            targetKeys.add(path)
-            keepKeys.incl(path)
-    targetKeys.sort()
-    let checkErr = base.validate_tree_materialization(root, targetKeys, targetCommit.modes, removing)
+    var addedPaths: seq[string] = @[]
+    var deletedPaths: seq[string] = @[]
+    if previousOid.len > 0:
+        let prevCommit = commitbase.get_commit(previousOid, repo)
+        for d in diff_commits(repo, prevCommit, targetCommit):
+            if not d.newPresent:
+                removing.incl(d.path)
+                removeList.add(d.path)
+                deletedPaths.add(d.path)
+            elif not d.oldPresent:
+                addedPaths.add(d.path)
+
+    let targetLeaves = walk_commit_entries(repo, targetCommit)
+    var targetKeys = newSeqOfCap[string](targetLeaves.len)
+    var targetModes = initTable[string, string]()
+    var keepKeys = initHashSet[string](max(16, targetLeaves.len))
+    for leaf in targetLeaves:
+        targetKeys.add(leaf.path)
+        keepKeys.incl(leaf.path)
+        if is_symlink_mode(leaf.mode):
+            targetModes[leaf.path] = modeSymlink
+        if previousOid.len == 0:
+            addedPaths.add(leaf.path)
+
+    let checkErr = base.validate_tree_materialization(root, targetKeys, targetModes, removing)
     if checkErr.len > 0:
         fail(checkErr)
     var cache = load_statcache(repo)
@@ -79,16 +124,23 @@ proc switch_to_commit*(oid, previousOid: string, repoDir: string = "") =
             remove_worktree_entry(native)
             remove_empty_parents(root, native)
         remove_stat(cache, path)
-    for path in targetKeys:
-        let history = target[path]
-        let mode = commit_mode_of(targetCommit, path)
-        let err = base.write_worktree_entry(repo, path, data.get_object(history[^1], repo), mode)
+
+    var dirCache = initTable[string, bool]()
+    for leaf in targetLeaves:
+        let native = fs(repo, leaf.path)
+        if forceRewriteDirty and not cached_has_symlink_ancestor(root, leaf.path, dirCache):
+            let st = lstat_entry(native)
+            if st.ok and not st.isDir:
+                let hit = stat_matches(cache, leaf.path, st)
+                if hit.hit and hit.oid == leaf.oid and hit.mode == leaf.mode:
+                    continue
+        let err = base.write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
         if err.len > 0:
             fail(err)
-        record_stat(cache, path, fs(repo, path), history[^1], mode)
+        record_stat(cache, leaf.path, native, leaf.oid, leaf.mode)
     prune_statcache(cache, keepKeys)
     save_statcache(repo, cache)
-    serialize_and_write_deleted(deleted_for_snapshot(repo, target), repo)
+    update_deleted_incremental(repo, addedPaths, deletedPaths)
 
 proc list_branches*() =
     let repo = open_repo()

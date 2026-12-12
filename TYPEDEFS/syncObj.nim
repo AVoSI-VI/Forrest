@@ -17,10 +17,12 @@ type
 
   SyncMissingReq* = object
     want_commits*: seq[string]
+    want_trees*: seq[string]
     want_blobs*: seq[string]
 
   SyncMissingResp* = object
     commits*: seq[SyncObjectItem]
+    trees*: seq[SyncObjectItem]
     blobs*: seq[SyncObjectItem]
 
   SyncPushReq* = object
@@ -28,7 +30,9 @@ type
     old_oid*: string
     new_oid*: string
     force*: bool
+    stage_only*: bool
     commits*: seq[SyncObjectItem]
+    trees*: seq[SyncObjectItem]
     blobs*: seq[SyncObjectItem]
     tags*: Table[string, TagObj]
 
