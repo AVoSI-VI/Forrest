@@ -1,6 +1,6 @@
 # Forrest
 
-**Version 1.0**
+**Version 1.0.2**
 
 Forrest is a fast, Git-inspired version control system written in Nim that treats individual files and their histories as first-class objects. It ships both as a standalone CLI and as an optional self-hosted web hub (`Forrest-web`) with repository browsing, diffs, HTTP sync, issues, pull requests, moderation tools, and live UI customization.
 
@@ -9,6 +9,29 @@ Forrest is a fast, Git-inspired version control system written in Nim that treat
 ## Why Forrest?
 
 Git is great at what it does, but working with single files inside massive repositories can get painfully slow when the entire repository tree is treated as one giant snapshot. Forrest tracks per-file object IDs (`OID`s) directly, keeping single-file history lookups, file rollbacks, sparse single-file clones, and commits snappy even in repositories with tens of millions of files (original Python benchmarks completed commits in under 30 seconds on a 25-million-file repo, and the Nim rewrite takes it further with sharded, compressed object storage).
+
+## Benchmarks
+
+Head-to-head comparison of **Forrest 1.0.2** vs **Git 2.43.0** on the Linux kernel worktree (`torvalds/linux`, **97,401 entries**: 97,295 regular files, 6,336 directories, 94 file symlinks, 12 directory symlinks, ~1.68 GB). Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, with default configuration for both tools (median of 3 runs):
+
+| Task | Git 2.43.0 (s) | Forrest 1.0.2 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `init` | 0.000 | 0.000 | — | 3.89 | 3.87 |
+| `add .` (97,401 entries) | 18.210 | **8.770** | **0.48x** | 40.07 | 394.40 |
+| `status` (everything staged) | 0.160 | 0.530 | 3.31x | 39.77 | 118.15 |
+| `commit` (initial, 97,401 entries) | 5.320 | **0.820** | **0.15x** | 106.86 | 163.29 |
+| `status` (clean) | 0.150 | 0.500 | 3.33x | 29.81 | 100.76 |
+| `diff` (1 dirty file, `init/main.c`) | 0.010 | **0.000** | **<0.5x** | 29.61 | 4.69 |
+| `add` (1 file, `init/main.c`) | 0.070 | 0.170 | 2.43x | 29.34 | 72.97 |
+| `status` (1 file staged) | 0.220 | 0.500 | 2.27x | 29.85 | 100.91 |
+| `commit` (1 file) | 0.070 | **0.000** | **<0.1x** | 30.09 | 4.67 |
+| `log --oneline -5` | 0.000 | 0.000 | — | 4.60 | 4.19 |
+| `diff HEAD~1 HEAD -- init/main.c` | 0.000 | 0.000 | — | 5.06 | 5.50 |
+
+**Metadata directory size** (after 2 commits, loose objects, 0 packs):
+
+- **Git `.git`**: `369.8 MiB` (`387,748,733` bytes, 103,094 files)
+- **Forrest `.Forrest`**: **`327.9 MiB`** (`343,853,735` bytes, 103,076 files — **11.3% smaller**)
 
 ## Quick Start (CLI)
 
