@@ -1,7 +1,8 @@
-import std/[algorithm, os, tables]
+import std/[algorithm, sets, tables]
 
 import data, base, commitbase, reflog
 import ../lib/[filehasher, repopath, serializeinteractions]
+import ../TYPEDEFS/commitObj
 
 proc fail(message: string) =
     echo message
@@ -18,14 +19,19 @@ proc worktree_block*(repoDir: string = ""): string =
     let oid = current_commit_oid(repo)
     if oid.len == 0:
         return ""
-    let snapshot = commitbase.get_commit(oid, repo).commitContent
-    for path, history in snapshot.pairs:
+    let root = worktree_root(repo)
+    let commit = commitbase.get_commit(oid, repo)
+    for path, history in commit.commitContent.pairs:
         if history.len == 0:
             continue
-        let native = fs(repo, path)
-        if native.len == 0 or not fileExists(native):
+        if not worktree_entry_exists(root, path):
             return "worktree does not match the current commit"
-        if hash_file_contents_for_OID(native) != history[^1]:
+        let native = fs(repo, path)
+        try:
+            let h = hash_worktree_entry(native)
+            if h.oid != history[^1] or h.mode != commit_mode_of(commit, path):
+                return "worktree does not match the current commit"
+        except CatchableError:
             return "worktree does not match the current commit"
     ""
 
@@ -38,20 +44,38 @@ proc deleted_for_snapshot*(repo: string, snapshot: Table[string, seq[string]]): 
 
 proc switch_to_commit*(oid, previousOid: string, repoDir: string = "") =
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
+    let root = worktree_root(repo)
     var previous = initTable[string, seq[string]]()
     if previousOid.len > 0:
         previous = commitbase.get_commit(previousOid, repo).commitContent
-    let target = commitbase.get_commit(oid, repo).commitContent
-    for path, history in target.pairs:
-        if history.len == 0:
-            continue
-        base.write_worktree_file(repo, path, data.get_object(history[^1], repo))
+    let targetCommit = commitbase.get_commit(oid, repo)
+    let target = targetCommit.commitContent
+    var removing = initHashSet[string]()
+    var removeList: seq[string] = @[]
     for path in previous.keys():
-        if path in target:
-            continue
+        if path notin target:
+            removing.incl(path)
+            removeList.add(path)
+    var targetKeys: seq[string] = @[]
+    for path, history in target.pairs:
+        if history.len > 0:
+            targetKeys.add(path)
+    targetKeys.sort()
+    let checkErr = base.validate_tree_materialization(root, targetKeys, targetCommit.modes, removing)
+    if checkErr.len > 0:
+        fail(checkErr)
+    removeList.sort(proc(a, b: string): int = cmp(b.len, a.len))
+    for path in removeList:
         let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
-            removeFile(native)
+        if native.len > 0 and entry_exists(native):
+            remove_worktree_entry(native)
+            remove_empty_parents(root, native)
+    for path in targetKeys:
+        let history = target[path]
+        let err = base.write_worktree_entry(repo, path, data.get_object(history[^1], repo),
+            commit_mode_of(targetCommit, path))
+        if err.len > 0:
+            fail(err)
     serialize_and_write_deleted(deleted_for_snapshot(repo, target), repo)
 
 proc list_branches*() =
@@ -181,12 +205,13 @@ proc checkout_branch*(tag: string, create: bool = false) =
         let prevLabel = current_ref_label(repo)
         let previous = current_commit_oid(repo)
         let target = branches[tag]
-        write_head(tag, repo)
         if target.len == 0:
+            write_head(tag, repo)
             record_reflog(previous, target, tag, "checkout: moving from " & prevLabel & " to " & tag, repo)
             echo "switched to " & tag
             return
         switch_to_commit(target, previous, repo)
+        write_head(tag, repo)
         record_reflog(previous, target, tag, "checkout: moving from " & prevLabel & " to " & tag, repo)
         echo "switched to " & tag
         return

@@ -4,7 +4,7 @@ import jsony, mummy
 
 import ../cli/[commitbase, data, hooks]
 import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
-import ../TYPEDEFS/[commitObj, syncObj, tagObj]
+import ../TYPEDEFS/[commitObj, indexObj, syncObj, tagObj]
 import auth, config, errors, middleware, routes_repos_meta, vcs_service
 import store/store_iface
 
@@ -80,6 +80,12 @@ proc validateCommitPayload(oid, raw: string): COMMIT {.gcsafe.} =
     for blobOid in history:
       if blobOid.len > 0 and not is_oid_hex(blobOid):
         raise errBadRequest("input.invalid", "invalid change oid in commit " & oid)
+  for k, modeVal in result.modes.pairs:
+    let classed = normalize_bare_repo_path(k)
+    if classed.kind != pathOk or classed.key == ".":
+      raise errBadRequest("path.invalid", "invalid mode path in commit " & oid & ": " & k)
+    if modeVal != modeRegular and modeVal != modeSymlink:
+      raise errBadRequest("input.invalid", "invalid file mode in commit " & oid & ": " & modeVal)
 
 proc loadCommitFromPendingOrDisk(repoDir: string,
     pending: Table[string, COMMIT], oid: string): tuple[ok: bool, commit: COMMIT] {.gcsafe.} =
@@ -124,6 +130,7 @@ proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
   let headOid = branches.getOrDefault(headBranch, current_commit_oid(repo.diskPath))
 
   var sparseOids = initTable[string, seq[string]]()
+  var sparseModes = initTable[string, string]()
   let rawPaths = req.queryParams["paths"].strip()
   if rawPaths.len > 0:
     var requestedKeys: seq[string] = @[]
@@ -152,13 +159,16 @@ proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
       if oids.len == 0:
         raise errNotFound("blob.not_found", "file not found: " & displayPath(key))
       sparseOids[key] = oids
+      if is_symlink_mode(commit_mode_of(loaded.commit, key)):
+        sparseModes[key] = modeSymlink
 
   let dto = SyncRefsResp(
     head: headBranch,
     head_oid: headOid,
     branches: branches,
     tags: tags,
-    sparse_oids: sparseOids
+    sparse_oids: sparseOids,
+    sparse_modes: sparseModes
   )
   respondJson(req, 200, dto.toJson())
 

@@ -1,7 +1,7 @@
-import std/[os, strutils, tables]
+import std/[algorithm, os, strutils, tables]
 
 import ../lib/[repopath, serializeinteractions]
-import ../TYPEDEFS/indexObj
+import ../TYPEDEFS/[commitObj, indexObj]
 import ./[base, commitbase, data, remote, sync]
 
 proc resolve_clone_target(remoteRepoTag: string): tuple[repo, alias, target, error: string] =
@@ -95,13 +95,17 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
     if srcRepo.len == 0:
         return "local remote not found: " & target
     var sourceMap = initTable[string, seq[string]]()
+    var sourceModes = initTable[string, string]()
     let headOid = current_commit_oid(srcRepo)
     if headOid.len > 0 and data.has_commit(headOid, srcRepo):
-        sourceMap = get_commit(headOid, srcRepo).commitContent
+        let headCommit = get_commit(headOid, srcRepo)
+        sourceMap = headCommit.commitContent
+        sourceModes = headCommit.modes
     else:
         sourceMap = return_forrest_as_table(srcRepo)
 
     var sparseMap = initTable[string, seq[string]]()
+    var sparseModes = initTable[string, string]()
     for raw in rawPaths:
         let trimmed = raw.strip()
         if trimmed.len == 0:
@@ -112,6 +116,8 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
         if not sourceMap.hasKey(classed.key) or sourceMap[classed.key].len == 0:
             return "file not found in remote: " & trimmed
         sparseMap[classed.key] = sourceMap[classed.key]
+        if is_symlink_mode(mode_of(sourceModes, classed.key)):
+            sparseModes[classed.key] = modeSymlink
 
     if sparseMap.len == 0:
         return "clone_file_sparse requires at least one file path"
@@ -128,8 +134,19 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
     remote.set_remote(alias, target, repo)
     remote.set_remote("parent", target, repo)
 
-    for pathKey, oids in sparseMap.pairs:
-        base.write_worktree_file(repo, pathKey, data.get_object(oids[^1], repo))
+    var sparseKeys: seq[string] = @[]
+    for pathKey in sparseMap.keys():
+        sparseKeys.add(pathKey)
+    sparseKeys.sort()
+    let checkErr = base.validate_tree_materialization(worktree_root(repo), sparseKeys, sparseModes)
+    if checkErr.len > 0:
+        return checkErr
+    for pathKey in sparseKeys:
+        let err = base.write_worktree_entry(repo, pathKey,
+            data.get_object(sparseMap[pathKey][^1], repo),
+            mode_of(sparseModes, pathKey))
+        if err.len > 0:
+            return err
     ""
 
 proc clone_file_sparse*(remoteRepoTag: string, fileAndPath: string, token: string = "") =

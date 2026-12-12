@@ -1,10 +1,13 @@
-import std/[algorithm, os, tables, times]
+import std/[algorithm, tables, times]
 
 import jsony
 
 import data, configcmd
 import ../lib/[clearing, filehasher, repopath, serializeinteractions]
 import ../TYPEDEFS/[indexObj, commitObj]
+
+type
+    BaselineEntry* = tuple[oid, mode: string]
 
 proc require_repo(): string =
     result = find_repo_dir()
@@ -14,28 +17,32 @@ proc require_repo(): string =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc stage_add*(repo: string, index: var Table[string, IndexEntry], key: string) =
+proc stage_add*(repo: string, index: var Table[string, IndexEntry], key: string): bool =
     let native = fs(repo, key)
-    let oid = data.hash_object(native, repo)
-    index[key] = IndexEntry(action: actionAdd, oid: oid)
+    let res = data.hash_entry_object(native, repo)
+    if res.error.len > 0:
+        echo res.error
+        return false
+    index[key] = IndexEntry(action: actionAdd, oid: res.oid, mode: res.mode)
+    true
 
 proc stage_delete*(index: var Table[string, IndexEntry], key: string) =
-    index[key] = IndexEntry(action: actionDelete, oid: "")
+    index[key] = IndexEntry(action: actionDelete, oid: "", mode: "")
 
 proc latest_oid(history: seq[string]): string =
     if history.len == 0:
         return ""
     history[^1]
 
-proc head_baseline_tips*(repo: string): Table[string, string] =
-    result = initTable[string, string]()
+proc head_baseline*(repo: string): Table[string, BaselineEntry] =
+    result = initTable[string, BaselineEntry]()
     let headOid = current_commit_oid(repo)
     if headOid.len > 0:
         try:
-            let snap = data.load_commit_obj(headOid, repo).commitContent
-            for path, history in snap.pairs:
+            let c = data.load_commit_obj(headOid, repo)
+            for path, history in c.commitContent.pairs:
                 if history.len > 0:
-                    result[path] = history[^1]
+                    result[path] = (history[^1], commit_mode_of(c, path))
             return
         except CatchableError:
             discard
@@ -44,30 +51,45 @@ proc head_baseline_tips*(repo: string): Table[string, string] =
     for path, history in objectMap.pairs:
         if path in deleted or history.len == 0:
             continue
-        result[path] = history[^1]
+        result[path] = (history[^1], modeRegular)
 
-proc stage_missing_tracked(repo: string, index: var Table[string, IndexEntry], baseline: Table[string, string], dirKey: string) =
+proc head_baseline_tips*(repo: string): Table[string, string] =
+    result = initTable[string, string]()
+    for path, entry in head_baseline(repo).pairs:
+        result[path] = entry.oid
+
+proc stage_missing_tracked(repo: string, index: var Table[string, IndexEntry],
+        baseline: Table[string, BaselineEntry], dirKey: string) =
+    let root = worktree_root(repo)
     for path in baseline.keys():
         if not path_is_under(dirKey, path):
             continue
-        let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
+        if worktree_entry_exists(root, path):
             continue
         stage_delete(index, path)
 
-proc stage_directory(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry], baseline: Table[string, string], dirKey: string) =
+proc stage_directory(repo: string, matcher: ClearingMatcher,
+        index: var Table[string, IndexEntry],
+        baseline: Table[string, BaselineEntry], dirKey: string): bool =
     let root = worktree_root(repo)
     let start = fs(repo, dirKey)
-    if start.len == 0 or not dirExists(start):
-        return
-    for native in walk_worktree(start).files:
-        let key = normalize_repo_path(native, root)
+    if start.len == 0 or not is_real_dir(start):
+        return true
+    result = true
+    let walked = walk_worktree_entries(root, dirKey)
+    for err in walked.errors:
+        echo err
+        result = false
+    for item in walked.entries:
+        let key = item.key
         if key.len == 0 or key == "." or is_ignored(matcher, key, false):
             continue
-        stage_add(repo, index, key)
+        if not stage_add(repo, index, key):
+            result = false
     stage_missing_tracked(repo, index, baseline, dirKey)
 
-proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry], baseline: Table[string, string], raw: string): bool =
+proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry],
+        baseline: Table[string, BaselineEntry], raw: string): bool =
     let root = worktree_root(repo)
     let classed = classify_repo_path(raw, root)
     if classed.kind == pathOutside:
@@ -78,18 +100,16 @@ proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, In
         return false
     let key = classed.key
     let native = fs(repo, key)
-    if key != "." and dirExists(native) and is_ignored(matcher, key, true):
+    if key != "." and is_real_dir(native) and is_ignored(matcher, key, true):
         echo "path is ignored: " & key
         return true
-    if fileExists(native) and is_ignored(matcher, key, false):
+    if entry_exists(native) and is_ignored(matcher, key, false):
         echo "path is ignored: " & key
         return true
-    if key == "." or dirExists(native):
-        stage_directory(repo, matcher, index, baseline, key)
-        return true
-    if fileExists(native):
-        stage_add(repo, index, key)
-        return true
+    if key == "." or is_real_dir(native):
+        return stage_directory(repo, matcher, index, baseline, key)
+    if entry_exists(native):
+        return stage_add(repo, index, key)
     if baseline.hasKey(key):
         stage_delete(index, key)
         return true
@@ -101,9 +121,9 @@ proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, In
     true
 
 proc add_paths*(paths: seq[string]) =
-    ## stages files or directories for the next commit
+    ## stages files, symlinks, or directories for the next commit
     ##
-    ## a missing tracked file is staged for deletion
+    ## a missing tracked path is staged for deletion
     let repo = require_repo()
     if repo.len == 0:
         quit(QuitFailure)
@@ -111,7 +131,7 @@ proc add_paths*(paths: seq[string]) =
         echo "requires a path"
         quit(QuitFailure)
     var index = return_index_as_table(repo)
-    let baseline = head_baseline_tips(repo)
+    let baseline = head_baseline(repo)
     let matcher = load_clearing(repo)
     var failed = false
     for raw in paths:
@@ -185,7 +205,7 @@ proc show_status*() =
     if repo.len == 0:
         quit(QuitFailure)
     let index = return_index_as_table(repo)
-    let baseline = head_baseline_tips(repo)
+    let baseline = head_baseline(repo)
     let matcher = load_clearing(repo)
     let root = worktree_root(repo)
 
@@ -197,32 +217,45 @@ proc show_status*() =
             stagedDeleted.add(path)
         elif not baseline.hasKey(path):
             stagedNew.add(path)
-        elif baseline[path] != entry.oid:
+        elif baseline[path].oid != entry.oid or baseline[path].mode != normalize_mode(entry.mode):
             stagedModified.add(path)
 
     var unstagedModified: seq[string] = @[]
     var untracked: seq[string] = @[]
-    for native in walk_worktree(root).files:
-        let path = normalize_repo_path(native, root)
+    var hadError = false
+    let walked = walk_worktree_entries(root)
+    for err in walked.errors:
+        echo err
+        hadError = true
+    for item in walked.entries:
+        let path = item.key
         if path.len == 0 or path == "." or is_ignored(matcher, path, false):
             continue
-        let workOid = hash_file_contents_for_OID(native)
+        var workOid = ""
+        var workMode = modeRegular
+        try:
+            let h = hash_worktree_entry(item.native)
+            workOid = h.oid
+            workMode = h.mode
+        except CatchableError as e:
+            echo "cannot read " & path & ": " & e.msg
+            hadError = true
+            continue
         if index.hasKey(path):
             let entry = index[path]
             if entry.action == actionDelete:
                 untracked.add(path)
-            elif entry.oid != workOid:
+            elif entry.oid != workOid or normalize_mode(entry.mode) != workMode:
                 unstagedModified.add(path)
         elif baseline.hasKey(path):
-            if baseline[path] != workOid:
+            if baseline[path].oid != workOid or baseline[path].mode != workMode:
                 unstagedModified.add(path)
         else:
             untracked.add(path)
 
     var unstagedDeleted: seq[string] = @[]
     for path in baseline.keys():
-        let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
+        if worktree_entry_exists(root, path):
             continue
         if index.hasKey(path) and index[path].action == actionDelete:
             continue
@@ -230,8 +263,7 @@ proc show_status*() =
     for path, entry in index.pairs:
         if entry.action != actionAdd or baseline.hasKey(path):
             continue
-        let native = fs(repo, path)
-        if native.len == 0 or not fileExists(native):
+        if not worktree_entry_exists(root, path):
             unstagedDeleted.add(path)
 
     echo "Staged:"
@@ -243,6 +275,8 @@ proc show_status*() =
     echo_kind("deleted", unstagedDeleted)
     echo "Untracked:"
     echo_plain(untracked)
+    if hadError:
+        quit(QuitFailure)
 
 proc rfc3339_utc_now*(): string =
     now().utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'")
@@ -252,19 +286,28 @@ proc copy_snapshot(source: Table[string, seq[string]]): Table[string, seq[string
     for path, history in source.pairs:
         result[path] = history
 
+proc copy_modes(source: Table[string, string], snapshot: Table[string, seq[string]]): Table[string, string] =
+    result = initTable[string, string]()
+    for path, mode in source.pairs:
+        if snapshot.hasKey(path) and is_symlink_mode(mode):
+            result[path] = modeSymlink
+
 proc commit_staged*(message: string, parents: seq[string],
         baseSnapshot: Table[string, seq[string]], repoDir: string = "",
         allowEmpty: bool = false,
         useDiffBase: bool = false,
         diffBaseSnapshot: Table[string, seq[string]] = initTable[string, seq[string]](),
         authorName: string = "",
-        authorEmail: string = ""): string =
+        authorEmail: string = "",
+        baseModes: Table[string, string] = initTable[string, string](),
+        diffBaseModes: Table[string, string] = initTable[string, string]()): string =
     let repo = resolve_repo_dir(repoDir)
     let index = return_index_as_table(repo)
     if index.len == 0 and parents.len < 2 and not allowEmpty:
         return "nothing to commit"
     var objectMap = return_forrest_as_table(repo)
     var snapshot = copy_snapshot(baseSnapshot)
+    var modes = copy_modes(baseModes, snapshot)
     var changes: Table[string, seq[string]] = initTable[string, seq[string]]()
 
     for path, entry in index.pairs:
@@ -272,18 +315,27 @@ proc commit_staged*(message: string, parents: seq[string],
             if snapshot.hasKey(path):
                 snapshot.del(path)
                 changes[path] = @[]
+            if modes.hasKey(path):
+                modes.del(path)
         elif entry.action == actionAdd:
+            let entryMode = normalize_mode(entry.mode)
+            let prevMode = mode_of(modes, path)
             var history = if snapshot.hasKey(path): snapshot[path] else: @[]
             let wasAbsent = not snapshot.hasKey(path)
+            let modeChanged = (not wasAbsent) and (prevMode != entryMode)
             if wasAbsent and objectMap.hasKey(path) and objectMap[path].len > 0:
                 history = objectMap[path]
             if history.len == 0 or history[^1] != entry.oid:
                 history.add(entry.oid)
                 snapshot[path] = history
                 changes[path] = @[entry.oid]
-            elif wasAbsent:
+            elif wasAbsent or modeChanged:
                 snapshot[path] = history
                 changes[path] = @[entry.oid]
+            if is_symlink_mode(entryMode):
+                modes[path] = modeSymlink
+            elif modes.hasKey(path):
+                modes.del(path)
             if not objectMap.hasKey(path):
                 objectMap[path] = @[entry.oid]
             elif objectMap[path].len == 0 or objectMap[path][^1] != entry.oid:
@@ -294,7 +346,9 @@ proc commit_staged*(message: string, parents: seq[string],
         for path, history in snapshot.pairs:
             let curTip = latest_oid(history)
             let baseTip = if diffBaseSnapshot.hasKey(path): latest_oid(diffBaseSnapshot[path]) else: ""
-            if curTip != baseTip:
+            let curMode = mode_of(modes, path)
+            let baseMode = if diffBaseSnapshot.hasKey(path): mode_of(diffBaseModes, path) else: ""
+            if curTip != baseTip or curMode != baseMode:
                 changes[path] = @[curTip]
         for path in diffBaseSnapshot.keys():
             if not snapshot.hasKey(path):
@@ -324,6 +378,7 @@ proc commit_staged*(message: string, parents: seq[string],
         timestamp: rfc3339_utc_now(),
         commitContent: snapshot,
         changes: changes,
+        modes: modes,
         parents: parents)
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
     update_head_oid(oid, repo)

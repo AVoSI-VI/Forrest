@@ -3,7 +3,7 @@ import std/[algorithm, base64, httpclient, json, sets, strutils, tables]
 import jsony
 
 import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
-import ../TYPEDEFS/[commitObj, syncObj]
+import ../TYPEDEFS/[commitObj, indexObj, syncObj]
 import commitbase, configcmd, data
 
 const
@@ -89,6 +89,12 @@ proc fetch_missing_objects*(baseUrl, token, repoDir: string,
         let classed = normalize_bare_repo_path(pathKey)
         if classed.kind != pathOk or classed.key == ".":
           return (@[], result.blobs, "unsafe path in remote commit: " & pathKey)
+      for pathKey, modeVal in cObj.modes.pairs:
+        let classed = normalize_bare_repo_path(pathKey)
+        if classed.kind != pathOk or classed.key == ".":
+          return (@[], result.blobs, "unsafe mode path in remote commit: " & pathKey)
+        if modeVal != modeRegular and modeVal != modeSymlink:
+          return (@[], result.blobs, "invalid mode in remote commit: " & modeVal)
       data.write_commit_raw(item.oid, dec.raw, repoDir)
       result.commits.add((item.oid, cObj))
     cIdx = cEnd

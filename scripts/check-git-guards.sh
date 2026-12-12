@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fail if PLAN.md, EXTMPLT.md, or history/ is tracked or staged.
+# Fail if PLAN.md, EXTMPLT.md, history/, or bench/ is tracked or staged.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,7 +14,7 @@ status=0
 
 is_forbidden() {
   case "$1" in
-    PLAN.md|EXTMPLT.md|history|history/*) return 0 ;;
+    PLAN.md|EXTMPLT.md|history|history/*|bench|bench/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -29,14 +29,14 @@ while IFS= read -r path; do
   if is_forbidden "$path"; then
     report "tracked: ${path}"
   fi
-done < <(git ls-files -- PLAN.md EXTMPLT.md history history/)
+done < <(git ls-files -- PLAN.md EXTMPLT.md history history/ bench bench/)
 
 while IFS= read -r path; do
   [[ -z "$path" ]] && continue
   if is_forbidden "$path"; then
     report "staged: ${path}"
   fi
-done < <(git diff --cached --name-only -- PLAN.md EXTMPLT.md history history/)
+done < <(git diff --cached --name-only -- PLAN.md EXTMPLT.md history history/ bench bench/)
 
 if (( status == 0 )); then
   echo "git guards ok"

@@ -4,12 +4,24 @@ import data, base, hooks, stage, reflog
 import ../lib/[repopath, serializeinteractions]
 import ../TYPEDEFS/commitObj
 
-proc read_tree_commit(repo: string, commitContent: Table[string, seq[string]]) =
+proc read_tree_commit(repo: string, commit: COMMIT) =
+    var keys: seq[string] = @[]
+    for key, history in commit.commitContent.pairs:
+        if history.len > 0:
+            keys.add(key)
+    keys.sort()
+    let checkErr = base.validate_tree_materialization(worktree_root(repo), keys, commit.modes)
+    if checkErr.len > 0:
+        echo checkErr
+        quit(QuitFailure)
     base.empty_current_directory(repo)
-    for key, history in commitContent.pairs:
-        if history.len == 0:
-            continue
-        base.write_worktree_file(repo, key, data.get_object(history[^1], repo))
+    for key in keys:
+        let err = base.write_worktree_entry(repo, key,
+            data.get_object(commit.commitContent[key][^1], repo),
+            commit_mode_of(commit, key))
+        if err.len > 0:
+            echo err
+            quit(QuitFailure)
 
 proc is_hex_prefix(value: string): bool =
     if value.len < 8 or value.len >= 64:
@@ -220,8 +232,11 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
         if hookErr.len > 0:
             return hookErr
         var diffBase = initTable[string, seq[string]]()
+        var diffBaseModes = initTable[string, string]()
         if prev.parents.len > 0 and prev.parents[0].len > 0:
-            diffBase = get_commit(prev.parents[0], repo).commitContent
+            let pCommit = get_commit(prev.parents[0], repo)
+            diffBase = pCommit.commitContent
+            diffBaseModes = pCommit.modes
         let oid = stage.commit_staged(
             finalMsg,
             prev.parents,
@@ -229,7 +244,9 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
             repo,
             allowEmpty = true,
             useDiffBase = true,
-            diffBaseSnapshot = diffBase)
+            diffBaseSnapshot = diffBase,
+            baseModes = prev.modes,
+            diffBaseModes = diffBaseModes)
         if is_oid_hex(oid):
             clear_merge_state(repo)
             record_reflog(headOid, oid, refLabel, "commit (amend): " & commit_subject(finalMsg), repo)
@@ -244,9 +261,13 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
     if hookErr.len > 0:
         return hookErr
     var baseSnapshot = initTable[string, seq[string]]()
+    var baseModes = initTable[string, string]()
     if headOid.len > 0:
-        baseSnapshot = get_commit(headOid, repo).commitContent
-    let oid = stage.commit_staged(finalMsg, parents_for_next_commit(repo), baseSnapshot, repo)
+        let headCommit = get_commit(headOid, repo)
+        baseSnapshot = headCommit.commitContent
+        baseModes = headCommit.modes
+    let oid = stage.commit_staged(finalMsg, parents_for_next_commit(repo), baseSnapshot, repo,
+        baseModes = baseModes)
     if is_oid_hex(oid):
         clear_merge_state(repo)
         let actionPrefix = if merging: "commit (merge): " else: "commit: "
@@ -259,4 +280,4 @@ proc checkout_commit*(oid: string, repoDir: string = "") =
     if loaded.error.len > 0:
         echo loaded.error
         quit(QuitFailure)
-    read_tree_commit(repo, loaded.commit.commitContent)
+    read_tree_commit(repo, loaded.commit)

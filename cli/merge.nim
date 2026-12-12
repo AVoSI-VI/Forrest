@@ -2,7 +2,7 @@ import std/[algorithm, os, tables]
 
 import data, base, branch, commitbase, reflog
 import ../lib/[repopath, serializeinteractions]
-import ../TYPEDEFS/indexObj
+import ../TYPEDEFS/[commitObj, indexObj]
 
 type
     ConflictEntry* = object
@@ -12,6 +12,7 @@ type
 
     ThreeWayResult* = object
         adds*: Table[string, string]
+        addModes*: Table[string, string]
         deletes*: seq[string]
         conflicts*: seq[ConflictEntry]
 
@@ -64,19 +65,26 @@ proc side_text*(repo, oid: string): string =
         return ""
     data.get_object(oid, repo)
 
-proc take_add(repo: string, index: var Table[string, IndexEntry], path, oid: string) =
-    base.write_worktree_file(repo, path, data.get_object(oid, repo))
-    index[path] = IndexEntry(action: actionAdd, oid: oid)
+proc take_add(repo: string, index: var Table[string, IndexEntry], path, oid, mode: string) =
+    let normMode = normalize_mode(mode)
+    let err = base.write_worktree_entry(repo, path, data.get_object(oid, repo), normMode)
+    if err.len > 0:
+        echo err
+        quit(QuitFailure)
+    index[path] = IndexEntry(action: actionAdd, oid: oid, mode: normMode)
 
 proc take_delete(repo: string, index: var Table[string, IndexEntry], path: string) =
+    let root = worktree_root(repo)
     let native = fs(repo, path)
-    if native.len > 0 and fileExists(native):
-        removeFile(native)
-    index[path] = IndexEntry(action: actionDelete, oid: "")
+    if native.len > 0 and entry_exists(native):
+        remove_worktree_entry(native)
+        remove_empty_parents(root, native)
+    index[path] = IndexEntry(action: actionDelete, oid: "", mode: "")
 
 type
     ComputedMerge* = object
         snapshot*: Table[string, seq[string]]
+        modes*: Table[string, string]
         updates*: ThreeWayResult
         error*: string
 
@@ -85,31 +93,53 @@ proc copy_history(history: seq[string]): seq[string] =
     for oid in history:
         result.add(oid)
 
-proc apply_updates_to_snapshot(ourSnap: Table[string, seq[string]], updates: ThreeWayResult): Table[string, seq[string]] =
-    ## Ours, plus clean adds and deletes. Conflicted paths keep our history.
-    result = initTable[string, seq[string]]()
+proc apply_updates_to_snapshot(ourSnap: Table[string, seq[string]],
+        ourModes: Table[string, string],
+        updates: ThreeWayResult): tuple[snap: Table[string, seq[string]], modes: Table[string, string]] =
+    ## Ours, plus clean adds and deletes. Conflicted paths keep our history and mode.
+    result.snap = initTable[string, seq[string]]()
+    result.modes = initTable[string, string]()
     for path, history in ourSnap.pairs:
-        result[path] = copy_history(history)
+        result.snap[path] = copy_history(history)
+    for path, m in ourModes.pairs:
+        if result.snap.hasKey(path) and is_symlink_mode(m):
+            result.modes[path] = modeSymlink
     for path, oid in updates.adds.pairs:
-        var history = if result.hasKey(path): result[path] else: @[]
+        var history = if result.snap.hasKey(path): result.snap[path] else: @[]
         if history.len == 0 or history[^1] != oid:
             history.add(oid)
-        result[path] = history
+        result.snap[path] = history
+        let m = mode_of(updates.addModes, path)
+        if is_symlink_mode(m):
+            result.modes[path] = modeSymlink
+        elif result.modes.hasKey(path):
+            result.modes.del(path)
     for path in updates.deletes:
-        if result.hasKey(path):
-            result.del(path)
+        if result.snap.hasKey(path):
+            result.snap.del(path)
+        if result.modes.hasKey(path):
+            result.modes.del(path)
 
-proc snapshot_of(repo, oid: string): tuple[snap: Table[string, seq[string]], error: string] =
+proc snapshot_of(repo, oid: string): tuple[snap: Table[string, seq[string]],
+        modes: Table[string, string], error: string] =
+    result.snap = initTable[string, seq[string]]()
+    result.modes = initTable[string, string]()
     if oid.len == 0:
-        return (initTable[string, seq[string]](), "")
+        return
     let loaded = commitbase.load_commit(oid, repo)
     if loaded.error.len > 0:
-        return (initTable[string, seq[string]](), loaded.error)
-    (loaded.commit.commitContent, "")
+        result.error = loaded.error
+        return
+    result.snap = loaded.commit.commitContent
+    result.modes = loaded.commit.modes
 
-proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]]): ThreeWayResult =
-    ## Pure 3-way snapshot merge returning adds, deletes, and conflicts without disk I/O.
+proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]],
+        baseModes: Table[string, string] = initTable[string, string](),
+        ourModes: Table[string, string] = initTable[string, string](),
+        theirModes: Table[string, string] = initTable[string, string]()): ThreeWayResult =
+    ## Pure 3-way snapshot merge returning adds, modes, deletes, and conflicts without disk I/O.
     result.adds = initTable[string, string]()
+    result.addModes = initTable[string, string]()
     result.deletes = @[]
     result.conflicts = @[]
     var paths: seq[string] = @[]
@@ -121,21 +151,26 @@ proc merge_snapshots*(baseSnap, ourSnap, theirSnap: Table[string, seq[string]]):
         let baseTip = tip(baseSnap, path)
         let ourTip = tip(ourSnap, path)
         let theirTip = tip(theirSnap, path)
-        if ourTip == theirTip:
+        let baseMode = if baseTip.len > 0: mode_of(baseModes, path) else: ""
+        let ourMode = if ourTip.len > 0: mode_of(ourModes, path) else: ""
+        let theirMode = if theirTip.len > 0: mode_of(theirModes, path) else: ""
+        if ourTip == theirTip and ourMode == theirMode:
             continue
-        elif ourTip == baseTip:
+        elif ourTip == baseTip and ourMode == baseMode:
             if theirTip.len == 0:
                 result.deletes.add(path)
             else:
                 result.adds[path] = theirTip
-        elif theirTip == baseTip:
+                if is_symlink_mode(theirMode):
+                    result.addModes[path] = modeSymlink
+        elif theirTip == baseTip and theirMode == baseMode:
             continue
         else:
             result.conflicts.add(ConflictEntry(path: path, oursOid: ourTip, theirsOid: theirTip))
 
 proc compute_three_way_merge*(repoDir, baseOid, ourOid, theirOid: string): ComputedMerge =
     ## Pure 3-way merge of three commits. Does not read or write the worktree or index.
-    ## `snapshot` is the merged commit tree when `updates.conflicts` is empty.
+    ## `snapshot` and `modes` are the merged commit tree when `updates.conflicts` is empty.
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     if repo.len == 0 or not dirExists(repo):
         return ComputedMerge(error: "not a Forrest repository")
@@ -148,20 +183,32 @@ proc compute_three_way_merge*(repoDir, baseOid, ourOid, theirOid: string): Compu
     let theirSnap = snapshot_of(repo, theirOid)
     if theirSnap.error.len > 0:
         return ComputedMerge(error: theirSnap.error)
-    result.updates = merge_snapshots(baseSnap.snap, ourSnap.snap, theirSnap.snap)
-    result.snapshot = apply_updates_to_snapshot(ourSnap.snap, result.updates)
+    result.updates = merge_snapshots(baseSnap.snap, ourSnap.snap, theirSnap.snap,
+        baseSnap.modes, ourSnap.modes, theirSnap.modes)
+    let applied = apply_updates_to_snapshot(ourSnap.snap, ourSnap.modes, result.updates)
+    result.snapshot = applied.snap
+    result.modes = applied.modes
 
 proc apply_three_way*(repo: string, res: ThreeWayResult, label: string,
         index: var Table[string, IndexEntry]): seq[string] =
     ## Applies a 3-way merge result to the worktree and index, returning conflicted paths.
     result = @[]
-    for path, oid in res.adds.pairs:
-        take_add(repo, index, path, oid)
-    for path in res.deletes:
+    var deletes = res.deletes
+    deletes.sort(proc(a, b: string): int = cmp(b.len, a.len))
+    for path in deletes:
         take_delete(repo, index, path)
+    var addKeys: seq[string] = @[]
+    for path in res.adds.keys():
+        addKeys.add(path)
+    addKeys.sort()
+    for path in addKeys:
+        take_add(repo, index, path, res.adds[path], mode_of(res.addModes, path))
     for c in res.conflicts:
         let marked = conflict_text(side_text(repo, c.oursOid), side_text(repo, c.theirsOid), label)
-        base.write_worktree_file(repo, c.path, marked)
+        let err = base.write_worktree_entry(repo, c.path, marked, modeRegular)
+        if err.len > 0:
+            echo err
+            quit(QuitFailure)
         result.add(c.path)
     result.sort()
 

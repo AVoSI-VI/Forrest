@@ -1,11 +1,16 @@
 import std/[os, strutils]
 
+import ../TYPEDEFS/indexObj
+
 when defined(windows):
     import std/widestrs
 
     proc getLongPathNameW(lpszShortPath, lpszLongPath: WideCString,
             cchBuffer: int32): int32 {.stdcall, dynlib: "kernel32",
             importc: "GetLongPathNameW", sideEffect.}
+
+    proc removeDirectoryW(lpPathName: WideCString): int32 {.stdcall,
+            dynlib: "kernel32", importc: "RemoveDirectoryW", sideEffect.}
 
     proc expand_win_long(path: string): string =
         let src = newWideCString(path)
@@ -23,6 +28,64 @@ type
         pathOk
         pathInvalid
         pathOutside
+
+    WalkItem* = object
+        path*: string
+        isDir*: bool
+
+    WalkEntry* = object
+        key*: string
+        native*: string
+        mode*: string
+
+    WalkDirEntry* = object
+        key*: string
+        native*: string
+
+    WalkResult* = object
+        entries*: seq[WalkEntry]
+        dirs*: seq[WalkDirEntry]
+        errors*: seq[string]
+
+proc entry_exists*(path: string): bool =
+    ## True for regular files and any symlink (file, directory, or dangling); false for real dirs.
+    symlinkExists(path) or fileExists(path)
+
+proc is_real_dir*(path: string): bool =
+    ## True only for real directories, never for symlinks to directories.
+    (not symlinkExists(path)) and dirExists(path)
+
+proc remove_worktree_entry*(path: string) =
+    ## Removes a regular file or symlink (including directory and dangling symlinks)
+    ## without recursing into or touching any symlink target.
+    when defined(windows):
+        if symlinkExists(path):
+            if dirExists(path):
+                if removeDirectoryW(newWideCString(path)) != 0'i32:
+                    return
+            try:
+                removeFile(path)
+                return
+            except CatchableError:
+                if removeDirectoryW(newWideCString(path)) != 0'i32:
+                    return
+                raise
+    removeFile(path)
+
+proc remove_dir_safe*(dir: string) =
+    ## Recursively removes a real directory while unlinking any nested symlinks
+    ## (including directory symlinks) without descending into symlink targets.
+    if symlinkExists(dir):
+        remove_worktree_entry(dir)
+        return
+    if not dirExists(dir):
+        return
+    for kind, path in walkDir(dir):
+        if kind == pcDir and not symlinkExists(path):
+            remove_dir_safe(path)
+        else:
+            remove_worktree_entry(path)
+    removeDir(dir)
 
 proc expand_existing(path: string): string =
     try:
@@ -110,6 +173,13 @@ proc drive_prefix(path: string): string =
         return p[0 .. 1].toLowerAscii
     ""
 
+proc is_abs_unified(unified: string): bool =
+    if unified.len == 0:
+        return false
+    if unified[0] == '/':
+        return true
+    drive_prefix(unified).len > 0
+
 proc inside_worktree(abs, root: string): bool =
     if drive_prefix(abs) != drive_prefix(root):
         return false
@@ -131,14 +201,70 @@ proc key_from_relative(rel: string): string =
         return "."
     "./" & parts.join("/")
 
+proc has_symlink_ancestor*(worktree, key: string): bool =
+    ## True when any intermediate directory component strictly inside `worktree`
+    ## before the final segment of `key` is a symlink.
+    var rel = key.replace('\\', '/')
+    if rel.startsWith("./"):
+        rel = rel[2 .. ^1]
+    if rel.len == 0 or rel == ".":
+        return false
+    let parts = rel.split('/')
+    if parts.len <= 1:
+        return false
+    var cur = worktree
+    for i in 0 ..< parts.len - 1:
+        let seg = parts[i]
+        if seg.len == 0 or seg == ".":
+            continue
+        cur = cur / seg
+        if symlinkExists(cur):
+            return true
+    false
+
+proc map_to_root(lexAbs, root, rawRoot: string): string =
+    ## Maps a lexically normalized absolute path into `root` without dereferencing
+    ## symlinks inside `root`, while still resolving external aliases to `root`
+    ## (such as macOS `/var -> /private/var` or a symlinked worktree root).
+    if inside_worktree(lexAbs, root):
+        return lexAbs
+    if rawRoot != root and inside_worktree(lexAbs, rawRoot):
+        let rel = relativePath(lexAbs, rawRoot, '/').replace('\\', '/')
+        return if rel == ".": root else: normalizedPath(root / rel)
+    var cur = lexAbs
+    var tail: seq[string] = @[]
+    var bestTailLen = -1
+    while cur.len > 0:
+        if dirExists(cur) and canonical_path(cur) == root:
+            bestTailLen = tail.len
+        let (head, name) = splitPath(cur)
+        if head.len == 0 or head == cur:
+            break
+        if name.len > 0:
+            tail.add(name)
+        when defined(windows):
+            if head.len == 2 and head[1] == ':':
+                if dirExists(head & "\\") and canonical_path(head & "\\") == root:
+                    bestTailLen = tail.len
+                break
+        cur = head
+    if bestTailLen < 0:
+        return ""
+    var mapped = root
+    for i in countdown(bestTailLen - 1, 0):
+        mapped = mapped / tail[i]
+    normalizedPath(mapped)
+
 proc classify_repo_path*(raw: string, worktree: string = ""): tuple[kind: PathClass, key: string] =
     ## Maps a user path to a `./relative/path` key using forward slashes.
     ##
-    ## Relative inputs resolve from the cwd, then must stay inside the worktree.
-    ## Backslashes are separators on every OS so Windows paths stay stable in tests.
+    ## Canonicalizes only the worktree root and resolves candidate paths lexically
+    ## without dereferencing trailing symlinks, rejecting any path that traverses
+    ## an intermediate in-repo symlink.
     if raw.len == 0 or '\0' in raw:
         return (pathInvalid, "")
-    let root = canonical_path(absolutePath(if worktree.len == 0: getCurrentDir() else: worktree))
+    let rawRoot = normalizedPath(absolutePath(if worktree.len == 0: getCurrentDir() else: worktree))
+    let root = canonical_path(rawRoot)
     let unified = raw.replace('\\', '/')
     if '\0' in unified:
         return (pathInvalid, "")
@@ -146,12 +272,20 @@ proc classify_repo_path*(raw: string, worktree: string = ""): tuple[kind: PathCl
     let rootDrive = drive_prefix(root.replace('\\', '/'))
     if rawDrive.len > 0 and rawDrive != rootDrive:
         return (pathInvalid, "")
-    let abs = canonical_path(absolutePath(unified))
-    if not inside_worktree(abs, root):
+    let lexAbs =
+        if is_abs_unified(unified):
+            normalizedPath(unified)
+        else:
+            let cwd = canonical_path(getCurrentDir())
+            normalizedPath(cwd / unified)
+    let mapped = map_to_root(lexAbs, root, rawRoot)
+    if mapped.len == 0 or not inside_worktree(mapped, root):
         return (pathOutside, "")
-    let rel = relativePath(abs, root, '/').replace('\\', '/')
+    let rel = relativePath(mapped, root, '/').replace('\\', '/')
     let key = key_from_relative(rel)
     if key.len == 0:
+        return (pathInvalid, "")
+    if key != "." and has_symlink_ancestor(root, key):
         return (pathInvalid, "")
     (pathOk, key)
 
@@ -177,6 +311,14 @@ proc worktree_file*(worktree, key: string): string =
         if part == "..":
             return ""
         result = result / part
+
+proc worktree_entry_exists*(worktree, key: string): bool =
+    ## True when `key` exists as a regular file or symlink in `worktree` without
+    ## traversing any intermediate symlink.
+    if has_symlink_ancestor(worktree, key):
+        return false
+    let native = worktree_file(worktree, key)
+    native.len > 0 and entry_exists(native)
 
 proc normalize_bare_repo_path*(raw: string): tuple[kind: PathClass, key: string] =
     ## Pure, CWD-independent repo-relative path validator for bare repos and HTTP APIs.
@@ -264,23 +406,24 @@ proc resolve_repo_path*(objectMapKeys: seq[string], raw: string, worktree: strin
         return norm
     slash
 
-type
-    WalkItem* = object
-        path*: string
-        isDir*: bool
-
 proc remove_empty_parents*(worktree, filePath: string) =
-    ## Removes empty parent directories of `filePath` strictly inside `worktree`.
-    let root = canonical_path(worktree)
-    var dir = parentDir(canonical_path(filePath))
+    ## Removes empty parent directories of `filePath` strictly inside `worktree`
+    ## without dereferencing `filePath` or traversing symlinks.
+    let rawRoot = normalizedPath(absolutePath(worktree))
+    let root = canonical_path(rawRoot)
+    let parentLex = parentDir(normalizedPath(absolutePath(filePath)))
+    var dir = map_to_root(parentLex, root, rawRoot)
     while dir.len > 0 and dir != root and isRelativeTo(dir, root):
-        if not dirExists(dir):
+        if symlinkExists(dir) or not dirExists(dir):
             break
         var hasEntry = false
-        for kind, path in walkDir(dir):
-            discard kind
-            discard path
-            hasEntry = true
+        try:
+            for kind, path in walkDir(dir):
+                discard kind
+                discard path
+                hasEntry = true
+                break
+        except CatchableError:
             break
         if hasEntry:
             break
@@ -290,19 +433,39 @@ proc remove_empty_parents*(worktree, filePath: string) =
             break
         dir = parentDir(dir)
 
-proc walk_worktree*(root: string): tuple[files, dirs: seq[string]] =
-    ## Files and directories under `root`, not descending into `.Forrest` or `.git`.
-    var pending = @[root]
+proc walk_worktree_entries*(root: string, startKey: string = "."): WalkResult =
+    ## Walks real directories under `root` (starting at `startKey`), yielding
+    ## normalized `./...` keys directly without per-file `canonical_path` calls.
+    ## File, directory, and dangling symlinks are yielded as leaf `120000` entries
+    ## without descending into symlink targets.
+    let startNative = worktree_file(root, startKey)
+    if startNative.len == 0 or not is_real_dir(startNative):
+        return
+    var pending = @[(native: startNative, key: startKey)]
     while pending.len > 0:
-        let dir = pending.pop()
-        if not dirExists(dir):
+        let cur = pending.pop()
+        if not is_real_dir(cur.native):
             continue
-        for kind, path in walkDir(dir):
-            let base = extractFilename(path)
-            if base == ".Forrest" or base == ".git":
-                continue
-            if kind == pcDir:
-                result.dirs.add(path)
-                pending.add(path)
-            else:
-                result.files.add(path)
+        try:
+            for kind, path in walkDir(cur.native):
+                let base = extractFilename(path)
+                if base == ".Forrest" or base == ".git":
+                    continue
+                let entryKey = if cur.key == ".": "./" & base else: cur.key & "/" & base
+                if kind == pcDir and not symlinkExists(path):
+                    result.dirs.add(WalkDirEntry(key: entryKey, native: path))
+                    pending.add((native: path, key: entryKey))
+                elif kind in {pcLinkToFile, pcLinkToDir} or symlinkExists(path):
+                    result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeSymlink))
+                else:
+                    result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeRegular))
+        except CatchableError as e:
+            result.errors.add("cannot read directory " & cur.key & ": " & e.msg)
+
+proc walk_worktree*(root: string): tuple[files, dirs: seq[string]] =
+    ## Compatibility wrapper over `walk_worktree_entries`.
+    let walked = walk_worktree_entries(root)
+    for item in walked.entries:
+        result.files.add(item.native)
+    for d in walked.dirs:
+        result.dirs.add(d.native)

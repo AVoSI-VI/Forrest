@@ -1,8 +1,8 @@
 import std/[algorithm, os, sets, strutils, tables]
 
-import commitbase, data, stage
+import base, commitbase, data, stage
 import ../lib/[clearing, filehasher, repopath, serializeinteractions]
-import ../TYPEDEFS/indexObj
+import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
     echo message
@@ -11,14 +11,17 @@ proc fail(message: string) =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc head_tips(repo: string): Table[string, string] =
+proc head_state(repo: string): tuple[tips, modes: Table[string, string]] =
+    result.tips = initTable[string, string]()
+    result.modes = initTable[string, string]()
     let oid = current_commit_oid(repo)
     if oid.len == 0:
-        return initTable[string, string]()
+        return
     let loaded = load_commit(oid, repo)
     if loaded.error.len > 0:
         fail(loaded.error)
-    snapshot_tips(loaded.commit.commitContent)
+    result.tips = snapshot_tips(loaded.commit.commitContent)
+    result.modes = loaded.commit.modes
 
 proc is_tracked_key(key: string, headTips: Table[string, string],
         objectMap: Table[string, seq[string]], deleted: seq[string],
@@ -71,25 +74,39 @@ proc relative_under(dirKey, fullKey: string): string =
         return f[d.len + 1 .. ^1]
     ""
 
-proc check_rm_safe(repo, key: string, cached: bool, headTips: Table[string, string],
+proc check_rm_safe(repo, key: string, cached: bool,
+        headTips, headModes: Table[string, string],
         index: Table[string, IndexEntry]): string =
+    let root = worktree_root(repo)
     let inHead = headTips.hasKey(key)
     let headOid = if inHead: headTips[key] else: ""
+    let headMode = if inHead: mode_of(headModes, key) else: ""
     let hasIdx = index.hasKey(key)
     let idxEntry = if hasIdx: index[key] else: IndexEntry()
+    let idxMode = normalize_mode(idxEntry.mode)
+    let onDisk = worktree_entry_exists(root, key)
     let native = fs(repo, key)
-    let onDisk = native.len > 0 and fileExists(native)
-    let diskOid = if onDisk: hash_file_contents_for_OID(native) else: ""
+    var diskOid = ""
+    var diskMode = modeRegular
+    if onDisk:
+        try:
+            let h = hash_worktree_entry(native)
+            diskOid = h.oid
+            diskMode = h.mode
+        except CatchableError as e:
+            return "cannot read " & key & ": " & e.msg
+    let idxDiffersHead = hasIdx and idxEntry.action == actionAdd and
+        (idxEntry.oid != headOid or idxMode != headMode)
     if cached:
-        if hasIdx and idxEntry.action == actionAdd and idxEntry.oid != headOid:
-            if (not onDisk) or idxEntry.oid != diskOid:
+        if idxDiffersHead:
+            if (not onDisk) or idxEntry.oid != diskOid or idxMode != diskMode:
                 return "file has staged changes differing from HEAD and worktree: " & key & " (use --force)"
         return ""
     if not inHead:
         return "file has staged changes not in HEAD: " & key & " (use --force or --cached)"
-    if hasIdx and idxEntry.action == actionAdd and idxEntry.oid != headOid:
+    if idxDiffersHead:
         return "file has staged changes: " & key & " (use --force or --cached)"
-    if onDisk and diskOid != headOid:
+    if onDisk and (diskOid != headOid or diskMode != headMode):
         return "file has local modifications: " & key & " (use --force or --cached)"
     ""
 
@@ -99,7 +116,8 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
     if paths.len == 0:
         fail("requires a path")
     let root = worktree_root(repo)
-    let headTips = head_tips(repo)
+    let head = head_state(repo)
+    let headTips = head.tips
     let objectMap = return_forrest_as_table(repo)
     let deleted = return_deleted(repo)
     var index = return_index_as_table(repo)
@@ -132,7 +150,7 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
 
     if not force:
         for key in targets:
-            let err = check_rm_safe(repo, key, cached, headTips, index)
+            let err = check_rm_safe(repo, key, cached, headTips, head.modes, index)
             if err.len > 0:
                 fail(err)
 
@@ -142,9 +160,9 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
         elif index.hasKey(key):
             index.del(key)
         if not cached:
-            let native = fs(repo, key)
-            if native.len > 0 and fileExists(native):
-                removeFile(native)
+            if worktree_entry_exists(root, key):
+                let native = fs(repo, key)
+                remove_worktree_entry(native)
                 remove_empty_parents(root, native)
         echo "rm '" & key & "'"
     serialize_and_write_index(index, repo)
@@ -154,7 +172,8 @@ proc run_mv*(args: seq[string], force: bool = false) =
     if args.len < 2:
         fail("mv requires a source and destination")
     let root = worktree_root(repo)
-    let headTips = head_tips(repo)
+    let head = head_state(repo)
+    let headTips = head.tips
     var objectMap = return_forrest_as_table(repo)
     var deleted = return_deleted(repo)
     var index = return_index_as_table(repo)
@@ -168,7 +187,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
         fail("path is invalid: " & dstRaw)
     let dstKey = dstClassed.key
     let dstNative = fs(repo, dstKey)
-    let dstIsDir = (dstKey == ".") or dirExists(dstNative)
+    let dstIsDir = (dstKey == ".") or is_real_dir(dstNative)
     if args.len > 2 and not dstIsDir:
         fail("destination must be an existing directory when moving multiple sources")
 
@@ -183,7 +202,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
             fail("path is invalid: " & srcRaw)
         let srcKey = srcClassed.key
         let srcNative = fs(repo, srcKey)
-        if dirExists(srcNative):
+        if is_real_dir(srcNative):
             let baseDst = if dstIsDir: join_repo_key(dstKey, extractFilename(srcNative)) else: dstKey
             var dirFiles: seq[string] = @[]
             for k in tracked:
@@ -196,7 +215,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
                 let target = join_repo_key(baseDst, suffix)
                 moves.add((k, target))
         else:
-            if not fileExists(srcNative):
+            if not entry_exists(srcNative):
                 fail("source does not exist: " & srcKey)
             if not is_tracked_key(srcKey, headTips, objectMap, deleted, index):
                 fail("source is not tracked: " & srcKey)
@@ -213,9 +232,9 @@ proc run_mv*(args: seq[string], force: bool = false) =
             fail("multiple sources target the same destination: " & item.dstKey)
         destSeen.incl(item.dstKey)
         let targetNative = fs(repo, item.dstKey)
-        if dirExists(targetNative):
+        if is_real_dir(targetNative):
             fail("destination is a directory: " & item.dstKey)
-        if fileExists(targetNative) and not force:
+        if entry_exists(targetNative) and not force:
             fail("destination already exists: " & item.dstKey & " (use --force to overwrite)")
 
     for item in moves:
@@ -224,9 +243,16 @@ proc run_mv*(args: seq[string], force: bool = false) =
         let parent = parentDir(targetNative)
         if parent.len > 0:
             createDir(parent)
-        if fileExists(targetNative) and force:
-            removeFile(targetNative)
-        moveFile(srcNative, targetNative)
+        if symlinkExists(srcNative):
+            let linkTarget = expandSymlink(srcNative)
+            let err = base.write_worktree_entry(repo, item.dstKey, linkTarget, modeSymlink)
+            if err.len > 0:
+                fail(err)
+            remove_worktree_entry(srcNative)
+        else:
+            if entry_exists(targetNative) and force:
+                remove_worktree_entry(targetNative)
+            moveFile(srcNative, targetNative)
         remove_empty_parents(root, srcNative)
 
         if headTips.hasKey(item.srcKey) or (objectMap.hasKey(item.srcKey) and item.srcKey notin deleted):
@@ -234,8 +260,11 @@ proc run_mv*(args: seq[string], force: bool = false) =
         elif index.hasKey(item.srcKey):
             index.del(item.srcKey)
 
-        let newOid = data.hash_object(targetNative, repo)
-        index[item.dstKey] = IndexEntry(action: actionAdd, oid: newOid)
+        let hashed = data.hash_entry_object(targetNative, repo)
+        if hashed.error.len > 0:
+            fail(hashed.error)
+        let newOid = hashed.oid
+        index[item.dstKey] = IndexEntry(action: actionAdd, oid: newOid, mode: hashed.mode)
 
         var chain: seq[string] = @[]
         if objectMap.hasKey(item.srcKey):
@@ -289,26 +318,27 @@ proc build_tracked_dirs(tracked: seq[string]): HashSet[string] =
             prefix = if prefix.len == 0: parts[i] else: prefix & "/" & parts[i]
             result.incl("./" & prefix)
 
-proc scan_clean_dir(nativeDir, root: string, matcher: ClearingMatcher,
+proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
         trackedSet, trackedDirs: HashSet[string], filters: seq[string],
         dirs, ignored: bool, targets: var seq[CleanTarget]): bool =
     ## Returns true when `nativeDir` contains at least one entry that must stay.
+    ## Never descends into directory symlinks (`pcLinkToDir`); treats them as leaf entries.
     var entries: seq[tuple[kind: PathComponent, path: string]] = @[]
-    for kind, path in walkDir(nativeDir):
-        entries.add((kind, path))
+    try:
+        for kind, path in walkDir(nativeDir):
+            entries.add((kind, path))
+    except CatchableError:
+        return true
     entries.sort(proc(a, b: tuple[kind: PathComponent, path: string]): int = cmp(a.path, b.path))
 
     var preserved = false
     for entry in entries:
-        let base = extractFilename(entry.path)
-        if base == ".Forrest" or base == ".git":
+        let baseName = extractFilename(entry.path)
+        if baseName == ".Forrest" or baseName == ".git":
             preserved = true
             continue
-        let key = normalize_repo_path(entry.path, root)
-        if key.len == 0 or key == ".":
-            preserved = true
-            continue
-        if entry.kind == pcDir:
+        let key = if dirKey == ".": "./" & baseName else: dirKey & "/" & baseName
+        if entry.kind == pcDir and not symlinkExists(entry.path):
             if (not ignored) and is_ignored(matcher, key, true):
                 preserved = true
                 continue
@@ -322,7 +352,7 @@ proc scan_clean_dir(nativeDir, root: string, matcher: ClearingMatcher,
                     continue
                 if filter_allows(filters, key):
                     var subTargets: seq[CleanTarget] = @[]
-                    let subPreserved = scan_clean_dir(entry.path, root, matcher,
+                    let subPreserved = scan_clean_dir(entry.path, key, matcher,
                         trackedSet, trackedDirs, filters, dirs, ignored, subTargets)
                     if not subPreserved:
                         targets.add(CleanTarget(key: key & "/", native: entry.path, isDir: true))
@@ -332,12 +362,12 @@ proc scan_clean_dir(nativeDir, root: string, matcher: ClearingMatcher,
                             targets.add(t)
                 else:
                     preserved = true
-                    discard scan_clean_dir(entry.path, root, matcher,
+                    discard scan_clean_dir(entry.path, key, matcher,
                         trackedSet, trackedDirs, filters, dirs, ignored, targets)
             else:
                 preserved = true
                 if filter_descends(filters, key):
-                    discard scan_clean_dir(entry.path, root, matcher,
+                    discard scan_clean_dir(entry.path, key, matcher,
                         trackedSet, trackedDirs, filters, dirs, ignored, targets)
         else:
             if key in trackedSet:
@@ -361,7 +391,7 @@ proc run_clean*(paths: seq[string], dryRun: bool = false, force: bool = false,
     let selected = user_path_keys(paths, root)
     if selected.error.len > 0:
         fail(selected.error)
-    let headTips = head_tips(repo)
+    let headTips = head_state(repo).tips
     let objectMap = return_forrest_as_table(repo)
     let deleted = return_deleted(repo)
     let index = return_index_as_table(repo)
@@ -373,7 +403,7 @@ proc run_clean*(paths: seq[string], dryRun: bool = false, force: bool = false,
     let matcher = load_clearing(repo)
 
     var targets: seq[CleanTarget] = @[]
-    discard scan_clean_dir(root, root, matcher, trackedSet, trackedDirs,
+    discard scan_clean_dir(root, ".", matcher, trackedSet, trackedDirs,
         selected.keys, dirs, ignored, targets)
     targets.sort(proc(a, b: CleanTarget): int = cmp(a.key, b.key))
 
@@ -382,7 +412,7 @@ proc run_clean*(paths: seq[string], dryRun: bool = false, force: bool = false,
             echo "Would remove " & target.key
         else:
             if target.isDir:
-                removeDir(target.native)
+                remove_dir_safe(target.native)
             else:
-                removeFile(target.native)
+                remove_worktree_entry(target.native)
             echo "Removing " & target.key

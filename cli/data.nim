@@ -3,7 +3,7 @@ import std/[os, strutils, tables]
 import jsony
 
 import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
-import ../TYPEDEFS/commitObj
+import ../TYPEDEFS/[commitObj, indexObj]
 import configcmd
 
 proc repo_exists*(repoDir: string = ""): bool =
@@ -42,28 +42,43 @@ proc write_kind(repoDir, kind, oid, raw: string) =
     writeFile(dest, encode_object(raw, compression_enabled(dir)))
 
 proc openable_path*(raw: string): string =
-    if fileExists(raw) or dirExists(raw):
+    if symlinkExists(raw) or fileExists(raw) or dirExists(raw):
         return raw
     let forward = raw.replace('\\', '/')
-    if fileExists(forward) or dirExists(forward):
+    if symlinkExists(forward) or fileExists(forward) or dirExists(forward):
         return forward
     when defined(windows):
         let native = raw.replace('/', '\\')
-        if fileExists(native) or dirExists(native):
+        if symlinkExists(native) or fileExists(native) or dirExists(native):
             return native
     raw
 
-proc hash_object*(filename: string, repoDir: string = ""): string =
-    let contents = readFile(openable_path(filename))
-    result = hash_contents_for_OID(contents)
+proc hash_entry_object*(filename: string, repoDir: string = ""): tuple[oid, mode, error: string] =
+    ## Hashes a regular file (100644) or symlink target text (120000) and stores its blob.
+    let target = openable_path(filename)
+    var contents = ""
+    var mode = modeRegular
+    try:
+        let entry = read_worktree_entry_bytes(target)
+        contents = entry.data
+        mode = entry.mode
+    except CatchableError as e:
+        return ("", "", "cannot read " & filename & ": " & e.msg)
+    let oid = hash_contents_for_OID(contents)
     let dir = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     if dir.len == 0:
-        echo "not a Forrest repository"
-        return
+        return (oid, mode, "not a Forrest repository")
     try:
-        write_kind(dir, "objects", result, contents)
+        write_kind(dir, "objects", oid, contents)
     except CatchableError as e:
-        echo e.msg
+        return (oid, mode, e.msg)
+    (oid, mode, "")
+
+proc hash_object*(filename: string, repoDir: string = ""): string =
+    let res = hash_entry_object(filename, repoDir)
+    if res.error.len > 0:
+        echo res.error
+    res.oid
 
 proc has_kind(repoDir, kind, oid: string): bool =
     if oid.len == 0:
@@ -98,7 +113,7 @@ proc get_commit_objects*(oid: string, repoDir: string = ""): string =
     read_kind(repoDir, "commits", oid)
 
 proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT =
-    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, and
+    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, `modes`, and
     ## `parents` stay empty so commits written before those fields existed still load.
     let raw = get_commit_objects(oid, repoDir).strip()
     if raw.len == 0:
@@ -112,5 +127,6 @@ proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT =
             timestamp: "",
             commitContent: old.commitContent,
             changes: old.changes,
+            modes: initTable[string, string](),
             parents: @[])
     raw.fromJson(COMMIT)

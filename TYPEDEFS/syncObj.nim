@@ -13,6 +13,7 @@ type
     branches*: Table[string, string]
     tags*: Table[string, TagObj]
     sparse_oids*: Table[string, seq[string]]
+    sparse_modes*: Table[string, string]
 
   SyncMissingReq* = object
     want_commits*: seq[string]

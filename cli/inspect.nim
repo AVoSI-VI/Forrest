@@ -2,6 +2,7 @@ import std/[algorithm, os, strutils, tables]
 
 import commitbase, data
 import ../lib/[diffengine, linematch, repopath]
+import ../TYPEDEFS/[commitObj, indexObj]
 
 type
     FileVersion = object
@@ -232,6 +233,8 @@ proc run_grep*(repoDir, pattern, refName: string, paths: seq[string] = @[],
     keys.sort()
     for path in keys:
         if filters.len > 0 and not under_any(filters, path):
+            continue
+        if is_symlink_mode(commit_mode_of(loaded.commit, path)):
             continue
         let tip = tip_of(loaded.commit.commitContent, path)
         if tip.len == 0:

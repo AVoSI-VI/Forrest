@@ -1,8 +1,8 @@
-import std/[algorithm, os, sets, tables]
+import std/[algorithm, sets, tables]
 
 import base, branch, commitbase, data, merge, reflog, stage
 import ../lib/[repopath, serializeinteractions]
-import ../TYPEDEFS/indexObj
+import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
     echo message
@@ -11,9 +11,12 @@ proc fail(message: string) =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc head_snapshot_and_tips(repo: string): tuple[snap: Table[string, seq[string]], tips: Table[string, string]] =
+proc head_snapshot_and_tips(repo: string): tuple[
+        snap: Table[string, seq[string]],
+        tips, modes: Table[string, string]] =
     result.snap = initTable[string, seq[string]]()
     result.tips = initTable[string, string]()
+    result.modes = initTable[string, string]()
     let headOid = current_commit_oid(repo)
     if headOid.len == 0:
         return
@@ -22,9 +25,10 @@ proc head_snapshot_and_tips(repo: string): tuple[snap: Table[string, seq[string]
         fail(loaded.error)
     result.snap = loaded.commit.commitContent
     result.tips = snapshot_tips(result.snap)
+    result.modes = loaded.commit.modes
 
 proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = false, source: string = "") =
-    ## Restores working-tree files and/or staged index entries safely per path.
+    ## Restores working-tree files/symlinks and/or staged index entries safely per path.
     let repo = open_repo()
     if paths.len == 0:
         fail("restore requires at least one path")
@@ -37,30 +41,47 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
     let doWorktree = worktree or (not staged)
     let headInfo = head_snapshot_and_tips(repo)
     let headTips = headInfo.tips
+    let headModes = headInfo.modes
     var index = return_index_as_table(repo)
 
     var srcTips: Table[string, string]
+    var srcModes: Table[string, string]
     var workSrcTips: Table[string, string]
+    var workSrcModes: Table[string, string]
     if source.len > 0:
         let loaded = load_ref(source, repo)
         if loaded.error.len > 0:
             fail(loaded.error)
         srcTips = snapshot_tips(loaded.commit.commitContent)
+        srcModes = loaded.commit.modes
         workSrcTips = srcTips
+        workSrcModes = srcModes
     else:
         srcTips = headTips
+        srcModes = headModes
         if doStaged:
             workSrcTips = headTips
+            workSrcModes = headModes
         else:
             workSrcTips = initTable[string, string]()
+            workSrcModes = initTable[string, string]()
             for p, oid in headTips.pairs:
                 workSrcTips[p] = oid
+            for p, m in headModes.pairs:
+                if is_symlink_mode(m):
+                    workSrcModes[p] = modeSymlink
             for p, entry in index.pairs:
                 if entry.action == actionDelete:
                     if workSrcTips.hasKey(p):
                         workSrcTips.del(p)
+                    if workSrcModes.hasKey(p):
+                        workSrcModes.del(p)
                 else:
                     workSrcTips[p] = entry.oid
+                    if is_symlink_mode(normalize_mode(entry.mode)):
+                        workSrcModes[p] = modeSymlink
+                    elif workSrcModes.hasKey(p):
+                        workSrcModes.del(p)
 
     var known = initHashSet[string]()
     for p in srcTips.keys(): known.incl(p)
@@ -88,25 +109,29 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
             let hasSrc = srcTips.hasKey(p)
             let hasHead = headTips.hasKey(p)
             if hasSrc:
-                if hasHead and headTips[p] == srcTips[p]:
+                let sMode = mode_of(srcModes, p)
+                if hasHead and headTips[p] == srcTips[p] and mode_of(headModes, p) == sMode:
                     if index.hasKey(p):
                         index.del(p)
                 else:
-                    index[p] = IndexEntry(action: actionAdd, oid: srcTips[p])
+                    index[p] = IndexEntry(action: actionAdd, oid: srcTips[p], mode: sMode)
             else:
                 if hasHead:
-                    index[p] = IndexEntry(action: actionDelete, oid: "")
+                    index[p] = IndexEntry(action: actionDelete, oid: "", mode: "")
                 elif index.hasKey(p):
                     index.del(p)
         if doWorktree:
             if workSrcTips.hasKey(p):
-                base.write_worktree_file(repo, p, data.get_object(workSrcTips[p], repo))
+                let err = base.write_worktree_entry(repo, p, data.get_object(workSrcTips[p], repo),
+                    mode_of(workSrcModes, p))
+                if err.len > 0:
+                    fail(err)
             elif source.len == 0 and (not doStaged) and index.hasKey(p) and index[p].action == actionDelete:
                 fail("path is staged for deletion (use --staged or --source): " & p)
             elif source.len > 0 or doStaged:
                 let native = fs(repo, p)
-                if native.len > 0 and fileExists(native):
-                    removeFile(native)
+                if native.len > 0 and entry_exists(native):
+                    remove_worktree_entry(native)
                     remove_empty_parents(root, native)
 
     if doStaged:
@@ -133,25 +158,36 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
     let refLabel = current_ref_label(repo)
     let targetSnap = loaded.commit.commitContent
     let targetTips = snapshot_tips(targetSnap)
+    let targetModes = loaded.commit.modes
     let oldIndex = return_index_as_table(repo)
 
     if soft:
         var effective = initTable[string, string]()
+        var effectiveModes = initTable[string, string]()
         if oldOid.len > 0:
-            effective = snapshot_tips(get_commit(oldOid, repo).commitContent)
+            let oldCommit = get_commit(oldOid, repo)
+            effective = snapshot_tips(oldCommit.commitContent)
+            effectiveModes = oldCommit.modes
         for p, entry in oldIndex.pairs:
             if entry.action == actionDelete:
                 if effective.hasKey(p):
                     effective.del(p)
+                if effectiveModes.hasKey(p):
+                    effectiveModes.del(p)
             else:
                 effective[p] = entry.oid
+                if is_symlink_mode(normalize_mode(entry.mode)):
+                    effectiveModes[p] = modeSymlink
+                elif effectiveModes.hasKey(p):
+                    effectiveModes.del(p)
         var newIndex = initTable[string, IndexEntry]()
         for p, oid in effective.pairs:
-            if (not targetTips.hasKey(p)) or targetTips[p] != oid:
-                newIndex[p] = IndexEntry(action: actionAdd, oid: oid)
+            let effMode = mode_of(effectiveModes, p)
+            if (not targetTips.hasKey(p)) or targetTips[p] != oid or mode_of(targetModes, p) != effMode:
+                newIndex[p] = IndexEntry(action: actionAdd, oid: oid, mode: effMode)
         for p in targetTips.keys():
             if not effective.hasKey(p):
-                newIndex[p] = IndexEntry(action: actionDelete, oid: "")
+                newIndex[p] = IndexEntry(action: actionDelete, oid: "", mode: "")
         update_head_oid(loaded.oid, repo)
         serialize_and_write_index(newIndex, repo)
         serialize_and_write_deleted(branch.deleted_for_snapshot(repo, targetSnap), repo)
@@ -161,8 +197,8 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
         for p, entry in oldIndex.pairs:
             if entry.action == actionAdd and not targetSnap.hasKey(p):
                 let native = fs(repo, p)
-                if native.len > 0 and fileExists(native):
-                    removeFile(native)
+                if native.len > 0 and entry_exists(native):
+                    remove_worktree_entry(native)
                     remove_empty_parents(root, native)
         branch.switch_to_commit(loaded.oid, oldOid, repo)
         update_head_oid(loaded.oid, repo)
@@ -199,14 +235,18 @@ proc run_revert*(args: seq[string], noCommit: bool = false) =
         fail("cannot revert a merge commit")
 
     var parentSnap = initTable[string, seq[string]]()
+    var parentModes = initTable[string, string]()
     if loaded.commit.parents.len == 1 and loaded.commit.parents[0].len > 0:
         let parentLoaded = load_commit(loaded.commit.parents[0], repo)
         if parentLoaded.error.len > 0:
             fail(parentLoaded.error)
         parentSnap = parentLoaded.commit.commitContent
+        parentModes = parentLoaded.commit.modes
 
-    let ourSnap = get_commit(ourOid, repo).commitContent
-    let reversed = merge.merge_snapshots(loaded.commit.commitContent, ourSnap, parentSnap)
+    let ourCommit = get_commit(ourOid, repo)
+    let ourSnap = ourCommit.commitContent
+    let reversed = merge.merge_snapshots(loaded.commit.commitContent, ourSnap, parentSnap,
+        loaded.commit.modes, ourCommit.modes, parentModes)
     var index = return_index_as_table(repo)
     let shortOid = if loaded.oid.len > 8: loaded.oid[0 .. 7] else: loaded.oid
     let subj = commit_subject(loaded.commit.commitMessage)
@@ -226,7 +266,7 @@ proc run_revert*(args: seq[string], noCommit: bool = false) =
         echo "revert staged; commit to finish"
         return
     let msg = "Revert \"" & subj & "\"\n\nThis reverts commit " & loaded.oid & "."
-    let newOid = stage.commit_staged(msg, @[ourOid], ourSnap, repo)
+    let newOid = stage.commit_staged(msg, @[ourOid], ourSnap, repo, baseModes = ourCommit.modes)
     if not is_oid_hex(newOid):
         fail(newOid)
     clear_merge_state(repo)

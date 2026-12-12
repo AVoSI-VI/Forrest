@@ -58,6 +58,11 @@ proc our_snapshot(repo, oid: string): Table[string, seq[string]] =
         return initTable[string, seq[string]]()
     get_commit(oid, repo).commitContent
 
+proc our_modes(repo, oid: string): Table[string, string] =
+    if oid.len == 0:
+        return initTable[string, string]()
+    get_commit(oid, repo).modes
+
 proc parent_oid(commit: COMMIT): string =
     if commit.parents.len > 0 and commit.parents[0].len > 0:
         return commit.parents[0]
@@ -115,7 +120,8 @@ proc finish_pick(repo, message, authorName, authorEmail: string): tuple[oid, err
     let head = current_commit_oid(repo)
     let parents = if head.len > 0: @[head] else: @[]
     let oid = stage.commit_staged(msg, parents, our_snapshot(repo, head), repo,
-        authorName = authorName, authorEmail = authorEmail)
+        authorName = authorName, authorEmail = authorEmail,
+        baseModes = our_modes(repo, head))
     if oid == "nothing to commit":
         return ("", "")
     if not is_oid_hex(oid):
@@ -174,8 +180,8 @@ proc remove_extra_files(repo, origOid: string) =
     let root = worktree_root(repo)
     for path in extras:
         let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
-            removeFile(native)
+        if native.len > 0 and entry_exists(native):
+            remove_worktree_entry(native)
             remove_empty_parents(root, native)
 
 proc abort_rebase(repo: string, state: RebaseState) =

@@ -2,7 +2,7 @@ import std/[algorithm, hashes, locks, os, sets, strutils, tables]
 
 import ../cli/[commitbase, data, diffcmd, inspect, logcmd, tagcmd]
 import ../lib/[diffengine, repopath, serializeinteractions]
-import ../TYPEDEFS/commitObj
+import ../TYPEDEFS/[commitObj, indexObj]
 import errors, vcs_pr, vcs_types
 
 export vcs_pr, vcs_types
@@ -180,18 +180,20 @@ proc getRepoTree*(repoDir, rawRef, rawPath, defaultBranch: string): TreeView {.g
         ))
     else:
       let tipOid = history[^1]
-      var blobSize = 0
+      let isLink = is_symlink_mode(commit_mode_of(resolved.commit, k))
+      var rawBytes = ""
       try:
-        blobSize = get_object(tipOid, repoDir).len
+        rawBytes = get_object(tipOid, repoDir)
       except CatchableError:
-        blobSize = 0
+        rawBytes = ""
       files.add(TreeEntryDto(
         name: sub,
         path: rel,
-        kind: "file",
+        kind: if isLink: "symlink" else: "file",
         oid: tipOid,
-        size: blobSize,
-        oid_count: history.len
+        size: rawBytes.len,
+        oid_count: history.len,
+        symlink_target: if isLink: rawBytes else: ""
       ))
 
   if cleanPath.len > 0 and dirs.len == 0 and files.len == 0:
@@ -205,6 +207,8 @@ proc getRepoTree*(repoDir, rawRef, rawPath, defaultBranch: string): TreeView {.g
   var bestPrio = 99
   var bestEntry = TreeEntryDto()
   for f in files:
+    if f.kind == "symlink":
+      continue
     let p = readmePriority(f.name)
     if p > 0 and p < bestPrio:
       bestPrio = p
@@ -288,7 +292,9 @@ proc getRepoBlob*(repoDir, rawRef, rawPath, requestedOid,
     raw = get_object(found.targetOid, repoDir)
   except CatchableError:
     raise errNotFound("blob.not_found", "blob object missing: " & found.targetOid)
-  let bin = is_binary(raw)
+  let entryMode = commit_mode_of(found.resolved.commit, found.pathKey)
+  let isLink = is_symlink_mode(entryMode)
+  let bin = (not isLink) and is_binary(raw)
   var content = ""
   var truncated = false
   if not bin:
@@ -302,6 +308,9 @@ proc getRepoBlob*(repoDir, rawRef, rawPath, requestedOid,
     commit_oid: found.resolved.commitOid,
     oid: found.targetOid,
     path: displayPath(found.pathKey),
+    kind: if isLink: "symlink" else: "file",
+    mode: entryMode,
+    symlink_target: if isLink: raw else: "",
     size: raw.len,
     is_binary: bin,
     truncated: truncated,
@@ -369,6 +378,8 @@ proc getRepoCommitDetail*(repoDir, oidRef: string): CommitDetailView {.gcsafe.} 
       status: f.status,
       old_oid: f.oldOid,
       new_oid: f.newOid,
+      old_mode: f.oldMode,
+      new_mode: f.newMode,
       additions: f.additions,
       deletions: f.deletions,
       binary: f.binary,

@@ -1,7 +1,8 @@
-import std/[algorithm, os, tables]
+import std/[algorithm, os, sets, strutils, tables]
 
 import data
 import ../lib/[clearing, repopath, serializeinteractions]
+import ../TYPEDEFS/[commitObj, indexObj]
 
 proc require_repo(): string =
     result = find_repo_dir()
@@ -11,15 +12,122 @@ proc require_repo(): string =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc write_worktree_file*(repoDir, key, contents: string) =
-    let native = fs(repoDir, key)
-    if native.len == 0:
-        echo "path is invalid: " & key
-        return
-    let parent = parentDir(native)
-    if parent.len > 0:
-        createDir(parent)
-    writeFile(native, contents)
+proc head_modes(repo: string): Table[string, string] =
+    result = initTable[string, string]()
+    let headOid = current_commit_oid(repo)
+    if headOid.len > 0 and data.has_commit(headOid, repo):
+        try:
+            return data.load_commit_obj(headOid, repo).modes
+        except CatchableError:
+            discard
+
+proc validate_tree_materialization*(root: string, keys: seq[string],
+        modes: Table[string, string],
+        removingKeys: HashSet[string] = initHashSet[string]()): string =
+    ## Rejects invalid paths, conflicting file/symlink ancestors within `keys`,
+    ## and pre-existing intermediate symlinks on disk not scheduled for removal.
+    var keySet = initHashSet[string]()
+    var normKeys: seq[string] = @[]
+    for raw in keys:
+        let classed = normalize_bare_repo_path(raw)
+        if classed.kind != pathOk or classed.key == ".":
+            return "path is invalid: " & raw
+        keySet.incl(classed.key)
+        normKeys.add(classed.key)
+    for key in normKeys:
+        let rel = if key.startsWith("./"): key[2 .. ^1] else: key
+        let parts = rel.split('/')
+        if parts.len <= 1:
+            continue
+        var prefix = ""
+        for i in 0 ..< parts.len - 1:
+            prefix = if prefix.len == 0: parts[i] else: prefix & "/" & parts[i]
+            let ancKey = "./" & prefix
+            if ancKey in keySet:
+                if is_symlink_mode(mode_of(modes, ancKey)):
+                    return "refusing to write through symlink ancestor: " & key
+                return "path conflicts with file ancestor: " & key
+            if ancKey notin removingKeys:
+                let ancNative = worktree_file(root, ancKey)
+                if ancNative.len > 0 and symlinkExists(ancNative):
+                    return "refusing to write through symlink ancestor: " & key
+    ""
+
+proc write_worktree_entry*(repoDir, key, contents: string,
+        mode: string = modeRegular): string =
+    ## Materializes a regular file (100644) or symlink (120000) into the worktree,
+    ## enforcing non-symlink ancestor confinement and Windows unprivileged fallback.
+    let classed = normalize_bare_repo_path(key)
+    if classed.kind != pathOk or classed.key == ".":
+        return "path is invalid: " & key
+    let root = worktree_root(repoDir)
+    let rel = classed.key[2 .. ^1]
+    let parts = rel.split('/')
+    var cur = root
+    for i in 0 ..< parts.len - 1:
+        cur = cur / parts[i]
+        if symlinkExists(cur):
+            return "refusing to write through symlink ancestor: " & key
+        if fileExists(cur):
+            return "path component is not a directory: " & key
+        if not dirExists(cur):
+            try:
+                createDir(cur)
+            except CatchableError as e:
+                return "cannot create directory for " & key & ": " & e.msg
+    let native = cur / parts[^1]
+    let normMode = normalize_mode(mode)
+    if symlinkExists(native):
+        try:
+            remove_worktree_entry(native)
+        except CatchableError as e:
+            return "cannot replace symlink " & key & ": " & e.msg
+    elif dirExists(native):
+        var hasEntry = false
+        try:
+            for k, p in walkDir(native):
+                discard k
+                discard p
+                hasEntry = true
+                break
+        except CatchableError:
+            hasEntry = true
+        if hasEntry:
+            return "cannot replace non-empty directory: " & key
+        try:
+            removeDir(native)
+        except CatchableError as e:
+            return "cannot replace directory " & key & ": " & e.msg
+    elif fileExists(native) and is_symlink_mode(normMode):
+        try:
+            removeFile(native)
+        except CatchableError as e:
+            return "cannot replace file " & key & ": " & e.msg
+    if is_symlink_mode(normMode):
+        if contents.len == 0 or '\0' in contents:
+            return "invalid symlink target: " & key
+        try:
+            createSymlink(contents, native)
+        except CatchableError as e:
+            when defined(windows):
+                try:
+                    writeFile(native, contents)
+                except CatchableError as wErr:
+                    return "cannot write symlink fallback " & key & ": " & wErr.msg
+            else:
+                return "cannot create symlink " & key & ": " & e.msg
+    else:
+        try:
+            writeFile(native, contents)
+        except CatchableError as e:
+            return "cannot write file " & key & ": " & e.msg
+    ""
+
+proc write_worktree_file*(repoDir, key, contents: string,
+        mode: string = modeRegular) =
+    let err = write_worktree_entry(repoDir, key, contents, mode)
+    if err.len > 0:
+        echo err
 
 proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[string]], changes: Table[string, seq[string]]] =
     let repo = require_repo()
@@ -34,14 +142,21 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
     var objectMap = return_forrest_as_table(repo)
     result.changes = initTable[string, seq[string]]()
     result.objectMap = objectMap
-    if start.len == 0 or not dirExists(start):
+    if start.len == 0 or not is_real_dir(start):
         return
     let matcher = load_clearing(repo)
-    for native in walk_worktree(start).files:
-        let key = normalize_repo_path(native, root)
+    let walked = walk_worktree_entries(root, classed.key)
+    for err in walked.errors:
+        echo err
+    for item in walked.entries:
+        let key = item.key
         if key.len == 0 or key == "." or is_ignored(matcher, key, false):
             continue
-        let oid = data.hash_object(native, repo)
+        let hashed = data.hash_entry_object(item.native, repo)
+        if hashed.error.len > 0:
+            echo hashed.error
+            continue
+        let oid = hashed.oid
         if not objectMap.hasKey(key):
             objectMap[key] = @[oid]
             result.changes[key] = @[oid]
@@ -59,26 +174,24 @@ proc empty_current_directory*(repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
     let root = worktree_root(repo)
     let matcher = load_clearing(repo)
-    let walked = walk_worktree(root)
-    for native in walked.files:
-        let key = normalize_repo_path(native, root)
-        if key.len == 0 or key == "." or is_ignored(matcher, key, false):
+    let walked = walk_worktree_entries(root)
+    for item in walked.entries:
+        if item.key.len == 0 or item.key == "." or is_ignored(matcher, item.key, false):
             continue
         try:
-            removeFile(native)
+            remove_worktree_entry(item.native)
         except CatchableError as e:
             echo "unable to clear current directory"
             echo ""
             echo e.msg
     var dirs = walked.dirs
-    dirs.sort(proc(a, b: string): int = cmp(b.len, a.len))
-    for dir in dirs:
-        let key = normalize_repo_path(dir, root)
-        if key.len == 0 or key == "." or is_ignored(matcher, key, true):
+    dirs.sort(proc(a, b: WalkDirEntry): int = cmp(b.native.len, a.native.len))
+    for d in dirs:
+        if d.key.len == 0 or d.key == "." or is_ignored(matcher, d.key, true):
             continue
         var stillHasEntries = false
         try:
-            for kind, path in walkDir(dir):
+            for kind, path in walkDir(d.native):
                 discard kind
                 discard path
                 stillHasEntries = true
@@ -88,7 +201,7 @@ proc empty_current_directory*(repoDir: string = "") =
         if stillHasEntries:
             continue
         try:
-            removeDir(dir)
+            removeDir(d.native)
         except CatchableError:
             discard
 
@@ -98,15 +211,27 @@ proc read_tree*(repoDir: string = "") =
     let deleted = return_deleted(repo)
     if objectMap.len == 0:
         return
+    let modes = head_modes(repo)
+    var keys: seq[string] = @[]
+    for key, hist in objectMap.pairs:
+        if key notin deleted and hist.len > 0:
+            keys.add(key)
+    keys.sort()
+    let root = worktree_root(repo)
+    let checkErr = validate_tree_materialization(root, keys, modes)
+    if checkErr.len > 0:
+        echo checkErr
+        quit(QuitFailure)
     empty_current_directory(repo)
-    for key in objectMap.keys():
-        if key in deleted:
-            continue
-        if objectMap[key].len == 0:
-            continue
-        write_worktree_file(repo, key, data.get_object(objectMap[key][^1], repo))
+    for key in keys:
+        let err = write_worktree_entry(repo, key, data.get_object(objectMap[key][^1], repo),
+            mode_of(modes, key))
+        if err.len > 0:
+            echo err
+            quit(QuitFailure)
 
-proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "") =
+proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "",
+        explicitMode: string = "") =
     let repo = resolve_repo_dir(repoDir)
     let objectMap = return_forrest_as_table(repo)
     let deleted = return_deleted(repo)
@@ -116,7 +241,12 @@ proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "") =
     let key = resolve_repo_path(keys, fileAndPathToClone, worktree_root(repo))
     if key in deleted or not objectMap.hasKey(key) or objectMap[key].len == 0:
         return
-    write_worktree_file(repo, key, data.get_object(objectMap[key][^1], repo))
+    let mode = if explicitMode.len > 0: normalize_mode(explicitMode)
+               else: mode_of(head_modes(repo), key)
+    let err = write_worktree_entry(repo, key, data.get_object(objectMap[key][^1], repo), mode)
+    if err.len > 0:
+        echo err
+        quit(QuitFailure)
 
 proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
@@ -129,7 +259,11 @@ proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
         return
     let oidIndex = find(objectMap[key], oid)
     if oidIndex != -1:
-        write_worktree_file(repo, key, data.get_object(objectMap[key][oidIndex], repo))
+        let err = write_worktree_entry(repo, key, data.get_object(objectMap[key][oidIndex], repo),
+            mode_of(head_modes(repo), key))
+        if err.len > 0:
+            echo err
+            quit(QuitFailure)
 
 proc show_oid_history*(fileAndPath: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)

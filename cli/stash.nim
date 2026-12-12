@@ -1,8 +1,8 @@
-import std/[algorithm, os, strutils, tables]
+import std/[algorithm, strutils, tables]
 
 import base, commitbase, data, merge, stage
 import ../lib/[clearing, filehasher, repopath, serializeinteractions]
-import ../TYPEDEFS/[indexObj, stashObj]
+import ../TYPEDEFS/[commitObj, indexObj, stashObj]
 
 proc fail(message: string) =
     echo message
@@ -30,48 +30,71 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
     let root = worktree_root(repo)
     let headOid = current_commit_oid(repo)
     var headTips = initTable[string, string]()
+    var headModes = initTable[string, string]()
     var headSubj = ""
     if headOid.len > 0:
         let loaded = load_commit(headOid, repo)
         if loaded.error.len > 0:
             fail(loaded.error)
         headTips = snapshot_tips(loaded.commit.commitContent)
+        headModes = loaded.commit.modes
         headSubj = commit_subject(loaded.commit.commitMessage)
 
     let index = return_index_as_table(repo)
     var workFiles = initTable[string, string]()
+    var workModes = initTable[string, string]()
     var workDeleted: seq[string] = @[]
     var untrackedFiles = initTable[string, string]()
+    var untrackedModes = initTable[string, string]()
 
     for path, headFileOid in headTips.pairs:
-        let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
-            let diskOid = hash_file_contents_for_OID(native)
-            if diskOid != headFileOid:
-                workFiles[path] = data.hash_object(native, repo)
+        let headMode = mode_of(headModes, path)
+        if worktree_entry_exists(root, path):
+            let native = fs(repo, path)
+            let h = hash_worktree_entry(native)
+            if h.oid != headFileOid or h.mode != headMode:
+                let saved = data.hash_entry_object(native, repo)
+                if saved.error.len > 0:
+                    fail(saved.error)
+                workFiles[path] = saved.oid
+                if is_symlink_mode(saved.mode):
+                    workModes[path] = modeSymlink
         else:
             workDeleted.add(path)
 
     for path, entry in index.pairs:
         if entry.action != actionAdd or headTips.hasKey(path):
             continue
-        let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
-            workFiles[path] = data.hash_object(native, repo)
+        if worktree_entry_exists(root, path):
+            let native = fs(repo, path)
+            let saved = data.hash_entry_object(native, repo)
+            if saved.error.len > 0:
+                fail(saved.error)
+            workFiles[path] = saved.oid
+            if is_symlink_mode(saved.mode):
+                workModes[path] = modeSymlink
         elif path notin workDeleted:
             workDeleted.add(path)
 
     if includeUntracked:
         let matcher = load_clearing(repo)
-        for native in walk_worktree(root).files:
-            let key = normalize_repo_path(native, root)
+        let walked = walk_worktree_entries(root)
+        for err in walked.errors:
+            fail(err)
+        for item in walked.entries:
+            let key = item.key
             if key.len == 0 or key == "." or is_ignored(matcher, key, false):
                 continue
             let trackedInHead = headTips.hasKey(key)
             let stagedAdd = index.hasKey(key) and index[key].action == actionAdd
             let stagedDel = index.hasKey(key) and index[key].action == actionDelete
             if (not trackedInHead and not stagedAdd) or stagedDel:
-                untrackedFiles[key] = data.hash_object(native, repo)
+                let saved = data.hash_entry_object(item.native, repo)
+                if saved.error.len > 0:
+                    fail(saved.error)
+                untrackedFiles[key] = saved.oid
+                if is_symlink_mode(saved.mode):
+                    untrackedModes[key] = modeSymlink
 
     if index.len == 0 and workFiles.len == 0 and workDeleted.len == 0 and untrackedFiles.len == 0:
         echo "No local changes to save"
@@ -100,36 +123,45 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
         timestamp: ts,
         index: index,
         worktreeFiles: workFiles,
+        worktreeModes: workModes,
         worktreeDeleted: workDeleted,
-        untrackedFiles: untrackedFiles)
+        untrackedFiles: untrackedFiles,
+        untrackedModes: untrackedModes)
 
     var stashes = return_stashes(repo)
     stashes.insert(entry, 0)
     serialize_and_write_stashes(stashes, repo)
 
-    # Restore worktree and index to clean HEAD
+    # Restore worktree and index to clean HEAD (remove extras first, then restore HEAD entries)
     for path in workFiles.keys():
-        if headTips.hasKey(path):
-            base.write_worktree_file(repo, path, data.get_object(headTips[path], repo))
-        else:
+        if not headTips.hasKey(path):
             let native = fs(repo, path)
-            if native.len > 0 and fileExists(native):
-                removeFile(native)
+            if native.len > 0 and entry_exists(native):
+                remove_worktree_entry(native)
                 remove_empty_parents(root, native)
-    for path in workDeleted:
-        if headTips.hasKey(path):
-            base.write_worktree_file(repo, path, data.get_object(headTips[path], repo))
     for path, idxEntry in index.pairs:
         if idxEntry.action == actionAdd and not headTips.hasKey(path):
             let native = fs(repo, path)
-            if native.len > 0 and fileExists(native):
-                removeFile(native)
+            if native.len > 0 and entry_exists(native):
+                remove_worktree_entry(native)
                 remove_empty_parents(root, native)
     for path in untrackedFiles.keys():
         let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
-            removeFile(native)
+        if native.len > 0 and entry_exists(native):
+            remove_worktree_entry(native)
             remove_empty_parents(root, native)
+    for path in workFiles.keys():
+        if headTips.hasKey(path):
+            let err = base.write_worktree_entry(repo, path, data.get_object(headTips[path], repo),
+                mode_of(headModes, path))
+            if err.len > 0:
+                fail(err)
+    for path in workDeleted:
+        if headTips.hasKey(path):
+            let err = base.write_worktree_entry(repo, path, data.get_object(headTips[path], repo),
+                mode_of(headModes, path))
+            if err.len > 0:
+                fail(err)
 
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     clear_merge_state(repo)
@@ -148,15 +180,18 @@ proc stash_apply(repo: string, idx: int, dropAfter: bool) =
     let root = worktree_root(repo)
 
     for path, oid in entry.untrackedFiles.pairs:
-        let native = fs(repo, path)
-        if native.len > 0 and fileExists(native) and hash_file_contents_for_OID(native) != oid:
-            fail("untracked file already exists and would be overwritten: " & path)
+        if worktree_entry_exists(root, path):
+            let h = hash_worktree_entry(fs(repo, path))
+            if h.oid != oid or h.mode != mode_of(entry.untrackedModes, path):
+                fail("untracked file already exists and would be overwritten: " & path)
 
     var baseTips = initTable[string, string]()
+    var baseModes = initTable[string, string]()
     if entry.baseOid.len > 0:
         let loaded = load_commit(entry.baseOid, repo)
         if loaded.error.len == 0:
             baseTips = snapshot_tips(loaded.commit.commitContent)
+            baseModes = loaded.commit.modes
 
     var conflicts: seq[string] = @[]
     var workKeys: seq[string] = @[]
@@ -166,38 +201,43 @@ proc stash_apply(repo: string, idx: int, dropAfter: bool) =
 
     for path in workKeys:
         let stashOid = entry.worktreeFiles[path]
-        let native = fs(repo, path)
+        let stashMode = mode_of(entry.worktreeModes, path)
         let baseTip = if baseTips.hasKey(path): baseTips[path] else: ""
-        if native.len > 0 and fileExists(native):
-            let curText = readFile(native)
-            let curOid = hash_contents_for_OID(curText)
-            if curOid == stashOid:
+        let baseMode = if baseTips.hasKey(path): mode_of(baseModes, path) else: ""
+        if worktree_entry_exists(root, path):
+            let native = fs(repo, path)
+            let cur = read_worktree_entry_bytes(native)
+            let curOid = hash_contents_for_OID(cur.data)
+            if curOid == stashOid and cur.mode == stashMode:
                 continue
-            if baseTip.len > 0 and curOid != baseTip:
-                let marked = merge.conflict_text(curText, data.get_object(stashOid, repo), "Stashed changes")
-                base.write_worktree_file(repo, path, marked)
+            if (baseTip.len > 0 and (curOid != baseTip or cur.mode != baseMode)) or baseTip.len == 0:
+                let marked = merge.conflict_text(cur.data, data.get_object(stashOid, repo), "Stashed changes")
+                let err = base.write_worktree_entry(repo, path, marked, modeRegular)
+                if err.len > 0:
+                    fail(err)
                 conflicts.add(path)
                 continue
-            if baseTip.len == 0:
-                let marked = merge.conflict_text(curText, data.get_object(stashOid, repo), "Stashed changes")
-                base.write_worktree_file(repo, path, marked)
-                conflicts.add(path)
-                continue
-        base.write_worktree_file(repo, path, data.get_object(stashOid, repo))
+        let err = base.write_worktree_entry(repo, path, data.get_object(stashOid, repo), stashMode)
+        if err.len > 0:
+            fail(err)
 
     for path in entry.worktreeDeleted:
-        let native = fs(repo, path)
-        if native.len > 0 and fileExists(native):
-            let curOid = hash_file_contents_for_OID(native)
+        if worktree_entry_exists(root, path):
+            let native = fs(repo, path)
+            let cur = hash_worktree_entry(native)
             let baseTip = if baseTips.hasKey(path): baseTips[path] else: ""
-            if baseTip.len == 0 or curOid == baseTip:
-                removeFile(native)
+            let baseMode = if baseTips.hasKey(path): mode_of(baseModes, path) else: ""
+            if baseTip.len == 0 or (cur.oid == baseTip and cur.mode == baseMode):
+                remove_worktree_entry(native)
                 remove_empty_parents(root, native)
             else:
                 conflicts.add(path)
 
     for path, oid in entry.untrackedFiles.pairs:
-        base.write_worktree_file(repo, path, data.get_object(oid, repo))
+        let err = base.write_worktree_entry(repo, path, data.get_object(oid, repo),
+            mode_of(entry.untrackedModes, path))
+        if err.len > 0:
+            fail(err)
 
     var index = return_index_as_table(repo)
     for path, idxEntry in entry.index.pairs:

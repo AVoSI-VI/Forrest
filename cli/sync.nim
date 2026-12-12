@@ -3,7 +3,7 @@ import std/[algorithm, httpclient, os, sets, strutils, tables, uri]
 import jsony
 
 import ../lib/[repopath, serializeinteractions]
-import ../TYPEDEFS/[indexObj, syncObj, tagObj]
+import ../TYPEDEFS/[commitObj, indexObj, syncObj, tagObj]
 import base, branch, commitbase, data, hooks, merge, reflog, remote, stage, sync_http
 
 type
@@ -227,10 +227,20 @@ proc clone_http_sparse*(repoDir, remoteAlias, rawUrl: string, rawPaths: seq[stri
   remote.set_remote(remoteAlias, rawUrl, repoDir)
   remote.set_remote("parent", rawUrl, repoDir)
 
+  var sparseKeys: seq[string] = @[]
   for pathKey, oids in refs.sparse_oids.pairs:
-    if oids.len == 0:
-      continue
-    base.write_worktree_file(repoDir, pathKey, data.get_object(oids[^1], repoDir))
+    if oids.len > 0:
+      sparseKeys.add(pathKey)
+  sparseKeys.sort()
+  let checkErr = base.validate_tree_materialization(worktree_root(repoDir), sparseKeys, refs.sparse_modes)
+  if checkErr.len > 0:
+    return checkErr
+  for pathKey in sparseKeys:
+    let err = base.write_worktree_entry(repoDir, pathKey,
+      data.get_object(refs.sparse_oids[pathKey][^1], repoDir),
+      mode_of(refs.sparse_modes, pathKey))
+    if err.len > 0:
+      return err
   ""
 
 proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[output, error: string] =
@@ -252,9 +262,20 @@ proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[ou
   let ourOid = current_commit_oid(repoDir)
   if ourOid.len == 0:
     let theirCommit = get_commit(theirOid, repoDir)
+    var theirKeys: seq[string] = @[]
     for pathKey, history in theirCommit.commitContent.pairs:
       if history.len > 0:
-        base.write_worktree_file(repoDir, pathKey, data.get_object(history[^1], repoDir))
+        theirKeys.add(pathKey)
+    theirKeys.sort()
+    let checkErr = base.validate_tree_materialization(worktree_root(repoDir), theirKeys, theirCommit.modes)
+    if checkErr.len > 0:
+      return ("", checkErr)
+    for pathKey in theirKeys:
+      let err = base.write_worktree_entry(repoDir, pathKey,
+        data.get_object(theirCommit.commitContent[pathKey][^1], repoDir),
+        commit_mode_of(theirCommit, pathKey))
+      if err.len > 0:
+        return ("", err)
     merge_forrest_histories(repoDir, theirCommit.commitContent)
     serialize_and_write_deleted(@[], repoDir)
     update_head_oid(theirOid, repoDir)
@@ -291,9 +312,10 @@ proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[ou
     return ("", msg)
 
   merge_forrest_histories(repoDir, get_commit(theirOid, repoDir).commitContent)
+  let ourCommit = get_commit(ourOid, repoDir)
   let mergeMsg = "Merge branch '" & targetBranch & "' of " & remoteName
   let mergeOid = stage.commit_staged(mergeMsg, @[ourOid, theirOid],
-    get_commit(ourOid, repoDir).commitContent, repoDir)
+    ourCommit.commitContent, repoDir, baseModes = ourCommit.modes)
   if not is_oid_hex(mergeOid):
     return ("", mergeOid)
   clear_merge_state(repoDir)

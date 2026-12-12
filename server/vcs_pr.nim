@@ -49,8 +49,10 @@ proc collectBranchCommits(repoDir, sourceOid, targetOid: string): seq[CommitSumm
       break
 
 proc populateDiffPreview(preview: var PrPreview, repoDir: string,
-    oldSnap, newSnap: Table[string, seq[string]]) {.gcsafe.} =
-  let diffed = diffcmd.diff_snapshot_files(repoDir, oldSnap, newSnap)
+    oldSnap, newSnap: Table[string, seq[string]],
+    oldModes: Table[string, string] = initTable[string, string](),
+    newModes: Table[string, string] = initTable[string, string]()) {.gcsafe.} =
+  let diffed = diffcmd.diff_snapshot_files(repoDir, oldSnap, newSnap, @[], oldModes, newModes)
   var totalAdd = 0
   var totalDel = 0
   for f in diffed:
@@ -61,6 +63,8 @@ proc populateDiffPreview(preview: var PrPreview, repoDir: string,
       status: f.status,
       old_oid: f.oldOid,
       new_oid: f.newOid,
+      old_mode: f.oldMode,
+      new_mode: f.newMode,
       additions: f.additions,
       deletions: f.deletions,
       binary: f.binary,
@@ -70,13 +74,15 @@ proc populateDiffPreview(preview: var PrPreview, repoDir: string,
   preview.additions = totalAdd
   preview.deletions = totalDel
 
-proc loadSnapshotSafe(repoDir, oid: string): Table[string, seq[string]] {.gcsafe.} =
-  result = initTable[string, seq[string]]()
+proc loadSnapshotSafe(repoDir, oid: string): tuple[snap: Table[string, seq[string]], modes: Table[string, string]] {.gcsafe.} =
+  result.snap = initTable[string, seq[string]]()
+  result.modes = initTable[string, string]()
   if oid.len == 0:
     return
   let loaded = commitbase.load_commit(oid, repoDir)
   if loaded.error.len == 0:
-    result = loaded.commit.commitContent
+    result.snap = loaded.commit.commitContent
+    result.modes = loaded.commit.modes
 
 proc preview_pr_merge*(repoDir, sourceBranch,
     targetBranch: string): PrPreview {.gcsafe.} =
@@ -113,18 +119,18 @@ proc preview_pr_merge*(repoDir, sourceBranch,
     result.base_oid = targetOid
     result.mergeable = true
     result.merge_strategy = "fast-forward"
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, targetOid),
-      loadSnapshotSafe(repoDir, sourceOid))
+    let tState = loadSnapshotSafe(repoDir, targetOid)
+    let sState = loadSnapshotSafe(repoDir, sourceOid)
+    populateDiffPreview(result, repoDir, tState.snap, sState.snap, tState.modes, sState.modes)
     return
 
   let baseOid = merge.merge_base(repoDir, targetOid, sourceOid)
   if baseOid.len == 0:
     result.mergeable = false
     result.merge_strategy = "unrelated"
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, targetOid),
-      loadSnapshotSafe(repoDir, sourceOid))
+    let tState = loadSnapshotSafe(repoDir, targetOid)
+    let sState = loadSnapshotSafe(repoDir, sourceOid)
+    populateDiffPreview(result, repoDir, tState.snap, sState.snap, tState.modes, sState.modes)
     return
 
   result.base_oid = baseOid
@@ -142,9 +148,9 @@ proc preview_pr_merge*(repoDir, sourceBranch,
     result.mergeable = true
     result.merge_strategy = "merge-commit"
 
-  populateDiffPreview(result, repoDir,
-    loadSnapshotSafe(repoDir, baseOid),
-    loadSnapshotSafe(repoDir, sourceOid))
+  let bState = loadSnapshotSafe(repoDir, baseOid)
+  let sState = loadSnapshotSafe(repoDir, sourceOid)
+  populateDiffPreview(result, repoDir, bState.snap, sState.snap, bState.modes, sState.modes)
 
 proc preview_merged_pr*(repoDir, sourceBranch, targetBranch,
     mergeCommitOid: string): PrPreview {.gcsafe.} =
@@ -163,16 +169,16 @@ proc preview_merged_pr*(repoDir, sourceBranch, targetBranch,
     result.target_oid = loaded.commit.parents[0]
     result.source_oid = loaded.commit.parents[1]
     result.commits = collectBranchCommits(repoDir, loaded.commit.parents[1], loaded.commit.parents[0])
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, loaded.commit.parents[0]),
-      loaded.commit.commitContent)
+    let pState = loadSnapshotSafe(repoDir, loaded.commit.parents[0])
+    populateDiffPreview(result, repoDir, pState.snap, loaded.commit.commitContent,
+      pState.modes, loaded.commit.modes)
   else:
     result.commits = @[prCommitSummary(mergeCommitOid, loaded.commit)]
     let parentOid = if loaded.commit.parents.len > 0: loaded.commit.parents[0] else: ""
     result.target_oid = parentOid
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, parentOid),
-      loaded.commit.commitContent)
+    let pState = loadSnapshotSafe(repoDir, parentOid)
+    populateDiffPreview(result, repoDir, pState.snap, loaded.commit.commitContent,
+      pState.modes, loaded.commit.modes)
 
 proc execute_pr_merge*(repoDir: string, prNumber: int64,
     sourceBranch, targetBranch, message, authorName, authorEmail,
@@ -245,6 +251,7 @@ proc execute_pr_merge*(repoDir: string, prNumber: int64,
     timestamp: timestamp,
     commitContent: computed.snapshot,
     changes: changes,
+    modes: computed.modes,
     parents: @[targetOid, sourceOid]
   )
   let mergeOid = data.write_commit_objects(commitRec.toJson(), repoDir)

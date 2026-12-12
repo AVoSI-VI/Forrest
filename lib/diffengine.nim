@@ -1,5 +1,7 @@
 import std/strutils
 
+import ../TYPEDEFS/indexObj
+
 type
     DiffOp = enum
         opEqual
@@ -198,16 +200,31 @@ proc count_changes(edits: seq[DiffLine]): tuple[additions, deletions: int] =
         elif line.op == opDelete:
             inc result.deletions
 
-proc compare_file*(path, oldText, newText: string, oldPresent, newPresent: bool): tuple[body: string, row: StatRow, changed: bool] =
-    if oldPresent == newPresent and oldText == newText:
+proc compare_file*(path, oldText, newText: string, oldPresent, newPresent: bool,
+        oldMode: string = "", newMode: string = ""): tuple[body: string, row: StatRow, changed: bool] =
+    let normOld = if oldPresent: normalize_mode(oldMode) else: ""
+    let normNew = if newPresent: normalize_mode(newMode) else: ""
+    let modeChanged = oldPresent and newPresent and normOld != normNew
+    if oldPresent == newPresent and oldText == newText and not modeChanged:
         return
     result.changed = true
     result.row.path = path
     result.body = "diff --forrest a/" & path & " b/" & path & "\n"
     if not oldPresent:
-        result.body.add("new file\n")
+        if normNew == modeSymlink:
+            result.body.add("new file mode " & modeSymlink & "\n")
+        else:
+            result.body.add("new file\n")
     elif not newPresent:
-        result.body.add("deleted file\n")
+        if normOld == modeSymlink:
+            result.body.add("deleted file mode " & modeSymlink & "\n")
+        else:
+            result.body.add("deleted file\n")
+    elif modeChanged:
+        result.body.add("old mode " & normOld & "\n")
+        result.body.add("new mode " & normNew & "\n")
+    if oldPresent and newPresent and oldText == newText:
+        return
     let oldBin = oldPresent and is_binary(oldText)
     let newBin = newPresent and is_binary(newText)
     if oldBin or newBin:
