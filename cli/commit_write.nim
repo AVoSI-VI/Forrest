@@ -131,13 +131,13 @@ proc commit_staged*(message: string, parents: seq[string],
     update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     if not is_bare_repo(repo):
-        update_headtree_from_changes(repo, effectiveBaseTree, nextTree.oid,
+        discard update_headtree_from_changes(repo, effectiveBaseTree, nextTree.oid,
             nextTree.changes, oldWasEmpty = (effectiveBaseTree.len == 0))
     if hasDeletes and not is_bare_repo(repo):
-        var cache = load_statcache(repo)
+        let cache = load_statcache_sorted(repo)
+        var statDeltas: seq[StatCacheDelta] = @[]
         for ch in nextTree.changes:
             if ch.action == actionDelete:
-                remove_stat(cache, ch.path)
-        if cache.dirty:
-            save_statcache(repo, cache)
+                remove_stat_delta(statDeltas, cache, ch.path)
+        apply_statcache_deltas_and_save(repo, cache, statDeltas)
     oid

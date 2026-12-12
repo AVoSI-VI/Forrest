@@ -1,8 +1,6 @@
-import std/[os, strutils, tables]
+import std/[os, strutils]
 
-import jsony
-
-import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
+import ../lib/[binio, filehasher, objectcodec, repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 import configcmd
 
@@ -18,6 +16,13 @@ type
         pid*: int
         seqNo*: int
 
+    SyncWriteBatch* = object
+        repoDir*: string
+        objectsDir*, treesDir*, commitsDir*: string
+        compressOn*: bool
+        objShards*, treeShards*, commitShards*: set[uint8]
+        pid*: int
+
 proc object_sharded_path*(objectsDir, oid: string): string {.inline, gcsafe.} =
     kind_sharded_path(objectsDir, oid)
 
@@ -30,25 +35,33 @@ proc batch_has_object*(objectsDir, oid: string): bool {.inline, gcsafe.} =
 proc init_object_write_batch*(repoDir: string = ""): ObjectWriteBatch =
     let dir = resolve_repo_dir(repoDir)
     ObjectWriteBatch(
+        repoDir: dir, objectsDir: dir / "objects",
+        compressOn: compression_enabled(dir), ensuredShards: {},
+        allShardsEnsured: false, pid: getCurrentProcessId(), seqNo: 0)
+
+proc init_sync_write_batch*(repoDir: string = ""): SyncWriteBatch {.gcsafe.} =
+    let dir = resolve_repo_dir(repoDir)
+    SyncWriteBatch(
         repoDir: dir,
         objectsDir: dir / "objects",
+        treesDir: dir / "trees",
+        commitsDir: dir / "commits",
         compressOn: compression_enabled(dir),
-        ensuredShards: {},
-        allShardsEnsured: false,
-        pid: getCurrentProcessId(),
-        seqNo: 0)
+        objShards: {}, treeShards: {}, commitShards: {},
+        pid: getCurrentProcessId())
+
+proc write_sync_blob*(b: var SyncWriteBatch, oid, wire, raw: string) {.gcsafe.} =
+    write_verified_sharded_in(b.objectsDir, oid, wire, raw, b.compressOn, b.objShards, b.pid)
+
+proc write_sync_tree*(b: var SyncWriteBatch, oid, wire, raw: string) {.gcsafe.} =
+    write_verified_sharded_in(b.treesDir, oid, wire, raw, b.compressOn, b.treeShards, b.pid)
+
+proc write_sync_commit*(b: var SyncWriteBatch, oid, wire, raw: string) {.gcsafe.} =
+    write_verified_sharded_in(b.commitsDir, oid, wire, raw, b.compressOn, b.commitShards, b.pid)
 
 proc ensure_object_shard*(ctx: var ObjectWriteBatch, oid: string) =
-    if ctx.allShardsEnsured:
-        return
-    let sb = oid_shard_byte(oid)
-    if sb >= 0:
-        let b = uint8(sb)
-        if b notin ctx.ensuredShards:
-            createDir(ctx.objectsDir / oid[0 .. 1])
-            ctx.ensuredShards.incl(b)
-    else:
-        createDir(ctx.objectsDir)
+    if not ctx.allShardsEnsured:
+        ensure_shard_dir(ctx.objectsDir, oid, ctx.ensuredShards)
 
 proc ensure_all_object_shards*(ctx: var ObjectWriteBatch) =
     if ctx.allShardsEnsured:
@@ -63,8 +76,6 @@ proc ensure_all_object_shards*(ctx: var ObjectWriteBatch) =
 
 proc write_object_direct*(objectsDir, oid, raw: string, compressOn: bool,
         pid, workerId, seqNo: int) {.gcsafe.} =
-    ## Writes a sharded object assuming its parent shard directory already exists.
-    ## Skips compression and disk I/O when the OID is already stored.
     if batch_has_object(objectsDir, oid):
         return
     let dest = if oid.len >= 3: object_sharded_path(objectsDir, oid)
@@ -92,14 +103,14 @@ proc initialize_repo*(repoDir: string = "", bare: bool = false, defaultBranch: s
         ensure_staging_files(dir)
     ensure_head_and_main(dir, branch)
 
-proc read_kind(repoDir, kind, oid: string): string =
+proc read_kind(repoDir, kind, oid: string): string {.gcsafe.} =
     read_sharded_kind(resolve_repo_dir(repoDir), kind, oid)
 
-proc write_kind(repoDir, kind, oid, raw: string) =
+proc write_kind(repoDir, kind, oid, raw: string) {.gcsafe.} =
     let dir = resolve_repo_dir(repoDir)
     write_sharded_kind(dir, kind, oid, raw, compression_enabled(dir))
 
-proc openable_path*(raw: string): string =
+proc openable_path*(raw: string): string {.gcsafe.} =
     if symlinkExists(raw) or fileExists(raw) or dirExists(raw):
         return raw
     let forward = raw.replace('\\', '/')
@@ -112,7 +123,6 @@ proc openable_path*(raw: string): string =
     raw
 
 proc hash_entry_object*(filename: string, repoDir: string = ""): tuple[oid, mode, error: string] =
-    ## Hashes a regular file (100644) or symlink target text (120000) and stores its blob.
     let target = openable_path(filename)
     var contents = ""
     var mode = modeRegular
@@ -138,29 +148,41 @@ proc hash_object*(filename: string, repoDir: string = ""): string =
         echo res.error
     res.oid
 
-proc has_object*(oid: string, repoDir: string = ""): bool =
+proc has_object*(oid: string, repoDir: string = ""): bool {.gcsafe.} =
     has_sharded_kind(resolve_repo_dir(repoDir), "objects", oid)
 
-proc has_commit*(oid: string, repoDir: string = ""): bool =
+proc has_commit*(oid: string, repoDir: string = ""): bool {.gcsafe.} =
     has_sharded_kind(resolve_repo_dir(repoDir), "commits", oid)
 
-proc has_tree*(oid: string, repoDir: string = ""): bool =
+proc has_tree*(oid: string, repoDir: string = ""): bool {.gcsafe.} =
     has_sharded_kind(resolve_repo_dir(repoDir), "trees", oid)
 
-proc write_object_raw*(oid, raw: string, repoDir: string = "") =
+proc write_object_raw*(oid, raw: string, repoDir: string = "") {.gcsafe.} =
     write_kind(repoDir, "objects", oid, raw)
 
-proc write_commit_raw*(oid, raw: string, repoDir: string = "") =
+proc write_commit_raw*(oid, raw: string, repoDir: string = "") {.gcsafe.} =
     write_kind(repoDir, "commits", oid, raw)
 
-proc write_tree_raw*(oid, raw: string, repoDir: string = "") =
+proc write_tree_raw*(oid, raw: string, repoDir: string = "") {.gcsafe.} =
     write_kind(repoDir, "trees", oid, raw)
 
-proc get_object*(oid: string, repoDir: string = ""): string =
+proc get_object*(oid: string, repoDir: string = ""): string {.gcsafe.} =
     read_kind(repoDir, "objects", oid)
 
-proc get_tree_raw*(oid: string, repoDir: string = ""): string =
+proc get_tree_raw*(oid: string, repoDir: string = ""): string {.gcsafe.} =
     read_kind(repoDir, "trees", oid)
+
+proc get_commit_objects*(oid: string, repoDir: string = ""): string {.gcsafe.} =
+    read_kind(repoDir, "commits", oid)
+
+proc get_wire_object*(oid: string, repoDir: string = ""): string {.gcsafe.} =
+    read_wire_sharded_kind(resolve_repo_dir(repoDir), "objects", oid)
+
+proc get_wire_tree*(oid: string, repoDir: string = ""): string {.gcsafe.} =
+    read_wire_sharded_kind(resolve_repo_dir(repoDir), "trees", oid)
+
+proc get_wire_commit*(oid: string, repoDir: string = ""): string {.gcsafe.} =
+    read_wire_sharded_kind(resolve_repo_dir(repoDir), "commits", oid)
 
 proc write_commit_objects*(data: string, repoDir: string = ""): string =
     result = hash_contents_for_OID(data)
@@ -169,26 +191,8 @@ proc write_commit_objects*(data: string, repoDir: string = ""): string =
     except CatchableError as e:
         echo e.msg
 
-proc get_commit_objects*(oid: string, repoDir: string = ""): string =
-    read_kind(repoDir, "commits", oid)
-
-proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT =
-    ## Loads a commit. Missing `authorName`, `authorEmail`, `timestamp`, `treeOid`,
-    ## `changedCount`, `modes`, and `parents` stay empty/zero so older commits still load.
-    let raw = get_commit_objects(oid, repoDir).strip()
-    if raw.len == 0:
+proc load_commit_obj*(oid: string, repoDir: string = ""): COMMIT {.gcsafe.} =
+    let loaded = load_commit_raw(repoDir, oid)
+    if not loaded.ok:
         raise newException(ValueError, "commit not found: " & oid)
-    if raw[0] == '[':
-        let old = raw.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
-        return COMMIT(
-            commitMessage: old.commitMessage,
-            authorName: "",
-            authorEmail: "",
-            timestamp: "",
-            treeOid: "",
-            changedCount: 0,
-            commitContent: old.commitContent,
-            changes: old.changes,
-            modes: initTable[string, string](),
-            parents: @[])
-    raw.fromJson(COMMIT)
+    loaded.commit

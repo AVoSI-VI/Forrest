@@ -1,18 +1,50 @@
 import std/[algorithm, sets, tables]
 
-import data, base, commitbase, reflog, treediff
-import ../lib/[headcache, historystore, indexcodec, repopath, serializeinteractions, statcache, treestore]
+import data, base, commitbase, reflog, treediff, worktree_scan
+import ../lib/[filehasher, headcache, historystore, indexcodec, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/indexObj
 
 proc fail(message: string) =
     echo message
     quit(QuitFailure)
 
-proc fs(repo, key: string): string =
-    worktree_file(worktree_root(repo), key)
+proc scan_headtree_against_worktree(root: string, ht: HeadTree,
+        cache: SortedStatCache): tuple[slots: seq[TrackedScanSlot], scIndices: seq[int32]] =
+    let n = ht.entries.len
+    if n == 0:
+        return
+    result.slots = newSeqOfCap[TrackedScanSlot](n)
+    result.scIndices = newSeqOfCap[int32](n)
+    var ancestry = init_dir_ancestry()
+    var si = 0
+    for i in 0 ..< n:
+        let e = ht.entries[i]
+        while si < cache.entries.len and cmp(cache.entries[si].path, e.path) < 0:
+            inc si
+        let hasSt = si < cache.entries.len and cache.entries[si].path == e.path
+        let curScIdx = if hasSt: int32(si) else: -1'i32
+        var dirIdx = -1'i32
+        var initOut = scanNeedHash
+        if needs_fallback_key(e.path):
+            if has_symlink_ancestor(root, e.path):
+                initOut = scanBlocked
+        else:
+            dirIdx = intern_parent(ancestry, e.path)
+        result.scIndices.add(curScIdx)
+        result.slots.add(TrackedScanSlot(
+            pathPtr: ht.entries[i].path.cstring, pathLen: int32(e.path.len), dirIdx: dirIdx,
+            hasTargetRaw: true, targetModeByte: e.modeByte, targetOidRaw: e.oidRaw,
+            hasStat: hasSt, scEntry: (if hasSt: cache.entries[si].entry else: StatCacheEntry()),
+            outcome: initOut))
+    let dirBlocked = resolve_blocked_dirs(ancestry, root)
+    for i in 0 ..< result.slots.len:
+        if result.slots[i].dirIdx >= 0'i32 and dirBlocked[result.slots[i].dirIdx]:
+            result.slots[i].outcome = scanBlocked
+    parallel_scan_tracked(result.slots, root, useJoinRoot = true, cache.writtenSec, cache.writtenNsec)
 
 proc worktree_block*(repoDir: string = ""): string =
-    ## empty string when checkout or merge may change the worktree
+    ## Empty string when checkout or merge may change the worktree; uses parallel
+    ## `lstat` preloading and `SortedStatCache` on v2 Merkle commits.
     let repo = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     if return_index_as_table(repo).len != 0:
         return "index is not empty"
@@ -21,42 +53,46 @@ proc worktree_block*(repoDir: string = ""): string =
         return ""
     let root = worktree_root(repo)
     let commit = commitbase.get_commit(oid, repo)
-    var cache = load_statcache(repo)
-    var dirCache = initTable[string, bool]()
     if commit.treeOid.len > 0:
         let ht = load_or_build_headtree(repo, commit.treeOid)
-        for entry in ht.entries:
-            if cached_has_symlink_ancestor(root, entry.path, dirCache):
-                if cache.dirty:
-                    save_statcache(repo, cache)
-                return "worktree does not match the current commit"
-            let native = fs(repo, entry.path)
-            let st = lstat_entry(native)
-            let rawHit = stat_matches_raw(cache, entry.path, st)
-            if rawHit.hit:
-                if rawHit.oidRaw != entry.oidRaw or rawHit.modeByte != entry.modeByte:
-                    if cache.dirty:
-                        save_statcache(repo, cache)
-                    return "worktree does not match the current commit"
+        let cache = load_statcache_sorted(repo)
+        let scanned = scan_headtree_against_worktree(root, ht, cache)
+        var statDeltas: seq[StatCacheDelta] = @[]
+        var forceSave = false
+        for i in 0 ..< scanned.slots.len:
+            case scanned.slots[i].outcome
+            of scanClean:
                 continue
-            let res = resolve_worktree_oid(cache, entry.path, native, st)
-            if res.error.len > 0 or res.oid != headtree_entry_oid(entry) or
-                    res.mode != headtree_entry_mode(entry):
-                if cache.dirty:
-                    save_statcache(repo, cache)
+            of scanBlocked, scanMissing, scanDirtyStatHit:
+                apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
                 return "worktree does not match the current commit"
-    else:
-        for leaf in walk_commit_entries(repo, commit):
-            if cached_has_symlink_ancestor(root, leaf.path, dirCache):
-                if cache.dirty:
-                    save_statcache(repo, cache)
-                return "worktree does not match the current commit"
-            let native = fs(repo, leaf.path)
-            let res = resolve_worktree_oid(cache, leaf.path, native)
-            if res.error.len > 0 or res.oid != leaf.oid or res.mode != leaf.mode:
-                if cache.dirty:
-                    save_statcache(repo, cache)
-                return "worktree does not match the current commit"
+            of scanNeedHash:
+                let entry = ht.entries[i]
+                let native = worktree_file(root, entry.path)
+                try:
+                    let h = hash_worktree_entry(native)
+                    record_stat_delta(statDeltas, forceSave, cache, int(scanned.scIndices[i]),
+                        entry.path, scanned.slots[i].st, h.oid, h.mode)
+                    if not headtree_entry_matches(entry, h.oid, h.mode):
+                        apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
+                        return "worktree does not match the current commit"
+                except CatchableError:
+                    apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
+                    return "worktree does not match the current commit"
+        apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
+        return ""
+
+    var cache = load_statcache(repo)
+    var dirCache = initTable[string, bool]()
+    for leaf in walk_commit_entries(repo, commit):
+        if cached_has_symlink_ancestor(root, leaf.path, dirCache):
+            if cache.dirty: save_statcache(repo, cache)
+            return "worktree does not match the current commit"
+        let native = worktree_file(root, leaf.path)
+        let res = resolve_worktree_oid(cache, leaf.path, native)
+        if res.error.len > 0 or res.oid != leaf.oid or res.mode != leaf.mode:
+            if cache.dirty: save_statcache(repo, cache)
+            return "worktree does not match the current commit"
     if cache.dirty:
         save_statcache(repo, cache)
     ""
@@ -92,32 +128,39 @@ proc switch_to_commit*(oid, previousOid: string, repoDir: string = "",
         let checkErr = base.validate_tree_materialization(root, writeKeys, writeModes, removing)
         if checkErr.len > 0:
             fail(checkErr)
-        var cache = load_statcache(repo)
+        let cache = load_statcache_sorted(repo)
+        var statDeltas: seq[StatCacheDelta] = @[]
+        var forceSave = false
         removeList.sort(proc(a, b: string): int = cmp(b.len, a.len))
         for path in removeList:
-            let native = fs(repo, path)
+            let native = worktree_file(root, path)
             if native.len > 0 and entry_exists(native):
                 remove_worktree_entry(native)
                 remove_empty_parents(root, native)
-            remove_stat(cache, path)
+            remove_stat_delta(statDeltas, cache, path)
         for d in writeDiffs:
             let err = base.write_worktree_entry(repo, d.path, data.get_object(d.newOid, repo), d.newMode)
             if err.len > 0:
                 fail(err)
-            record_stat(cache, d.path, fs(repo, d.path), d.newOid, d.newMode)
-        if cache.dirty:
-            save_statcache(repo, cache)
+            let native = worktree_file(root, d.path)
+            record_stat_delta(statDeltas, forceSave, cache, find_statcache_entry(cache, d.path),
+                d.path, lstat_entry(native), d.newOid, d.newMode)
+        apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
         update_deleted_incremental(repo, addedPaths, deletedPaths)
-        refresh_headtree_from_diffs(repo, prevCommit.treeOid, targetCommit.treeOid, diffs)
+        discard refresh_headtree_from_diffs(repo, prevCommit.treeOid, targetCommit.treeOid, diffs)
         return
 
     var removing = initHashSet[string]()
     var removeList: seq[string] = @[]
     var addedPaths: seq[string] = @[]
     var deletedPaths: seq[string] = @[]
+    var prevTreeOid = ""
+    var diffs: seq[TreeDiffEntry] = @[]
     if previousOid.len > 0:
         let prevCommit = commitbase.get_commit(previousOid, repo)
-        for d in diff_commits(repo, prevCommit, targetCommit):
+        prevTreeOid = prevCommit.treeOid
+        diffs = diff_commits(repo, prevCommit, targetCommit)
+        for d in diffs:
             if not d.newPresent:
                 removing.incl(d.path)
                 removeList.add(d.path)
@@ -126,70 +169,117 @@ proc switch_to_commit*(oid, previousOid: string, repoDir: string = "",
                 addedPaths.add(d.path)
 
     let useHeadTree = targetCommit.treeOid.len > 0
-    let targetHt = if useHeadTree: load_or_build_headtree(repo, targetCommit.treeOid) else: HeadTree()
-    let targetLeaves = if useHeadTree: @[] else: walk_commit_entries(repo, targetCommit)
-    let entryCount = if useHeadTree: targetHt.entries.len else: targetLeaves.len
-    var targetKeys = newSeqOfCap[string](entryCount)
-    var targetModes = initTable[string, string]()
-    var keepKeys = initHashSet[string](max(16, entryCount))
     if useHeadTree:
+        let targetHt =
+            if previousOid.len > 0 and prevTreeOid.len > 0:
+                refresh_headtree_from_diffs(repo, prevTreeOid, targetCommit.treeOid, diffs)
+            else:
+                load_or_build_headtree(repo, targetCommit.treeOid)
+        var targetKeys = newSeqOfCap[string](targetHt.entries.len)
+        var targetModes = initTable[string, string]()
         for entry in targetHt.entries:
             targetKeys.add(entry.path)
-            keepKeys.incl(entry.path)
             if entry.modeByte == ModeByteSymlink:
                 targetModes[entry.path] = modeSymlink
             if previousOid.len == 0:
                 addedPaths.add(entry.path)
-    else:
-        for leaf in targetLeaves:
-            targetKeys.add(leaf.path)
-            keepKeys.incl(leaf.path)
-            if is_symlink_mode(leaf.mode):
-                targetModes[leaf.path] = modeSymlink
-            if previousOid.len == 0:
-                addedPaths.add(leaf.path)
+        let checkErr = base.validate_tree_materialization(root, targetKeys, targetModes, removing)
+        if checkErr.len > 0:
+            fail(checkErr)
 
+        let cache = load_statcache_sorted(repo)
+        var statDeltas: seq[StatCacheDelta] = @[]
+        var forceSave = false
+        # Drop any stale statcache entries not present in sorted `targetHt` via two-pointer scan.
+        var ci = 0
+        var ti = 0
+        while ci < cache.entries.len:
+            if ti >= targetHt.entries.len:
+                statDeltas.add(StatCacheDelta(path: cache.entries[ci].path, present: false))
+                inc ci
+            else:
+                let c = cmp(cache.entries[ci].path, targetHt.entries[ti].path)
+                if c < 0:
+                    statDeltas.add(StatCacheDelta(path: cache.entries[ci].path, present: false))
+                    inc ci
+                elif c > 0:
+                    inc ti
+                else:
+                    inc ci; inc ti
+
+        removeList.sort(proc(a, b: string): int = cmp(b.len, a.len))
+        for path in removeList:
+            let native = worktree_file(root, path)
+            if native.len > 0 and entry_exists(native):
+                remove_worktree_entry(native)
+                remove_empty_parents(root, native)
+
+        let scanned =
+            if forceRewriteDirty: scan_headtree_against_worktree(root, targetHt, cache)
+            else: (slots: @[], scIndices: @[])
+        for i, entry in targetHt.entries:
+            let scIdx = if forceRewriteDirty: int(scanned.scIndices[i]) else: find_statcache_entry(cache, entry.path)
+            if forceRewriteDirty:
+                let outcome = scanned.slots[i].outcome
+                if outcome == scanClean:
+                    continue
+                if outcome == scanNeedHash and scanned.slots[i].st.ok and not scanned.slots[i].st.isDir:
+                    let nativeProbe = worktree_file(root, entry.path)
+                    try:
+                        let h = hash_worktree_entry(nativeProbe)
+                        if headtree_entry_matches(entry, h.oid, h.mode):
+                            record_stat_delta_raw(statDeltas, forceSave, cache, scIdx,
+                                entry.path, scanned.slots[i].st, entry.oidRaw, entry.modeByte)
+                            continue
+                    except CatchableError:
+                        discard
+            let oidHex = headtree_entry_oid(entry)
+            let mode = headtree_entry_mode(entry)
+            let err = base.write_worktree_entry(repo, entry.path, data.get_object(oidHex, repo), mode)
+            if err.len > 0:
+                fail(err)
+            let native = worktree_file(root, entry.path)
+            record_stat_delta_raw(statDeltas, forceSave, cache, scIdx,
+                entry.path, lstat_entry(native), entry.oidRaw, entry.modeByte)
+        apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
+        update_deleted_incremental(repo, addedPaths, deletedPaths)
+        return
+
+    let targetLeaves = walk_commit_entries(repo, targetCommit)
+    var targetKeys = newSeqOfCap[string](targetLeaves.len)
+    var targetModes = initTable[string, string]()
+    var keepKeys = initHashSet[string](max(16, targetLeaves.len))
+    for leaf in targetLeaves:
+        targetKeys.add(leaf.path)
+        keepKeys.incl(leaf.path)
+        if is_symlink_mode(leaf.mode):
+            targetModes[leaf.path] = modeSymlink
+        if previousOid.len == 0:
+            addedPaths.add(leaf.path)
     let checkErr = base.validate_tree_materialization(root, targetKeys, targetModes, removing)
     if checkErr.len > 0:
         fail(checkErr)
     var cache = load_statcache(repo)
     removeList.sort(proc(a, b: string): int = cmp(b.len, a.len))
     for path in removeList:
-        let native = fs(repo, path)
+        let native = worktree_file(root, path)
         if native.len > 0 and entry_exists(native):
             remove_worktree_entry(native)
             remove_empty_parents(root, native)
         remove_stat(cache, path)
-
     var dirCache = initTable[string, bool]()
-    if useHeadTree:
-        for entry in targetHt.entries:
-            let native = fs(repo, entry.path)
-            if forceRewriteDirty and not cached_has_symlink_ancestor(root, entry.path, dirCache):
-                let st = lstat_entry(native)
-                if st.ok and not st.isDir:
-                    let hit = stat_matches_raw(cache, entry.path, st)
-                    if hit.hit and hit.oidRaw == entry.oidRaw and hit.modeByte == entry.modeByte:
-                        continue
-            let oidHex = headtree_entry_oid(entry)
-            let mode = headtree_entry_mode(entry)
-            let err = base.write_worktree_entry(repo, entry.path, data.get_object(oidHex, repo), mode)
-            if err.len > 0:
-                fail(err)
-            record_stat_raw(cache, entry.path, native, entry.oidRaw, entry.modeByte)
-    else:
-        for leaf in targetLeaves:
-            let native = fs(repo, leaf.path)
-            if forceRewriteDirty and not cached_has_symlink_ancestor(root, leaf.path, dirCache):
-                let st = lstat_entry(native)
-                if st.ok and not st.isDir:
-                    let hit = stat_matches(cache, leaf.path, st)
-                    if hit.hit and hit.oid == leaf.oid and hit.mode == leaf.mode:
-                        continue
-            let err = base.write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
-            if err.len > 0:
-                fail(err)
-            record_stat(cache, leaf.path, native, leaf.oid, leaf.mode)
+    for leaf in targetLeaves:
+        let native = worktree_file(root, leaf.path)
+        if forceRewriteDirty and not cached_has_symlink_ancestor(root, leaf.path, dirCache):
+            let st = lstat_entry(native)
+            if st.ok and not st.isDir:
+                let hit = stat_matches(cache, leaf.path, st)
+                if hit.hit and hit.oid == leaf.oid and hit.mode == leaf.mode:
+                    continue
+        let err = base.write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
+        if err.len > 0:
+            fail(err)
+        record_stat(cache, leaf.path, native, leaf.oid, leaf.mode)
     prune_statcache(cache, keepKeys)
     save_statcache(repo, cache)
     update_deleted_incremental(repo, addedPaths, deletedPaths)

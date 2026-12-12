@@ -2,6 +2,9 @@ import std/strutils
 
 import ../TYPEDEFS/indexObj
 
+const
+    MaxMyersEditSteps = 8192
+
 type
     DiffOp = enum
         opEqual
@@ -27,7 +30,7 @@ type
         deletions*: int
         binary*: bool
 
-proc `==`(a, b: SrcLine): bool =
+proc `==`(a, b: SrcLine): bool {.inline.} =
     a.text == b.text and a.ended == b.ended
 
 proc is_binary*(data: string): bool =
@@ -49,58 +52,63 @@ proc split_src(text: string): seq[SrcLine] =
     if start < text.len:
         result.add(SrcLine(text: text[start .. ^1], ended: false))
 
-proc copy_ints(src: seq[int]): seq[int] =
-    result.setLen(src.len)
-    for i, value in src:
-        result[i] = value
-
-proc line_of(op: DiffOp, src: SrcLine): DiffLine =
+proc line_of(op: DiffOp, src: SrcLine): DiffLine {.inline.} =
     DiffLine(op: op, text: src.text, ended: src.ended)
 
-proc naive_lines(a, b: seq[SrcLine]): seq[DiffLine] =
+proc append_naive(dst: var seq[DiffLine], a, b: openArray[SrcLine]) =
     for src in a:
-        result.add(line_of(opDelete, src))
+        dst.add(line_of(opDelete, src))
     for src in b:
-        result.add(line_of(opInsert, src))
+        dst.add(line_of(opInsert, src))
 
-proc backtrack(trace: seq[seq[int]], a, b: seq[SrcLine], offset: int): seq[DiffLine] =
-    var backward: seq[DiffLine] = @[]
+proc backtrack_band(dst: var seq[DiffLine], trace: seq[seq[int]],
+        a, b: openArray[SrcLine]) =
+    ## Reconstructs the shortest edit script from active-band snapshots `trace[d]`
+    ## (`frontier[offset - d .. offset + d]`, indexed at `diag + d`).
+    var backward = newSeqOfCap[DiffLine](a.len + b.len)
     var x = a.len
     var y = b.len
-    for d in countdown(trace.len - 1, 0):
-        let frontier = trace[d]
+    for d in countdown(trace.high, 1):
+        let band = trace[d]
         let k = x - y
-        let down = k == -d or (k != d and frontier[offset + k - 1] < frontier[offset + k + 1])
+        let down = k == -d or (k != d and band[(k - 1) + d] < band[(k + 1) + d])
         let prevK = if down: k + 1 else: k - 1
-        let prevX = frontier[offset + prevK]
+        let prevX = band[prevK + d]
         let prevY = prevX - prevK
         while x > prevX and y > prevY:
             backward.add(line_of(opEqual, a[x - 1]))
             dec x
             dec y
-        if d > 0:
-            if x == prevX:
-                backward.add(line_of(opInsert, b[y - 1]))
-                dec y
-            else:
-                backward.add(line_of(opDelete, a[x - 1]))
-                dec x
-    for i in countdown(backward.len - 1, 0):
-        result.add(backward[i])
+        if x == prevX:
+            backward.add(line_of(opInsert, b[y - 1]))
+            dec y
+        else:
+            backward.add(line_of(opDelete, a[x - 1]))
+            dec x
+    while x > 0 and y > 0:
+        backward.add(line_of(opEqual, a[x - 1]))
+        dec x
+        dec y
+    for i in countdown(backward.high, 0):
+        dst.add(backward[i])
 
-proc myers_lines(a, b: seq[SrcLine]): seq[DiffLine] =
-    ## Myers edit script. `trace[d]` is the frontier before step `d`.
+proc append_myers_core(dst: var seq[DiffLine], a, b: openArray[SrcLine]) =
     let n = a.len
     let m = b.len
-    if n == 0 and m == 0:
-        return
     let maxD = n + m
+    if maxD > MaxMyersEditSteps and int64(n) * int64(m) > 16_000_000'i64:
+        append_naive(dst, a, b)
+        return
+    let stepCap = min(maxD, MaxMyersEditSteps)
     let offset = maxD
     var frontier = newSeq[int](2 * maxD + 1)
-    var trace: seq[seq[int]] = @[]
+    var trace = newSeqOfCap[seq[int]](min(stepCap + 1, 256))
     var found = false
-    for d in 0 .. maxD:
-        trace.add(copy_ints(frontier))
+    for d in 0 .. stepCap:
+        let bandLen = 2 * d + 1
+        var band = newSeq[int](bandLen)
+        copyMem(addr band[0], addr frontier[offset - d], bandLen * sizeof(int))
+        trace.add(band)
         for k in countup(-d, d, 2):
             let down = k == -d or (k != d and frontier[offset + k - 1] < frontier[offset + k + 1])
             var x = if down: frontier[offset + k + 1] else: frontier[offset + k - 1] + 1
@@ -115,8 +123,46 @@ proc myers_lines(a, b: seq[SrcLine]): seq[DiffLine] =
         if found:
             break
     if not found:
-        return naive_lines(a, b)
-    backtrack(trace, a, b, offset)
+        append_naive(dst, a, b)
+        return
+    backtrack_band(dst, trace, a, b)
+
+proc myers_lines(a, b: seq[SrcLine]): seq[DiffLine] =
+    ## Myers edit script with pure-insert/delete short-circuits, common prefix/suffix
+    ## trimming, and O(D^2) active-band frontier snapshots (preventing O(D*(N+M)) blowups).
+    let n = a.len
+    let m = b.len
+    if n == 0 and m == 0:
+        return @[]
+    if n == 0:
+        result = newSeqOfCap[DiffLine](m)
+        for src in b: result.add(line_of(opInsert, src))
+        return
+    if m == 0:
+        result = newSeqOfCap[DiffLine](n)
+        for src in a: result.add(line_of(opDelete, src))
+        return
+    var pre = 0
+    while pre < n and pre < m and a[pre] == b[pre]:
+        inc pre
+    var suf = 0
+    while suf < (n - pre) and suf < (m - pre) and a[n - 1 - suf] == b[m - 1 - suf]:
+        inc suf
+    let midN = n - pre - suf
+    let midM = m - pre - suf
+    result = newSeqOfCap[DiffLine](n + m)
+    for i in 0 ..< pre:
+        result.add(line_of(opEqual, a[i]))
+    if midN == 0:
+        for i in pre ..< m - suf:
+            result.add(line_of(opInsert, b[i]))
+    elif midM == 0:
+        for i in pre ..< n - suf:
+            result.add(line_of(opDelete, a[i]))
+    else:
+        append_myers_core(result, a.toOpenArray(pre, n - suf - 1), b.toOpenArray(pre, m - suf - 1))
+    for i in (n - suf) ..< n:
+        result.add(line_of(opEqual, a[i]))
 
 proc hunk_ranges(edits: seq[DiffLine], context: int): seq[tuple[start, finish: int]] =
     var i = 0
@@ -151,16 +197,10 @@ proc hunk_ranges(edits: seq[DiffLine], context: int): seq[tuple[start, finish: i
         else:
             i = finish
 
-proc make_hunk(edits: seq[DiffLine], start, finish: int): DiffHunk =
-    var oldLine = 1
-    var newLine = 1
-    for i in 0 ..< start:
-        if edits[i].op != opInsert:
-            inc oldLine
-        if edits[i].op != opDelete:
-            inc newLine
-    result.oldStart = oldLine
-    result.newStart = newLine
+proc make_hunk_at(edits: seq[DiffLine], start, finish, startOld, startNew: int): DiffHunk =
+    result.oldStart = startOld
+    result.newStart = startNew
+    result.lines = newSeqOfCap[DiffLine](finish - start)
     for i in start ..< finish:
         result.lines.add(edits[i])
         if edits[i].op != opInsert:
@@ -172,7 +212,7 @@ proc make_hunk(edits: seq[DiffLine], start, finish: int): DiffHunk =
     if result.newCount == 0:
         result.newStart = 0
 
-proc marker(op: DiffOp): char =
+proc marker(op: DiffOp): char {.inline.} =
     case op
     of opEqual: ' '
     of opInsert: '+'
@@ -231,7 +271,9 @@ proc compare_file*(path, oldText, newText: string, oldPresent, newPresent: bool,
         result.row.binary = true
         result.body.add("Binary files a/" & path & " and b/" & path & " differ\n")
         return
-    let edits = myers_lines(split_src(if oldPresent: oldText else: ""), split_src(if newPresent: newText else: ""))
+    let edits = myers_lines(
+        split_src(if oldPresent: oldText else: ""),
+        split_src(if newPresent: newText else: ""))
     let counted = count_changes(edits)
     result.row.additions = counted.additions
     result.row.deletions = counted.deletions
@@ -239,8 +281,15 @@ proc compare_file*(path, oldText, newText: string, oldPresent, newPresent: bool,
     let right = if newPresent: "b/" & path else: "/dev/null"
     result.body.add("--- " & left & "\n")
     result.body.add("+++ " & right & "\n")
+    var cursor = 0
+    var oldLine = 1
+    var newLine = 1
     for span in hunk_ranges(edits, 3):
-        result.body.add(format_hunk(make_hunk(edits, span.start, span.finish)))
+        while cursor < span.start:
+            if edits[cursor].op != opInsert: inc oldLine
+            if edits[cursor].op != opDelete: inc newLine
+            inc cursor
+        result.body.add(format_hunk(make_hunk_at(edits, span.start, span.finish, oldLine, newLine)))
 
 proc file_phrase(n: int): string =
     if n == 1: "1 file changed" else: $n & " files changed"
@@ -264,6 +313,7 @@ type
 proc diff_lines*(oldText, newText: string): seq[LineChange] =
     ## Line edit script shared by unified diff and blame. `text` omits the line ending.
     let edits = myers_lines(split_src(oldText), split_src(newText))
+    result = newSeqOfCap[LineChange](edits.len)
     for edit in edits:
         var kind: LineChangeKind
         case edit.op

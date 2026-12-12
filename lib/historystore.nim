@@ -20,7 +20,7 @@ type
 
     HistoryWriteOp* = object
         pathKey*, shardOid*, newOid*, newMode*, prevOid*, prevMode*: string
-        isDelete*, forceWrite*: bool
+        isDelete*, forceWrite*, dedupExisting*: bool
 
     HistoryWriteBatch* = object
         repoDir*, historiesDir*: string
@@ -34,8 +34,7 @@ proc history_shard_oid*(pathKey: string): string {.gcsafe.} =
     hash_contents_for_OID("path:" & pathKey)
 
 proc history_shard_path*(repoDir, pathKey: string): string {.gcsafe.} =
-    let h = history_shard_oid(pathKey)
-    resolve_repo_dir(repoDir) / "histories" / h[0 .. 1] / h[2 .. ^1]
+    kind_sharded_path(resolve_repo_dir(repoDir) / "histories", history_shard_oid(pathKey))
 
 proc read_history_shard_at(dest, pathKey: string): tuple[found: bool, shard: HistoryShard] {.gcsafe.} =
     if not fileExists(dest):
@@ -59,23 +58,10 @@ proc write_history_shard*(repoDir, pathKey: string, oids: seq[string],
     let rec = HistoryShard(path: pathKey, oids: oids, modes: modes)
     write_file_atomic(history_shard_path(repoDir, pathKey), rec.toJson() & "\n")
 
-proc write_shard_atomic_direct(dest, payload: string, pid, workerId, seqNo: int) {.gcsafe.} =
-    ## Atomically replaces a mutable history shard assuming its shard directory already exists.
-    let tmp = dest & ".tmp." & $pid & "." & $workerId & "." & $seqNo
-    try:
-        writeFile(tmp, payload)
-        moveFile(tmp, dest)
-    except CatchableError:
-        if fileExists(tmp):
-            try: removeFile(tmp)
-            except CatchableError: discard
-        raise
-
 proc legacy_forrest_path*(repoDir: string): string {.gcsafe.} =
     resolve_repo_dir(repoDir) / "serialized" / "Forrest.json"
 
 proc has_any_history_source*(repoDir: string): bool {.gcsafe.} =
-    ## True when either legacy `serialized/Forrest.json` or any file under `.Forrest/histories/` exists.
     let dir = resolve_repo_dir(repoDir)
     if fileExists(legacy_forrest_path(dir)):
         return true
@@ -93,11 +79,9 @@ proc legacy_path_history(repoDir, pathKey: string): seq[string] {.gcsafe.} =
     if not fileExists(legacy_forrest_path(repoDir)):
         return @[]
     let m = return_forrest_as_table(repoDir)
-    if m.hasKey(pathKey): m[pathKey] else: @[]
+    m.getOrDefault(pathKey, @[])
 
 proc get_path_history*(repoDir, pathKey: string, tipOid: string = ""): seq[string] {.gcsafe.} =
-    ## Reads ordered OID history for `pathKey` from `.Forrest/histories/`, falling back
-    ## to legacy `serialized/Forrest.json`, then `tipOid` or `HEAD`'s Merkle tree (lazy 1-rev).
     let dir = resolve_repo_dir(repoDir)
     let sh = read_history_shard(dir, pathKey)
     if sh.found and sh.shard.oids.len > 0:
@@ -116,8 +100,6 @@ proc get_path_history*(repoDir, pathKey: string, tipOid: string = ""): seq[strin
 
 proc get_path_history_at_commit*(repoDir: string, c: COMMIT, pathKey,
         tipOid: string): seq[string] {.gcsafe.} =
-    ## Returns the OID history for `pathKey` up to `tipOid` at commit `c` so viewing an
-    ## older ref never leaks future revisions from `HEAD`.
     let dir = resolve_repo_dir(repoDir)
     var hist: seq[string] = @[]
     if c.treeOid.len == 0 and c.commitContent.hasKey(pathKey) and c.commitContent[pathKey].len > 0:
@@ -146,8 +128,16 @@ proc get_path_history_len*(repoDir, pathKey, tipOid: string): int {.gcsafe.} =
             return legacy.len
     if tipOid.len > 0: 1 else: 0
 
+proc append_mode_aligned(oids: seq[string], modes: var seq[string], normMode: string) {.inline, gcsafe.} =
+    if modes.len == oids.len - 1:
+        modes.add(normMode)
+    elif normMode == modeSymlink and modes.len < oids.len - 1:
+        while modes.len < oids.len - 1:
+            modes.add(modeRegular)
+        modes.add(normMode)
+
 proc apply_history_op_direct(dest, pathKey, newOid, newMode, prevOid, prevMode: string,
-        isDelete, forceWrite: bool, legacyOids: seq[string],
+        isDelete, forceWrite, dedupExisting: bool, legacyOids: seq[string],
         pid, workerId, seqNo: int) {.gcsafe.} =
     let sh = read_history_shard_at(dest, pathKey)
     if isDelete:
@@ -155,7 +145,7 @@ proc apply_history_op_direct(dest, pathKey, newOid, newMode, prevOid, prevMode: 
             return
         let rec = if legacyOids.len > 0: HistoryShard(path: pathKey, oids: legacyOids, modes: @[])
                   else: HistoryShard(path: pathKey, oids: @[prevOid], modes: @[normalize_mode(prevMode)])
-        write_shard_atomic_direct(dest, rec.toJson() & "\n", pid, workerId, seqNo)
+        write_file_atomic(dest, rec.toJson() & "\n", ensureParent = false, pid = pid, workerId = workerId, seqNo = seqNo)
         return
     if newOid.len == 0:
         return
@@ -163,32 +153,31 @@ proc apply_history_op_direct(dest, pathKey, newOid, newMode, prevOid, prevMode: 
     if sh.found and sh.shard.oids.len > 0:
         var oids = sh.shard.oids
         var modes = sh.shard.modes
-        if oids[^1] != newOid:
+        if oids[^1] != newOid and (not dedupExisting or newOid notin oids):
             oids.add(newOid)
-            if modes.len == oids.len - 1:
-                modes.add(normNewMode)
-            write_shard_atomic_direct(dest,
-                HistoryShard(path: pathKey, oids: oids, modes: modes).toJson() & "\n",
-                pid, workerId, seqNo)
+            append_mode_aligned(oids, modes, normNewMode)
+            write_file_atomic(dest, HistoryShard(path: pathKey, oids: oids, modes: modes).toJson() & "\n",
+                ensureParent = false, pid = pid, workerId = workerId, seqNo = seqNo)
         return
     if legacyOids.len > 0:
         var oids = legacyOids
-        if oids[^1] != newOid:
+        var modes: seq[string] = @[]
+        if oids[^1] != newOid and (not dedupExisting or newOid notin oids):
             oids.add(newOid)
-        write_shard_atomic_direct(dest,
-            HistoryShard(path: pathKey, oids: oids, modes: @[]).toJson() & "\n",
-            pid, workerId, seqNo)
+            append_mode_aligned(oids, modes, normNewMode)
+        write_file_atomic(dest, HistoryShard(path: pathKey, oids: oids, modes: modes).toJson() & "\n",
+            ensureParent = false, pid = pid, workerId = workerId, seqNo = seqNo)
         return
     if prevOid.len > 0 and prevOid != newOid:
-        write_shard_atomic_direct(dest,
+        write_file_atomic(dest,
             HistoryShard(path: pathKey, oids: @[prevOid, newOid],
                 modes: @[normalize_mode(prevMode), normNewMode]).toJson() & "\n",
-            pid, workerId, seqNo)
+            ensureParent = false, pid = pid, workerId = workerId, seqNo = seqNo)
         return
     if forceWrite:
-        write_shard_atomic_direct(dest,
+        write_file_atomic(dest,
             HistoryShard(path: pathKey, oids: @[newOid], modes: @[normNewMode]).toJson() & "\n",
-            pid, workerId, seqNo)
+            ensureParent = false, pid = pid, workerId = workerId, seqNo = seqNo)
 
 proc run_single_history_op(repoDir, pathKey, newOid, newMode, prevOid, prevMode: string,
         isDelete, forceWrite: bool) {.gcsafe.} =
@@ -196,21 +185,17 @@ proc run_single_history_op(repoDir, pathKey, newOid, newMode, prevOid, prevMode:
     let dest = history_shard_path(dir, pathKey)
     createDir(parentDir(dest))
     apply_history_op_direct(dest, pathKey, newOid, newMode, prevOid, prevMode,
-        isDelete, forceWrite, legacy_path_history(dir, pathKey),
+        isDelete, forceWrite, false, legacy_path_history(dir, pathKey),
         getCurrentProcessId(), 0, next_tmp_seq())
 
 proc append_path_history*(repoDir, pathKey, newOid: string, newMode: string = modeRegular,
         prevOid: string = "", prevMode: string = modeRegular,
         forceWrite: bool = false) {.gcsafe.} =
-    ## Lazily materializes `.Forrest/histories/<aa>/<62-hex>` when a path reaches 2+
-    ## revisions, already has a shard/legacy entry, or `forceWrite` is true.
     if newOid.len > 0:
         run_single_history_op(repoDir, pathKey, newOid, newMode, prevOid, prevMode, false, forceWrite)
 
 proc preserve_deleted_history*(repoDir, pathKey, prevOid: string,
         prevMode: string = modeRegular) {.gcsafe.} =
-    ## Materializes a shard for a deleted path so `show_oid_history` / `roll_back_file`
-    ## retain its prior OID after it leaves `HEAD`'s Merkle tree.
     if prevOid.len > 0:
         run_single_history_op(repoDir, pathKey, "", "", prevOid, prevMode, true, false)
 
@@ -225,37 +210,25 @@ proc init_history_write_batch*(repoDir: string): HistoryWriteBatch =
 
 proc queue_history_append*(batch: var HistoryWriteBatch, pathKey, newOid: string,
         newMode: string = modeRegular, prevOid: string = "", prevMode: string = modeRegular,
-        forceWrite: bool = false) =
+        forceWrite: bool = false, dedupExisting: bool = false) =
     if newOid.len > 0:
         batch.ops.add(HistoryWriteOp(
             pathKey: pathKey, newOid: newOid, newMode: normalize_mode(newMode),
             prevOid: prevOid, prevMode: normalize_mode(prevMode),
-            isDelete: false, forceWrite: forceWrite))
+            isDelete: false, forceWrite: forceWrite, dedupExisting: dedupExisting))
 
 proc queue_history_preserve_deleted*(batch: var HistoryWriteBatch, pathKey, prevOid: string,
         prevMode: string = modeRegular) =
     if prevOid.len > 0:
         batch.ops.add(HistoryWriteOp(
             pathKey: pathKey, prevOid: prevOid, prevMode: normalize_mode(prevMode),
-            isDelete: true, forceWrite: false))
-
-proc ensure_history_shard(batch: var HistoryWriteBatch, shardOid: string) =
-    let sb = oid_shard_byte(shardOid)
-    if sb >= 0:
-        let b = uint8(sb)
-        if b notin batch.ensuredShards:
-            createDir(batch.historiesDir / shardOid[0 .. 1])
-            batch.ensuredShards.incl(b)
-    else:
-        createDir(batch.historiesDir)
+            isDelete: true, forceWrite: false, dedupExisting: false))
 
 when compileOption("threads"):
     type
-        # Pure POD slot (no Nim string/seq/ref) so worker-allocated strings stay
-        # strictly on each worker's thread-local allocator under --mm:orc.
         HistoryWorkerSlot = object
             pathKey, shardOid, newOid, newMode, prevOid, prevMode: cstring
-            isDelete, forceWrite: bool
+            isDelete, forceWrite, dedupExisting: bool
             errLen: uint16
             errBuf: array[HistoryWorkerErrMax, char]
 
@@ -291,11 +264,10 @@ when compileOption("threads"):
                 inc localSeq
                 let slot = addr arg.slots[pos]
                 try:
-                    let h = $slot.shardOid
-                    let dest = histDir / h[0 .. 1] / h[2 .. ^1]
+                    let dest = kind_sharded_path(histDir, $slot.shardOid)
                     apply_history_op_direct(dest, $slot.pathKey, $slot.newOid, $slot.newMode,
                         $slot.prevOid, $slot.prevMode, slot.isDelete, slot.forceWrite,
-                        @[], arg.pid, arg.workerId, localSeq)
+                        slot.dedupExisting, @[], arg.pid, arg.workerId, localSeq)
                 except CatchableError as e:
                     slot.errLen = copy_err_fixed(slot.errBuf, e.msg)
 
@@ -322,7 +294,7 @@ proc flush_history_batch*(batch: var HistoryWriteBatch, maxWorkers: int = 0) =
     for i in 0 ..< batch.ops.len:
         let h = history_shard_oid(batch.ops[i].pathKey)
         batch.ops[i].shardOid = h
-        ensure_history_shard(batch, h)
+        ensure_shard_dir(batch.historiesDir, h, batch.ensuredShards)
 
     let useParallel = (not batch.legacyExists) and
         batch.ops.len >= HistoryParallelMinOps and
@@ -337,7 +309,8 @@ proc flush_history_batch*(batch: var HistoryWriteBatch, maxWorkers: int = 0) =
                     pathKey: batch.ops[i].pathKey.cstring, shardOid: batch.ops[i].shardOid.cstring,
                     newOid: batch.ops[i].newOid.cstring, newMode: batch.ops[i].newMode.cstring,
                     prevOid: batch.ops[i].prevOid.cstring, prevMode: batch.ops[i].prevMode.cstring,
-                    isDelete: batch.ops[i].isDelete, forceWrite: batch.ops[i].forceWrite)
+                    isDelete: batch.ops[i].isDelete, forceWrite: batch.ops[i].forceWrite,
+                    dedupExisting: batch.ops[i].dedupExisting)
             var nextIdx: Atomic[int]
             nextIdx.store(0)
             let chunkSize = clamp(batch.ops.len div (workers * 4), 1, 32)
@@ -359,17 +332,15 @@ proc flush_history_batch*(batch: var HistoryWriteBatch, maxWorkers: int = 0) =
             return
 
     for op in batch.ops:
-        let dest = batch.historiesDir / op.shardOid[0 .. 1] / op.shardOid[2 .. ^1]
-        let legacyOids = if batch.legacyExists and batch.legacyMap.hasKey(op.pathKey):
-            batch.legacyMap[op.pathKey] else: @[]
+        let dest = kind_sharded_path(batch.historiesDir, op.shardOid)
+        let legacyOids = if batch.legacyExists: batch.legacyMap.getOrDefault(op.pathKey, @[]) else: @[]
         apply_history_op_direct(dest, op.pathKey, op.newOid, op.newMode,
-            op.prevOid, op.prevMode, op.isDelete, op.forceWrite,
+            op.prevOid, op.prevMode, op.isDelete, op.forceWrite, op.dedupExisting,
             legacyOids, batch.pid, 0, next_tmp_seq())
     batch.ops.setLen(0)
 
 proc copy_path_history*(repoDir, srcKey, dstKey, newOid: string,
         newMode: string = modeRegular, srcTipOid: string = "") {.gcsafe.} =
-    ## Copies `srcKey`'s OID history chain to `dstKey` (used by `Forrest mv`).
     let dir = resolve_repo_dir(repoDir)
     var chain = get_path_history(dir, srcKey, srcTipOid)
     if newOid.len > 0 and (chain.len == 0 or chain[^1] != newOid):
@@ -379,7 +350,6 @@ proc copy_path_history*(repoDir, srcKey, dstKey, newOid: string,
 
 proc merge_v1_histories_to_shards*(repoDir: string,
         snapshot: Table[string, seq[string]]) {.gcsafe.} =
-    ## Persists multi-revision v1 `commitContent` histories into sharded history files.
     let dir = resolve_repo_dir(repoDir)
     for path, hist in snapshot.pairs:
         if hist.len == 0:
@@ -387,10 +357,12 @@ proc merge_v1_histories_to_shards*(repoDir: string,
         let sh = read_history_shard(dir, path)
         if sh.found and sh.shard.oids.len > 0:
             var cur = sh.shard.oids
+            var seen = toHashSet(cur)
             var changed = false
             for oid in hist:
-                if oid.len > 0 and oid notin cur:
+                if oid.len > 0 and oid notin seen:
                     cur.add(oid)
+                    seen.incl(oid)
                     changed = true
             if changed:
                 write_history_shard(dir, path, cur)
@@ -399,8 +371,6 @@ proc merge_v1_histories_to_shards*(repoDir: string,
 
 proc update_deleted_incremental*(repoDir: string, addedPaths,
         deletedPaths: openArray[string]) {.gcsafe.} =
-    ## Incrementally updates `serialized/deleted.json` for changed paths without
-    ## scanning the entire tracked tree.
     if addedPaths.len == 0 and deletedPaths.len == 0:
         return
     let dir = resolve_repo_dir(repoDir)
@@ -420,8 +390,6 @@ proc update_deleted_incremental*(repoDir: string, addedPaths,
     serialize_and_write_deleted(ordered, dir)
 
 proc resolve_history_key*(repoDir, rawInput: string): string {.gcsafe.} =
-    ## Normalizes a user path for `show_oid_history` / `roll_back_file`, checking
-    ## worktree-relative normalization first and falling back to legacy `Forrest.json`.
     let dir = resolve_repo_dir(repoDir)
     let root = worktree_root(dir)
     let classed = classify_repo_path(rawInput, root)

@@ -2,25 +2,10 @@ import std/[os, strutils, tables, times, typetraits, unittest]
 
 import jsony
 
-import helpers
+import scale_helpers
 import ../TYPEDEFS/[commitObj, indexObj]
 import ../cli/data
 import ../lib/[filehasher, headcache, indexcodec, repopath, serializeinteractions, statcache]
-
-proc go(dir: string, cmd: varargs[string]): RunResult =
-  run(cliBin(), dir, cmd)
-
-proc canCreateSymlinks(): bool =
-  when defined(posix):
-    true
-  else:
-    let probe = makeSandbox()
-    defer: remove_dir_safe(probe)
-    try:
-      create_symlink_entry("target", probe / "lnk")
-      symlinkExists(probe / "lnk") and read_symlink_target(probe / "lnk") == "target"
-    except CatchableError:
-      false
 
 proc assertHeadTreeParity(repo, treeOid: string) =
   check fileExists(headtree_path(repo))

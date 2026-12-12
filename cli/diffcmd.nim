@@ -49,11 +49,12 @@ proc side_from_oid(repo, oid: string, present: bool, mode: string = modeRegular)
     except CatchableError:
         result.missing = true
 
-proc side_from_worktree(repo, path: string): FileSide =
-    let root = worktree_root(repo)
-    if not worktree_entry_exists(root, path):
+proc side_from_worktree_root(root, path: string, checkExists: bool = true): FileSide =
+    if checkExists and not worktree_entry_exists(root, path):
         return absent_side()
     let native = worktree_file(root, path)
+    if native.len == 0:
+        return absent_side()
     try:
         let entry = read_worktree_entry_bytes(native)
         result.data = entry.data
@@ -79,7 +80,7 @@ proc finish(parts: seq[string], rows: seq[StatRow]): tuple[body, stat: string] =
     (parts.join(""), render_stat(rows))
 
 proc render_tree_diffs(repo: string, diffs: seq[TreeDiffEntry]): seq[CommitFileDiff] =
-    result = @[]
+    result = newSeqOfCap[CommitFileDiff](diffs.len)
     for d in diffs:
         let compared = emit_pair(d.path,
             side_from_oid(repo, d.oldOid, d.oldPresent, d.oldMode),
@@ -90,27 +91,20 @@ proc render_tree_diffs(repo: string, diffs: seq[TreeDiffEntry]): seq[CommitFileD
                 elif not d.newPresent: "deleted"
                 else: "modified"
             result.add(CommitFileDiff(
-                path: d.path,
-                status: st,
-                oldOid: d.oldOid,
-                newOid: d.newOid,
-                oldMode: d.oldMode,
-                newMode: d.newMode,
-                additions: compared.row.additions,
-                deletions: compared.row.deletions,
-                binary: compared.row.binary,
-                patch: compared.body))
+                path: d.path, status: st,
+                oldOid: d.oldOid, newOid: d.newOid,
+                oldMode: d.oldMode, newMode: d.newMode,
+                additions: compared.row.additions, deletions: compared.row.deletions,
+                binary: compared.row.binary, patch: compared.body))
 
 proc diff_commit_pair_files*(repo: string, oldCommit, newCommit: COMMIT,
         keys: seq[string] = @[]): seq[CommitFileDiff] =
-    ## Per-file diffs between two commits using O(1) subtree-skipping Merkle diff.
     render_tree_diffs(repo, diff_commits(repo, oldCommit, newCommit, keys))
 
 proc diff_snapshot_files*(repo: string, oldSnap, newSnap: Table[string, seq[string]],
         keys: seq[string] = @[],
         oldModes: Table[string, string] = initTable[string, string](),
         newModes: Table[string, string] = initTable[string, string]()): seq[CommitFileDiff] =
-    ## Per-file diffs between two v1 snapshots (pure read, zero worktree access).
     let oldTips = snapshot_tips(oldSnap)
     let newTips = snapshot_tips(newSnap)
     for path in sorted_union(oldTips, newTips):
@@ -133,20 +127,14 @@ proc diff_snapshot_files*(repo: string, oldSnap, newSnap: Table[string, seq[stri
                 elif not newPresent: "deleted"
                 else: "modified"
             result.add(CommitFileDiff(
-                path: path,
-                status: st,
-                oldOid: oldOid,
-                newOid: newOid,
-                oldMode: oldMode,
-                newMode: newMode,
-                additions: compared.row.additions,
-                deletions: compared.row.deletions,
-                binary: compared.row.binary,
-                patch: compared.body))
+                path: path, status: st,
+                oldOid: oldOid, newOid: newOid,
+                oldMode: oldMode, newMode: newMode,
+                additions: compared.row.additions, deletions: compared.row.deletions,
+                binary: compared.row.binary, patch: compared.body))
 
 proc diff_commit_files*(repo: string, commit: COMMIT,
         keys: seq[string] = @[]): tuple[files: seq[CommitFileDiff], error: string] =
-    ## Per-file diffs of `commit` against its first parent (pure read, zero worktree access).
     var parentCommit = COMMIT()
     if commit.parents.len > 0 and commit.parents[0].len > 0:
         let parent = load_commit(commit.parents[0], repo)
@@ -164,7 +152,6 @@ proc files_to_rendered(files: seq[CommitFileDiff]): tuple[body, stat: string] =
     finish(parts, rows)
 
 proc render_commit*(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
-    ## Unified diff and diffstat of `commit` against its first parent.
     let diffed = diff_commit_files(repo, commit, keys)
     if diffed.error.len > 0:
         return (diffed.error & "\n", "")
@@ -273,16 +260,16 @@ proc render_worktree_against(repo: string, tips, modes: Table[string, string],
                     if hit.hit:
                         if oldPresent and hit.oid == oldOid and hit.mode == oldMode:
                             continue
-                        work = side_from_worktree(repo, path)
+                        work = side_from_worktree_root(root, path, checkExists = false)
                     else:
-                        work = side_from_worktree(repo, path)
+                        work = side_from_worktree_root(root, path, checkExists = false)
                         if work.present and not work.missing:
                             let workOid = hash_contents_for_OID(work.data)
                             record_stat_from(cache, path, st, workOid, work.mode)
                             if oldPresent and work.mode == oldMode and workOid == oldOid:
                                 continue
                 else:
-                    work = side_from_worktree(repo, path)
+                    work = side_from_worktree_root(root, path, checkExists = false)
                     if work.present and not work.missing:
                         let workOid = hash_contents_for_OID(work.data)
                         if oldPresent and work.mode == oldMode and workOid == oldOid:
@@ -300,6 +287,7 @@ type
         fromIndex: bool
         oldPresent: bool
         srcIdx: int32
+        scIdx: int32
 
 proc render_worktree_stream(repo: string, ht: HeadTree, sortedIdx: seq[SortedIndexEntry],
         overlayIndex: bool): tuple[body, stat: string] =
@@ -320,6 +308,7 @@ proc render_worktree_stream(repo: string, ht: HeadTree, sortedIdx: seq[SortedInd
         while si < cache.entries.len and cmp(cache.entries[si].path, p) < 0:
             inc si
         let hasSt = si < cache.entries.len and cache.entries[si].path == p
+        let curScIdx = if hasSt: int32(si) else: -1'i32
         var dirIdx = -1'i32
         var initOut = scanNeedHash
         if needs_fallback_key(p):
@@ -327,7 +316,7 @@ proc render_worktree_stream(repo: string, ht: HeadTree, sortedIdx: seq[SortedInd
                 initOut = scanBlocked
         else:
             dirIdx = intern_parent(ancestry, p)
-        refs.add(StreamRef(fromIndex: fromIdx, oldPresent: oldPres, srcIdx: int32(idxVal)))
+        refs.add(StreamRef(fromIndex: fromIdx, oldPresent: oldPres, srcIdx: int32(idxVal), scIdx: curScIdx))
         slots.add(TrackedScanSlot(
             pathPtr: p.cstring, pathLen: int32(p.len), dirIdx: dirIdx,
             hasTargetRaw: hasRaw, targetModeByte: tMode, targetOidRaw: tRaw,
@@ -400,19 +389,13 @@ proc render_worktree_stream(repo: string, ht: HeadTree, sortedIdx: seq[SortedInd
                     entry_oid_hex(slots[i].scEntry) == oldOid and
                     entry_mode(slots[i].scEntry) == oldMode:
                 continue
-            work = side_from_worktree(repo, path)
+            work = side_from_worktree_root(root, path, checkExists = false)
         elif outcome == scanNeedHash:
-            work = side_from_worktree(repo, path)
+            work = side_from_worktree_root(root, path, checkExists = false)
             if work.present and not work.missing:
                 let workOid = hash_contents_for_OID(work.data)
-                var workRaw: array[32, uint8]
-                if hex_to_raw32(workOid, workRaw):
-                    let nextE = make_statcache_entry_raw(workRaw, mode_to_byte(work.mode), slots[i].st)
-                    if slots[i].hasStat and slots[i].scEntry == nextE:
-                        if is_racy_ts(cache.writtenSec, cache.writtenNsec, slots[i].st):
-                            forceSave = true
-                    else:
-                        statDeltas.add(StatCacheDelta(path: path, present: true, entry: nextE))
+                record_stat_delta(statDeltas, forceSave, cache, int(r.scIdx),
+                    path, slots[i].st, workOid, work.mode)
                 if r.oldPresent and work.mode == oldMode and workOid == oldOid:
                     continue
         let compared = emit_pair(path, side_from_oid(repo, oldOid, r.oldPresent, oldMode), work)

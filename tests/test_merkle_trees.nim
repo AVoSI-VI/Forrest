@@ -1,111 +1,13 @@
-import std/[httpclient, json, net, os, osproc, strtabs, strutils, tables, unittest]
+import std/[httpclient, json, os, osproc, strutils, tables, unittest]
 
 import jsony
 
-import helpers
+import scale_helpers
 import ../cli/data
 import ../lib/[filehasher, repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/commitObj
 
-buildBinaries()
-
-let globalDir = makeSandbox()
-putEnv("FORREST_GLOBAL_CONFIG", globalDir / "global.json")
-writeFile(globalDir / "global.json", "{}\n")
-
-proc go(dir: string, cmd: varargs[string]): RunResult =
-  run(cliBin(), dir, cmd)
-
-proc runCliEnv(dir: string, envExtra: openArray[(string, string)],
-    cmd: varargs[string]): RunResult =
-  var argv: seq[string] = @[]
-  for part in cmd:
-    argv.add(part)
-  var env = newStringTable()
-  for k, v in envPairs():
-    env[k] = v
-  env.del("FORREST_TOKEN")
-  for (k, v) in envExtra:
-    env[k] = v
-  var p = startProcess(cliBin(), workingDir = dir, args = argv, env = env,
-    options = {poStdErrToStdOut})
-  result.output = readToEof(p.outputStream)
-  result.exitCode = p.waitForExit()
-  p.close()
-
-proc countFilesUnder(dir: string): int =
-  if not dirExists(dir):
-    return 0
-  for kind, path in walkDir(dir):
-    if kind == pcDir:
-      result += countFilesUnder(path)
-    elif kind == pcFile:
-      inc result
-
-proc pickFreePort(): int =
-  let sock = newSocket()
-  sock.bindAddr(Port(0), "127.0.0.1")
-  let (_, p) = sock.getLocalAddr()
-  sock.close()
-  int(p)
-
-proc httpReq(baseUrl, meth, path: string, body: string = "",
-    cookie: string = "", csrf: string = "", bearer: string = ""): Response =
-  let client = newHttpClient(timeout = 15_000)
-  defer: client.close()
-  var hdrs = newHttpHeaders()
-  if body.len > 0:
-    hdrs["Content-Type"] = "application/json"
-  if cookie.len > 0:
-    hdrs["Cookie"] = cookie
-  if csrf.len > 0:
-    hdrs["X-CSRF-Token"] = csrf
-  if bearer.len > 0:
-    hdrs["Authorization"] = "Bearer " & bearer
-  let hm = case meth
-    of "POST": HttpPost
-    of "PATCH": HttpPatch
-    of "DELETE": HttpDelete
-    else: HttpGet
-  client.request(baseUrl & path, httpMethod = hm, body = body, headers = hdrs)
-
-proc extractCookie(resp: Response): string =
-  if not resp.headers.hasKey("set-cookie"):
-    return ""
-  for raw in seq[string](resp.headers["set-cookie"]):
-    for part in raw.split(';'):
-      let t = part.strip()
-      if t.startsWith("forrest_session="):
-        return t
-  ""
-
-proc startWebServer(dataDir: string): tuple[procHandle: Process, baseUrl: string] =
-  let port = pickFreePort()
-  var env = newStringTable()
-  for k, v in envPairs():
-    env[k] = v
-  env["FORREST_LISTEN_ADDR"] = "127.0.0.1"
-  env["FORREST_LISTEN_PORT"] = $port
-  env["FORREST_DATA_DIR"] = dataDir
-  env["FORREST_STORE"] = "sqlite"
-  env["FORREST_SECRET_KEY"] = "0123456789abcdef0123456789abcdef0123456789"
-  env["FORREST_RATE_LIMIT_RPM"] = "0"
-  env["FORREST_WEB_DIR"] = repoRoot() / "web"
-  let p = startProcess(webBin(), workingDir = repoRoot(), args = @["serve"],
-    env = env, options = {poStdErrToStdOut})
-  let baseUrl = "http://127.0.0.1:" & $port
-  var ready = false
-  for _ in 0 ..< 60:
-    try:
-      let r = httpReq(baseUrl, "GET", "/healthz")
-      if r.code == Http200:
-        ready = true
-        break
-    except CatchableError:
-      discard
-    sleep(100)
-  doAssert ready, "Forrest-web failed to start"
-  (p, baseUrl)
+ensureBinariesBuilt(needWeb = true)
 
 suite "Phase 16 Merkle trees & sharded histories":
   test "O(depth) 1-file commit touches only ancestor tree shards and 1 history shard":

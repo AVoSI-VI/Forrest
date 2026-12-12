@@ -1,7 +1,7 @@
-import std/[algorithm, os, sets, strutils, tables]
+import std/[algorithm, os, sets, tables]
 
-import data, stage_parallel
-import ../lib/[clearing, filehasher, headcache, historystore, repopath, serializeinteractions, statcache, treestore]
+import data, stage_parallel, worktree_scan
+import ../lib/[binio, clearing, filehasher, headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc require_repo(): string =
@@ -23,61 +23,113 @@ proc head_entry_mode(repo, key: string): string =
         return normalize_mode(sh.shard.modes[^1])
     modeRegular
 
+proc is_fast_canonical_key(raw: string): bool {.inline.} =
+    if raw.len < 3 or raw[0] != '.' or raw[1] != '/' or raw[^1] == '/':
+        return false
+    var segStart = 2
+    for i in 2 .. raw.len:
+        if i < raw.len and raw[i] notin {'/', '\\', '\0'}:
+            continue
+        if i < raw.len and raw[i] in {'\\', '\0'}:
+            return false
+        let segLen = i - segStart
+        if segLen == 0:
+            return false
+        if segLen == 1 and raw[segStart] == '.':
+            return false
+        if segLen == 2 and raw[segStart] == '.' and raw[segStart + 1] == '.':
+            return false
+        if segLen in {4, 8} and raw[segStart] == '.' and is_reserved_vcs_segment(raw[segStart ..< i]):
+            return false
+        segStart = i + 1
+    true
+
 proc validate_tree_materialization*(root: string, keys: seq[string],
         modes: Table[string, string],
         removingKeys: HashSet[string] = initHashSet[string]()): string =
     ## Rejects invalid paths, conflicting file/symlink ancestors within `keys`,
     ## and pre-existing intermediate symlinks on disk not scheduled for removal.
-    var keySet = initHashSet[string]()
-    var normKeys: seq[string] = @[]
+    ## Memoizes checked ancestor directories and consecutive sibling parent slices
+    ## so 524k-file materialization probes each directory at most once.
+    if keys.len == 0:
+        return ""
+    var keySet = initHashSet[string](max(16, keys.len))
+    var normKeys = newSeqOfCap[string](keys.len)
     for raw in keys:
-        let classed = normalize_bare_repo_path(raw)
-        if classed.kind != pathOk or classed.key == ".":
-            return "path is invalid: " & raw
-        keySet.incl(classed.key)
-        normKeys.add(classed.key)
+        if is_fast_canonical_key(raw):
+            keySet.incl(raw)
+            normKeys.add(raw)
+        else:
+            let classed = normalize_bare_repo_path(raw)
+            if classed.kind != pathOk or classed.key == ".":
+                return "path is invalid: " & raw
+            keySet.incl(classed.key)
+            normKeys.add(classed.key)
+    var checkedDirs = initTable[string, bool]()
+    var lastOkParent = ""
+    let rootCstr = if root.len > 0: root.cstring else: nil
     for key in normKeys:
-        let rel = if key.startsWith("./"): key[2 .. ^1] else: key
-        let parts = rel.split('/')
-        if parts.len <= 1:
+        var lastSlash = -1
+        for i in countdown(key.high, 2):
+            if key[i] == '/':
+                lastSlash = i
+                break
+        if lastSlash <= 2:
             continue
-        var prefix = ""
-        for i in 0 ..< parts.len - 1:
-            prefix = if prefix.len == 0: parts[i] else: prefix & "/" & parts[i]
-            let ancKey = "./" & prefix
+        if lastSlash == lastOkParent.len and
+                equalMem(unsafeAddr key[0], unsafeAddr lastOkParent[0], lastSlash):
+            continue
+        var i = 2
+        while i < lastSlash:
+            var j = i
+            while j < key.len and key[j] != '/':
+                inc j
+            let ancKey = key[0 ..< j]
             if ancKey in keySet:
                 if is_symlink_mode(mode_of(modes, ancKey)):
                     return "refusing to write through symlink ancestor: " & key
                 return "path conflicts with file ancestor: " & key
             if ancKey notin removingKeys:
-                let ancNative = worktree_file(root, ancKey)
-                if ancNative.len > 0 and symlinkExists(ancNative):
+                var isLink = false
+                checkedDirs.withValue(ancKey, bp):
+                    isLink = bp[]
+                do:
+                    let st = lstat_join_root(rootCstr, root.len, ancKey.cstring, ancKey.len)
+                    isLink = st.ok and st.isSymlink
+                    checkedDirs[ancKey] = isLink
+                if isLink:
                     return "refusing to write through symlink ancestor: " & key
+            i = j + 1
+        lastOkParent = key[0 ..< lastSlash]
     ""
 
 proc write_worktree_entry*(repoDir, key, contents: string,
         mode: string = modeRegular): string =
     ## Materializes a regular file (100644) or symlink (120000) into the worktree,
     ## enforcing non-symlink ancestor confinement and Windows unprivileged fallback.
-    let classed = normalize_bare_repo_path(key)
-    if classed.kind != pathOk or classed.key == ".":
-        return "path is invalid: " & key
+    let normKey = if is_fast_canonical_key(key): key
+                  else:
+                      let classed = normalize_bare_repo_path(key)
+                      if classed.kind != pathOk or classed.key == ".":
+                          return "path is invalid: " & key
+                      classed.key
     let root = worktree_root(repoDir)
-    let rel = classed.key[2 .. ^1]
-    let parts = rel.split('/')
     var cur = root
-    for i in 0 ..< parts.len - 1:
-        cur = cur / parts[i]
-        if symlinkExists(cur):
-            return "refusing to write through symlink ancestor: " & key
-        if fileExists(cur):
-            return "path component is not a directory: " & key
-        if not dirExists(cur):
-            try:
-                createDir(cur)
-            except CatchableError as e:
-                return "cannot create directory for " & key & ": " & e.msg
-    let native = cur / parts[^1]
+    var segStart = 2
+    for idx in 2 .. normKey.high:
+        if normKey[idx] == '/':
+            cur = cur / normKey[segStart ..< idx]
+            if symlinkExists(cur):
+                return "refusing to write through symlink ancestor: " & key
+            if fileExists(cur):
+                return "path component is not a directory: " & key
+            if not dirExists(cur):
+                try:
+                    createDir(cur)
+                except CatchableError as e:
+                    return "cannot create directory for " & key & ": " & e.msg
+            segStart = idx + 1
+    let native = cur / normKey[segStart .. ^1]
     let normMode = normalize_mode(mode)
     if symlinkExists(native):
         try:
@@ -88,8 +140,7 @@ proc write_worktree_entry*(repoDir, key, contents: string,
         var hasEntry = false
         try:
             for k, p in walkDir(native):
-                discard k
-                discard p
+                discard k; discard p
                 hasEntry = true
                 break
         except CatchableError:
@@ -140,7 +191,7 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
     if classed.kind != pathOk:
         echo "path is outside the repository: " & directory
         return
-    let start = fs(repo, classed.key)
+    let start = worktree_file(root, classed.key)
     var objectMap = return_forrest_as_table(repo)
     result.changes = initTable[string, seq[string]]()
     result.objectMap = objectMap
@@ -160,9 +211,7 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
                 if not (index.hasKey(leaf.path) and index[leaf.path].action == actionDelete):
                     trackedKeys.incl(leaf.path)
     for key in objectMap.keys():
-        if key in deleted:
-            continue
-        if index.hasKey(key) and index[key].action == actionDelete:
+        if key in deleted or (index.hasKey(key) and index[key].action == actionDelete):
             continue
         trackedKeys.incl(key)
     for key, entry in index.pairs:
@@ -225,8 +274,7 @@ proc empty_current_directory*(repoDir: string = "") =
         var stillHasEntries = false
         try:
             for kind, path in walkDir(d.native):
-                discard kind
-                discard path
+                discard kind; discard path
                 stillHasEntries = true
                 break
         except CatchableError:
@@ -259,14 +307,19 @@ proc read_tree*(repoDir: string = "") =
             echo checkErr
             quit(QuitFailure)
         empty_current_directory(repo)
-        var cache = init_statcache()
+        var sortedEntries = newSeqOfCap[SortedStatEntry](leaves.len)
         for leaf in leaves:
             let err = write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
             if err.len > 0:
                 echo err
                 quit(QuitFailure)
-            record_stat(cache, leaf.path, fs(repo, leaf.path), leaf.oid, leaf.mode)
-        save_statcache(repo, cache)
+            let st = lstat_entry(worktree_file(root, leaf.path))
+            let sce = make_statcache_entry(leaf.oid, leaf.mode, st)
+            if st.ok and not st.isDir and sce.hasOid:
+                sortedEntries.add(SortedStatEntry(path: leaf.path, entry: sce))
+        sortedEntries.sort(proc(a, b: SortedStatEntry): int = cmp(a.path, b.path))
+        var sc = SortedStatCache(entries: sortedEntries)
+        discard save_sorted_statcache(repo, sc)
         return
 
     let objectMap = return_forrest_as_table(repo)
@@ -284,15 +337,19 @@ proc read_tree*(repoDir: string = "") =
         echo checkErr
         quit(QuitFailure)
     empty_current_directory(repo)
-    var cache = init_statcache()
+    var sortedEntries = newSeqOfCap[SortedStatEntry](keys.len)
     for key in keys:
         let oid = objectMap[key][^1]
         let err = write_worktree_entry(repo, key, data.get_object(oid, repo), modeRegular)
         if err.len > 0:
             echo err
             quit(QuitFailure)
-        record_stat(cache, key, fs(repo, key), oid, modeRegular)
-    save_statcache(repo, cache)
+        let st = lstat_entry(worktree_file(root, key))
+        let sce = make_statcache_entry(oid, modeRegular, st)
+        if st.ok and not st.isDir and sce.hasOid:
+            sortedEntries.add(SortedStatEntry(path: key, entry: sce))
+    var sc = SortedStatCache(entries: sortedEntries)
+    discard save_sorted_statcache(repo, sc)
 
 proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "",
         explicitMode: string = "") =
@@ -321,9 +378,12 @@ proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "",
     if err.len > 0:
         echo err
         quit(QuitFailure)
-    var cache = load_statcache(repo)
-    record_stat(cache, key, fs(repo, key), oid, mode)
-    save_statcache(repo, cache)
+    let cache = load_statcache_sorted(repo)
+    var deltas: seq[StatCacheDelta] = @[]
+    var forceSave = false
+    record_stat_delta(deltas, forceSave, cache, find_statcache_entry(cache, key),
+        key, lstat_entry(fs(repo, key)), oid, mode)
+    apply_statcache_deltas_and_save(repo, cache, deltas, forceWrite = forceSave)
 
 proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
@@ -339,9 +399,12 @@ proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
         if err.len > 0:
             echo err
             quit(QuitFailure)
-        var cache = load_statcache(repo)
-        record_stat(cache, key, fs(repo, key), targetOid, mode)
-        save_statcache(repo, cache)
+        let cache = load_statcache_sorted(repo)
+        var deltas: seq[StatCacheDelta] = @[]
+        var forceSave = false
+        record_stat_delta(deltas, forceSave, cache, find_statcache_entry(cache, key),
+            key, lstat_entry(fs(repo, key)), targetOid, mode)
+        apply_statcache_deltas_and_save(repo, cache, deltas, forceWrite = forceSave)
 
 proc show_oid_history*(fileAndPath: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)

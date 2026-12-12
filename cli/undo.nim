@@ -8,9 +8,6 @@ proc fail(message: string) =
     echo message
     quit(QuitFailure)
 
-proc fs(repo, key: string): string =
-    worktree_file(worktree_root(repo), key)
-
 proc head_tips_and_modes(repo: string, filters: seq[string] = @[]): tuple[
         tips, modes: Table[string, string]] =
     result.tips = initTable[string, string]()
@@ -111,7 +108,9 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
         targets.add(p)
     targets.sort()
 
-    var cache = if doWorktree: load_statcache(repo) else: init_statcache()
+    let cache = if doWorktree: load_statcache_sorted(repo) else: init_sorted_statcache()
+    var statDeltas: seq[StatCacheDelta] = @[]
+    var forceSave = false
     for p in targets:
         if doStaged:
             let hasSrc = srcTips.hasKey(p)
@@ -129,25 +128,27 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
                 elif index.hasKey(p):
                     index.del(p)
         if doWorktree:
+            let native = worktree_file(root, p)
             if workSrcTips.hasKey(p):
                 let mode = mode_of(workSrcModes, p)
-                let err = base.write_worktree_entry(repo, p, data.get_object(workSrcTips[p], repo), mode)
+                let oid = workSrcTips[p]
+                let err = base.write_worktree_entry(repo, p, data.get_object(oid, repo), mode)
                 if err.len > 0:
                     fail(err)
-                record_stat(cache, p, fs(repo, p), workSrcTips[p], mode)
+                record_stat_delta(statDeltas, forceSave, cache, find_statcache_entry(cache, p),
+                    p, lstat_entry(native), oid, mode)
             elif source.len == 0 and (not doStaged) and index.hasKey(p) and index[p].action == actionDelete:
                 fail("path is staged for deletion (use --staged or --source): " & p)
             elif source.len > 0 or doStaged:
-                let native = fs(repo, p)
                 if native.len > 0 and entry_exists(native):
                     remove_worktree_entry(native)
                     remove_empty_parents(root, native)
-                remove_stat(cache, p)
+                remove_stat_delta(statDeltas, cache, p)
 
     if doStaged:
         serialize_and_write_index(index, repo)
-    if doWorktree and cache.dirty:
-        save_statcache(repo, cache)
+    if doWorktree:
+        apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
 
 proc update_deleted_from_diffs(repo: string, diffs: openArray[TreeDiffEntry]) =
     var added: seq[string] = @[]
@@ -158,6 +159,16 @@ proc update_deleted_from_diffs(repo: string, diffs: openArray[TreeDiffEntry]) =
         elif not d.oldPresent:
             added.add(d.path)
     update_deleted_incremental(repo, added, deleted)
+
+proc lookup_in_target(repo: string, commit: COMMIT, targetHt: HeadTree,
+        hasTargetHt: bool, path: string): tuple[found: bool, oid, mode: string] {.inline.} =
+    if hasTargetHt:
+        let idx = find_headtree_entry(targetHt, path)
+        if idx < 0:
+            return (false, "", "")
+        let e = targetHt.entries[idx]
+        return (true, headtree_entry_oid(e), headtree_entry_mode(e))
+    lookup_commit_entry(repo, commit, path)
 
 proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard: bool = false) =
     ## Moves HEAD (and the current branch) to a target ref/OID with --soft, --mixed, or --hard.
@@ -183,6 +194,11 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
 
     if soft:
         let diffs = diff_commits(repo, oldCommit, loaded.commit)
+        let hasTargetHt = loaded.commit.treeOid.len > 0 and not is_bare_repo(repo)
+        let targetHt = if hasTargetHt:
+            refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
+                oldWasEmpty = (oldOid.len == 0))
+            else: HeadTree()
         var newIndex = initTable[string, IndexEntry]()
         for d in diffs:
             if d.oldPresent:
@@ -190,7 +206,7 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
             else:
                 newIndex[d.path] = IndexEntry(action: actionDelete, oid: "", mode: "")
         for p, entry in oldIndex.pairs:
-            let tgt = lookup_commit_entry(repo, loaded.commit, p)
+            let tgt = lookup_in_target(repo, loaded.commit, targetHt, hasTargetHt, p)
             if entry.action == actionDelete:
                 if tgt.found:
                     newIndex[p] = IndexEntry(action: actionDelete, oid: "", mode: "")
@@ -206,17 +222,26 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
         update_head_oid(loaded.oid, repo)
         serialize_and_write_index(newIndex, repo)
         update_deleted_from_diffs(repo, diffs)
-        refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
-            oldWasEmpty = (oldOid.len == 0))
         clear_merge_state(repo)
     elif hard:
         let root = worktree_root(repo)
-        for p, entry in oldIndex.pairs:
-            if entry.action == actionAdd and not lookup_commit_entry(repo, loaded.commit, p).found:
-                let native = fs(repo, p)
-                if native.len > 0 and entry_exists(native):
-                    remove_worktree_entry(native)
-                    remove_empty_parents(root, native)
+        if oldIndex.len > 0:
+            let hasTargetHt = loaded.commit.treeOid.len > 0
+            var targetHt: HeadTree
+            if hasTargetHt:
+                if oldCommit.treeOid.len > 0:
+                    let diffs = diff_commits(repo, oldCommit, loaded.commit)
+                    targetHt = refresh_headtree_from_diffs(repo, oldCommit.treeOid,
+                        loaded.commit.treeOid, diffs, oldWasEmpty = (oldOid.len == 0))
+                else:
+                    targetHt = load_or_build_headtree(repo, loaded.commit.treeOid)
+            for p, entry in oldIndex.pairs:
+                if entry.action == actionAdd and
+                        not lookup_in_target(repo, loaded.commit, targetHt, hasTargetHt, p).found:
+                    let native = worktree_file(root, p)
+                    if native.len > 0 and entry_exists(native):
+                        remove_worktree_entry(native)
+                        remove_empty_parents(root, native)
         branch.switch_to_commit(loaded.oid, oldOid, repo, forceRewriteDirty = true)
         update_head_oid(loaded.oid, repo)
         serialize_and_write_index(initTable[string, IndexEntry](), repo)
@@ -226,7 +251,7 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
         update_head_oid(loaded.oid, repo)
         serialize_and_write_index(initTable[string, IndexEntry](), repo)
         update_deleted_from_diffs(repo, diffs)
-        refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
+        discard refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
             oldWasEmpty = (oldOid.len == 0))
         clear_merge_state(repo)
 

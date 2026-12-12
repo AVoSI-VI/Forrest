@@ -1,6 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import base, commitbase, data, stage
+from ../lib/binio import is_reserved_vcs_segment
 import ../lib/[clearing, filehasher, headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
@@ -317,22 +318,6 @@ type
         native: string
         isDir: bool
 
-proc filter_allows(filters: seq[string], key: string): bool =
-    if filters.len == 0:
-        return true
-    for fk in filters:
-        if path_is_under(fk, key):
-            return true
-    false
-
-proc filter_descends(filters: seq[string], dirKey: string): bool =
-    if filters.len == 0:
-        return true
-    for fk in filters:
-        if path_is_under(fk, dirKey) or path_is_under(dirKey, fk):
-            return true
-    false
-
 proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
         trackedSet, trackedDirs: HashSet[string], filters: seq[string],
         dirs, ignored: bool, targets: var seq[CleanTarget]): bool =
@@ -349,7 +334,7 @@ proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
     var preserved = false
     for entry in entries:
         let baseName = extractFilename(entry.path)
-        if baseName == ".Forrest" or baseName == ".git":
+        if is_reserved_vcs_segment(baseName):
             preserved = true
             continue
         let key = if dirKey == ".": "./" & baseName else: dirKey & "/" & baseName
@@ -362,10 +347,10 @@ proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
                 if not dirs:
                     preserved = true
                     continue
-                if not filter_descends(filters, key):
+                if not filter_may_descend(filters, key):
                     preserved = true
                     continue
-                if filter_allows(filters, key):
+                if filter_matches(filters, key):
                     var subTargets: seq[CleanTarget] = @[]
                     let subPreserved = scan_clean_dir(entry.path, key, matcher,
                         trackedSet, trackedDirs, filters, dirs, ignored, subTargets)
@@ -381,7 +366,7 @@ proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
                         trackedSet, trackedDirs, filters, dirs, ignored, targets)
             else:
                 preserved = true
-                if filter_descends(filters, key):
+                if filter_may_descend(filters, key):
                     discard scan_clean_dir(entry.path, key, matcher,
                         trackedSet, trackedDirs, filters, dirs, ignored, targets)
         else:
@@ -391,7 +376,7 @@ proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
             if (not ignored) and is_ignored(matcher, key, false):
                 preserved = true
                 continue
-            if not filter_allows(filters, key):
+            if not filter_matches(filters, key):
                 preserved = true
                 continue
             targets.add(CleanTarget(key: key, native: entry.path, isDir: false))

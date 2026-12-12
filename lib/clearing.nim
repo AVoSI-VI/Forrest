@@ -1,7 +1,10 @@
 import std/[os, sets, strutils, tables]
 
-import headcache, repopath, serializeinteractions, treestore
+import binio, headcache, repopath, serializeinteractions, treestore
 import ../TYPEDEFS/indexObj
+
+const
+    MaxGlobSteps = 10_000
 
 type
     Rule = object
@@ -15,17 +18,24 @@ type
         hasNegation*: bool
 
 proc strip_dot_slash(path: string): string =
-    var p = path.replace('\\', '/')
+    var p = if '\\' in path: path.replace('\\', '/') else: path
     if p == "." or p == "./":
         return ""
     if p.startsWith("./"):
         return p[2 .. ^1]
     p
 
-proc has_builtin(path: string): bool =
-    for part in path.replace('\\', '/').split('/'):
-        if part == ".git" or part == ".Forrest":
-            return true
+proc has_builtin(path: string): bool {.inline.} =
+    var i = 0
+    while i < path.len:
+        var j = i
+        while j < path.len and path[j] != '/' and path[j] != '\\':
+            inc j
+        let segLen = j - i
+        if segLen in {4, 8} and path[i] == '.':
+            if is_reserved_vcs_segment(path[i ..< j]):
+                return true
+        i = j + 1
     false
 
 proc trim_rule(line: string): string =
@@ -124,14 +134,12 @@ proc build_tracked_dirs*(tracked: HashSet[string]): HashSet[string] =
     result = initHashSet[string]()
     result.incl(".")
     for key in tracked:
-        var cur = key.replace('\\', '/')
-        if cur.startsWith("./"):
-            cur = cur[2 .. ^1]
-        let parts = cur.split('/')
-        var prefix = ""
-        for i in 0 ..< parts.len - 1:
-            prefix = if prefix.len == 0: parts[i] else: prefix & "/" & parts[i]
-            result.incl("./" & prefix)
+        let cur = strip_dot_slash(key)
+        var i = 0
+        while i < cur.len:
+            if cur[i] == '/' and i > 0:
+                result.incl("./" & cur[0 ..< i])
+            inc i
 
 proc build_tracked_dirs*(tracked: openArray[string]): HashSet[string] =
     var s = initHashSet[string](max(16, tracked.len))
@@ -153,10 +161,11 @@ proc load_clearing_from*(repoDir: string, trackedKeys: HashSet[string]): Clearin
         if r.negated:
             result.hasNegation = true
             break
-    result.tracked = initHashSet[string](max(16, trackedKeys.len * 2))
+    result.tracked = initHashSet[string](max(16, trackedKeys.len))
     for key in trackedKeys:
-        result.tracked.incl(key)
-        result.tracked.incl(strip_dot_slash(key))
+        let s = strip_dot_slash(key)
+        if s.len > 0:
+            result.tracked.incl(s)
     result.trackedDirs = build_tracked_dirs(trackedKeys)
 
 proc load_clearing*(repoDir: string): ClearingMatcher =
@@ -229,61 +238,73 @@ proc class_matches(pat: string, start: int, ch: char): tuple[parsed: bool, match
         matched = not matched
     (true, matched, i + 1)
 
-proc match_one(pat, text: string, pi, ti: int): bool =
+proc match_one(pat, text: string, pi, ti: int, steps: var int): bool =
+    inc steps
+    if steps > MaxGlobSteps:
+        return false
     if pi == pat.len:
         return ti == text.len
     if pat[pi] == '\\':
         if pi + 1 >= pat.len:
             return false
         if ti < text.len and text[ti] == pat[pi + 1]:
-            return match_one(pat, text, pi + 2, ti + 1)
+            return match_one(pat, text, pi + 2, ti + 1, steps)
         return false
     if pat[pi] == '*':
-        if match_one(pat, text, pi + 1, ti):
+        var nextPi = pi + 1
+        while nextPi < pat.len and pat[nextPi] == '*':
+            inc nextPi
+        if match_one(pat, text, nextPi, ti, steps):
             return true
-        if ti < text.len and match_one(pat, text, pi, ti + 1):
+        if ti < text.len and match_one(pat, text, pi, ti + 1, steps):
             return true
         return false
     if ti == text.len:
         return false
     if pat[pi] == '?':
-        return match_one(pat, text, pi + 1, ti + 1)
+        return match_one(pat, text, pi + 1, ti + 1, steps)
     if pat[pi] == '[':
         let cls = class_matches(pat, pi, text[ti])
         if not cls.parsed:
             if text[ti] == '[':
-                return match_one(pat, text, pi + 1, ti + 1)
+                return match_one(pat, text, pi + 1, ti + 1, steps)
             return false
         if not cls.matched:
             return false
-        return match_one(pat, text, cls.next, ti + 1)
+        return match_one(pat, text, cls.next, ti + 1, steps)
     if text[ti] == pat[pi]:
-        return match_one(pat, text, pi + 1, ti + 1)
+        return match_one(pat, text, pi + 1, ti + 1, steps)
     false
 
-proc match_segments(pats, segs: seq[string], pi, si: int): bool =
+proc match_segments(pats: seq[string], segs: openArray[string], pi, si: int, steps: var int): bool =
+    inc steps
+    if steps > MaxGlobSteps:
+        return false
     if pi == pats.len:
         return si == segs.len
     if pats[pi] == "**":
-        if match_segments(pats, segs, pi + 1, si):
+        if match_segments(pats, segs, pi + 1, si, steps):
             return true
-        if si < segs.len and match_segments(pats, segs, pi, si + 1):
+        if si < segs.len and match_segments(pats, segs, pi, si + 1, steps):
             return true
         return false
     if si == segs.len:
         return false
-    if not match_one(pats[pi], segs[si], 0, 0):
+    var segSteps = 0
+    if not match_one(pats[pi], segs[si], 0, 0, segSteps):
         return false
-    match_segments(pats, segs, pi + 1, si + 1)
+    match_segments(pats, segs, pi + 1, si + 1, steps)
 
-proc rules_ignore(rules: seq[Rule], segs: seq[string], isDir: bool): bool =
-    var ignored = false
-    for rule in rules:
+proc rules_ignore(rules: seq[Rule], segs: openArray[string], isDir: bool): bool =
+    # Evaluate from last rule to first so the winning rule short-circuits immediately.
+    for r in countdown(rules.high, 0):
+        let rule = rules[r]
         if rule.dirOnly and not isDir:
             continue
-        if match_segments(rule.segments, segs, 0, 0):
-            ignored = not rule.negated
-    ignored
+        var steps = 0
+        if match_segments(rule.segments, segs, 0, 0, steps):
+            return not rule.negated
+    false
 
 proc is_ignored*(matcher: ClearingMatcher, path: string, isDir: bool): bool =
     if has_builtin(path):
@@ -291,21 +312,17 @@ proc is_ignored*(matcher: ClearingMatcher, path: string, isDir: bool): bool =
     if matcher.rules.len == 0:
         return false
     let stripped = strip_dot_slash(path)
-    if matcher.tracked.contains(path) or matcher.tracked.contains(stripped):
-        return false
-    if stripped.len == 0:
+    if stripped.len == 0 or stripped in matcher.tracked:
         return false
     let segs = stripped.split('/')
     if segs.len > 1:
         for i in 0 ..< segs.len - 1:
-            if rules_ignore(matcher.rules, segs[0 .. i], true):
+            if rules_ignore(matcher.rules, segs.toOpenArray(0, i), true):
                 return true
     rules_ignore(matcher.rules, segs, isDir)
 
 proc should_prune_dir*(matcher: ClearingMatcher, dirKey: string): bool =
-    ## True when an entire directory subtree can be skipped during worktree walk:
-    ## no `!` negation rule can re-include children, no tracked path lives under
-    ## `dirKey`, and `.clearing` ignores `dirKey`.
+    ## True when an entire directory subtree can be skipped during worktree walk.
     if matcher.rules.len == 0 or matcher.hasNegation:
         return false
     if dirKey.len == 0 or dirKey == "." or dirKey == "./":

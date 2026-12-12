@@ -1,65 +1,11 @@
-import std/[httpclient, json, net, os, osproc, strtabs, strutils, tables, times, unittest]
+import std/[httpclient, json, os, strutils, tables, times, unittest]
 
-import helpers
+import scale_helpers
 import ../cli/data
 import ../lib/[filehasher, indexcodec, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
-buildBinaries()
-
-let globalDir = makeSandbox()
-putEnv("FORREST_GLOBAL_CONFIG", globalDir / "global.json")
-writeFile(globalDir / "global.json", "{}\n")
-
-proc go(dir: string, cmd: varargs[string]): RunResult =
-  run(cliBin(), dir, cmd)
-
-proc runCliEnv(dir: string, envExtra: openArray[(string, string)],
-    cmd: varargs[string]): RunResult =
-  var argv: seq[string] = @[]
-  for part in cmd:
-    argv.add(part)
-  var env = newStringTable()
-  for k, v in envPairs():
-    env[k] = v
-  env.del("FORREST_TOKEN")
-  for (k, v) in envExtra:
-    env[k] = v
-  var p = startProcess(cliBin(), workingDir = dir, args = argv, env = env,
-    options = {poStdErrToStdOut})
-  result.output = readToEof(p.outputStream)
-  result.exitCode = p.waitForExit()
-  p.close()
-
-proc countFilesUnder(dir: string): int =
-  if not dirExists(dir):
-    return 0
-  for kind, path in walkDir(dir):
-    if kind == pcDir:
-      result += countFilesUnder(path)
-    elif kind == pcFile:
-      inc result
-
-proc countTmpFiles(dir: string): int =
-  if not dirExists(dir):
-    return 0
-  for kind, path in walkDir(dir):
-    if kind == pcDir:
-      result += countTmpFiles(path)
-    elif kind == pcFile and ".tmp." in extractFilename(path):
-      inc result
-
-proc canCreateSymlinks(): bool =
-  when defined(posix):
-    true
-  else:
-    let probe = makeSandbox()
-    defer: remove_dir_safe(probe)
-    try:
-      create_symlink_entry("target", probe / "lnk")
-      symlinkExists(probe / "lnk") and read_symlink_target(probe / "lnk") == "target"
-    except CatchableError:
-      false
+ensureBinariesBuilt(needWeb = true)
 
 proc backdateAndRefresh(dir, repoDir: string, relPaths: seq[string]) =
   let oldTime = getTime() - initDuration(seconds = 10)
@@ -74,71 +20,6 @@ proc backdateAndRefresh(dir, repoDir: string, relPaths: seq[string]) =
     let h = hash_worktree_entry(p)
     record_stat(cache, key, p, h.oid, h.mode)
   save_statcache(repoDir, cache)
-
-proc pickFreePort(): int =
-  let sock = newSocket()
-  sock.bindAddr(Port(0), "127.0.0.1")
-  let (_, p) = sock.getLocalAddr()
-  sock.close()
-  int(p)
-
-proc httpReq(baseUrl, meth, path: string, body: string = "",
-    cookie: string = "", csrf: string = "", bearer: string = ""): Response =
-  let client = newHttpClient(timeout = 30_000)
-  defer: client.close()
-  var hdrs = newHttpHeaders()
-  if body.len > 0:
-    hdrs["Content-Type"] = "application/json"
-  if cookie.len > 0:
-    hdrs["Cookie"] = cookie
-  if csrf.len > 0:
-    hdrs["X-CSRF-Token"] = csrf
-  if bearer.len > 0:
-    hdrs["Authorization"] = "Bearer " & bearer
-  let hm = case meth
-    of "POST": HttpPost
-    of "PATCH": HttpPatch
-    of "DELETE": HttpDelete
-    else: HttpGet
-  client.request(baseUrl & path, httpMethod = hm, body = body, headers = hdrs)
-
-proc extractCookie(resp: Response): string =
-  if not resp.headers.hasKey("set-cookie"):
-    return ""
-  for raw in seq[string](resp.headers["set-cookie"]):
-    for part in raw.split(';'):
-      let t = part.strip()
-      if t.startsWith("forrest_session="):
-        return t
-  ""
-
-proc startWebServer(dataDir: string): tuple[procHandle: Process, baseUrl: string] =
-  let port = pickFreePort()
-  var env = newStringTable()
-  for k, v in envPairs():
-    env[k] = v
-  env["FORREST_LISTEN_ADDR"] = "127.0.0.1"
-  env["FORREST_LISTEN_PORT"] = $port
-  env["FORREST_DATA_DIR"] = dataDir
-  env["FORREST_STORE"] = "sqlite"
-  env["FORREST_SECRET_KEY"] = "0123456789abcdef0123456789abcdef0123456789"
-  env["FORREST_RATE_LIMIT_RPM"] = "0"
-  env["FORREST_WEB_DIR"] = repoRoot() / "web"
-  let p = startProcess(webBin(), workingDir = repoRoot(), args = @["serve"],
-    env = env, options = {poStdErrToStdOut})
-  let baseUrl = "http://127.0.0.1:" & $port
-  var ready = false
-  for _ in 0 ..< 60:
-    try:
-      let r = httpReq(baseUrl, "GET", "/healthz")
-      if r.code == Http200:
-        ready = true
-        break
-    except CatchableError:
-      discard
-    sleep(100)
-  doAssert ready, "Forrest-web failed to start"
-  (p, baseUrl)
 
 proc populateScaleTree(dir: string, withSymlinks: bool): int =
   ## Populates 2,500 nested regular files (25 x 10 x 10) with duplicate blobs
@@ -182,7 +63,6 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check countTmpFiles(repo / "objects") == 0
     let idx = return_index_as_table(repo)
     check idx.len == totalEntries
-    # Duplicate blobs (20% of 2500 = 500 files sharing 1 blob) deduplicate in objects/
     let objCount = countFilesUnder(repo / "objects")
     check objCount < totalEntries - 400
     if symlinksOk:
@@ -212,7 +92,7 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check not fileExists(repo / "serialized" / "Forrest.json")
     check countFilesUnder(repo / "histories") == 0
     let treesAfterC1 = countFilesUnder(repo / "trees")
-    check treesAfterC1 >= 276 # root + 25 pkg + 250 sub (+ symlink dirs)
+    check treesAfterC1 >= 276
     let treeLeaf = lookup_tree_entry(repo, c1Obj.treeOid, "./pkg_07/sub_4/file_2.txt")
     check treeLeaf.found and treeLeaf.mode == modeRegular
     if symlinksOk:
@@ -273,7 +153,6 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     setLastModificationTime(statcache_path(repo), initTime(stNow.mtimeSec, stNow.mtimeNsec))
     check ("modified: ./" & racyRel) in go(dir, "status").output
     check ("+" & modRacy.strip()) in go(dir, "diff").output
-    # Restore racy file before continuing
     writeFile(racyPath, origRacy)
 
     # 6. 1-file edit: diff (unscoped + path-scoped), add, O(depth) commit (<10 shard writes), log
@@ -300,8 +179,8 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check get_commit_objects(c2Oid, repo).len < 1024
     let newTrees = countFilesUnder(repo / "trees") - treesAfterC1
     let newHists = countFilesUnder(repo / "histories")
-    check newTrees == 3 # root, pkg_07, pkg_07/sub_4
-    check newHists == 1 # ./pkg_07/sub_4/file_2.txt
+    check newTrees == 3
+    check newHists == 1
     check (newTrees + newHists) < 10
 
     let logRes = go(dir, "log", "--oneline", "--limit=5")
@@ -359,9 +238,7 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     let dataDir = makeSandbox()
     defer: remove_dir_safe(dataDir)
     let srv = startWebServer(dataDir)
-    defer:
-      srv.procHandle.kill()
-      discard srv.procHandle.waitForExit()
+    defer: stopWebServer(srv)
 
     let reg = httpReq(srv.baseUrl, "POST", "/api/v1/auth/register",
       """{"username":"alice","email":"alice@scale.local","password":"alicepassword123"}""")
@@ -382,7 +259,6 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     let push1 = runCliEnv(dir, [("FORREST_TOKEN", pat)], "push", "origin", "main")
     check push1.exitCode == 0
 
-    # Web /tree & /blob reflect 2500+ tree and symlinks cleanly
     let treeResp = httpReq(srv.baseUrl, "GET", "/api/v1/repos/alice/scale/tree?ref=main&path=pkg_07/sub_4")
     check treeResp.code == Http200
     check parseJson(treeResp.body)["entries"].len == 10
@@ -399,7 +275,6 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check "scale-bench-touch" in blobJ["content"].getStr()
     check blobJ["history"].len == 2
 
-    # HTTP clone_file_sparse fetches only the requested file (and symlink when enabled)
     let httpSparse = makeSandbox()
     defer: remove_dir_safe(httpSparse)
     let sparsePaths = if symlinksOk: editRel & ",scripts/dtc/include-prefixes/arm" else: editRel
@@ -412,7 +287,6 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
       check symlinkExists(httpSparse / "scripts" / "dtc" / "include-prefixes" / "arm")
       check read_symlink_target(httpSparse / "scripts" / "dtc" / "include-prefixes" / "arm") == "../../../pkg_01/sub_1"
 
-    # Incremental 1-file push + pull into a fresh repo
     let pullDir = makeSandbox()
     defer: remove_dir_safe(pullDir)
     check go(pullDir, "init").exitCode == 0

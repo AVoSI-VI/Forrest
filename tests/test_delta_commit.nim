@@ -1,46 +1,13 @@
 import std/[os, strutils, tables, unittest]
 
-import helpers
+import scale_helpers
 import ../TYPEDEFS/indexObj
 import ../cli/[data, stage]
 import ../lib/[filehasher, historystore, repopath, serializeinteractions, statcache, treestore]
 
-proc go(dir: string, cmd: varargs[string]): RunResult =
-  run(cliBin(), dir, cmd)
-
-proc countFilesUnder(dir: string): int =
-  if not dirExists(dir):
-    return 0
-  for kind, path in walkDir(dir):
-    if kind == pcDir:
-      result += countFilesUnder(path)
-    elif kind == pcFile:
-      inc result
-
-proc countTmpFiles(dir: string): int =
-  if not dirExists(dir):
-    return 0
-  for path in walkDirRec(dir, yieldFilter = {pcFile}):
-    if ".tmp." in extractFilename(path):
-      inc result
-
-proc canCreateSymlinks(): bool =
-  when defined(posix):
-    true
-  else:
-    let probe = makeSandbox()
-    defer: remove_dir_safe(probe)
-    try:
-      create_symlink_entry("target", probe / "lnk")
-      symlinkExists(probe / "lnk") and read_symlink_target(probe / "lnk") == "target"
-    except CatchableError:
-      false
-
 suite "Phase 18 delta-only index, single-pass commit, and batched history shards":
   setup:
-    useIsolatedGlobalConfig()
-    if not fileExists(cliBin()):
-      buildBinaries()
+    ensureBinariesBuilt()
 
   test "delta-only index.bin on add ., clean re-add, unborn repo, and stage_add_cached":
     let dir = makeSandbox()
@@ -54,7 +21,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
       for f in 0 ..< 20:
         writeFile(sub / ("f" & $f & ".txt"), "seed " & $d & "-" & $f & "\n")
 
-    # Unborn repo with pre-existing Forrest.json (e.g. write_tree) still stages all files
     check go(dir, "write_tree").exitCode == 0
     check fileExists(repo / "serialized" / "Forrest.json")
     check go(dir, "add", ".").exitCode == 0
@@ -64,7 +30,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     let c1 = go(dir, "commit", "-m", "initial 200 files")
     check c1.exitCode == 0
 
-    # Clean add . writes an empty 12-byte FRIX header and does not block checkout
     check go(dir, "add", ".").exitCode == 0
     check return_index_as_table(repo).len == 0
     check getFileSize(repo / "serialized" / "index.bin") == 12
@@ -72,7 +37,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "checkout", "--create", "--tag=other").exitCode == 0
     check go(dir, "checkout", "--tag=main").exitCode == 0
 
-    # Edit 5, delete 2, add 3 => exactly 10 delta entries in index.bin
     for i in 0 ..< 5:
       writeFile(dir / ("d" & $i) / "f0.txt", "edited " & $i & "\n")
     removeFile(dir / "d6" / "f1.txt")
@@ -89,7 +53,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check idx["./d9/new_0.txt"].action == actionAdd
     check not idx.hasKey("./d0/f1.txt")
 
-    # stage_add_cached unstages reverted path and stages modified path
     var directIdx = return_index_as_table(repo)
     var sc = load_statcache(repo)
     writeFile(dir / "d0" / "f0.txt", "seed 0-0\n")
@@ -113,7 +76,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "add", ".").exitCode == 0
     check go(dir, "commit", "-m", "base").exitCode == 0
 
-    # 1. Stage edit then revert and run add .
     writeFile(dir / "a.txt", "modified a\n")
     check go(dir, "add", "a.txt").exitCode == 0
     check return_index_as_table(repo).len == 1
@@ -122,7 +84,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check return_index_as_table(repo).len == 0
     check "nothing to commit" in go(dir, "commit", "-m", "empty1").output
 
-    # 2. Stage delete then recreate original and run add <file>
     removeFile(dir / "b.txt")
     check go(dir, "add", ".").exitCode == 0
     check return_index_as_table(repo)["./b.txt"].action == actionDelete
@@ -131,7 +92,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check return_index_as_table(repo).len == 0
     check "nothing to commit" in go(dir, "commit", "-m", "empty2").output
 
-    # 3. Stage brand-new file, delete from worktree, add . clears it from index
     writeFile(dir / "tmp_new.txt", "ephemeral\n")
     check go(dir, "add", "tmp_new.txt").exitCode == 0
     check return_index_as_table(repo).hasKey("./tmp_new.txt")
@@ -139,7 +99,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "add", ".").exitCode == 0
     check return_index_as_table(repo).len == 0
 
-    # 4. Symlink <-> regular file mode flip with identical payload bytes
     if symOk:
       remove_worktree_entry(dir / "link.txt")
       writeFile(dir / "link.txt", "orig_target")
@@ -174,7 +133,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
 
     let mRes = go(dir, "merge", "--tag=feat")
     check "conflicts:" in mRes.output
-    # Resolve conflict by choosing exact HEAD ("ours") content
     writeFile(dir / "shared.txt", "ours\n")
     check go(dir, "add", "shared.txt").exitCode == 0
     check return_index_as_table(repo).hasKey("./shared.txt")
@@ -219,20 +177,17 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "commit", "-m", "c1").exitCode == 0
     check countFilesUnder(repo / "histories") == 0
 
-    # Modify keep.txt and delete revive.txt
     writeFile(dir / "keep.txt", "keep v2\n")
     removeFile(dir / "revive.txt")
     check go(dir, "add", ".").exitCode == 0
     check go(dir, "commit", "-m", "c2").exitCode == 0
     check countFilesUnder(repo / "histories") == 2
 
-    # Add brand-new fresh.txt AND revive revive.txt with v2
     writeFile(dir / "fresh.txt", "brand new file\n")
     writeFile(dir / "revive.txt", "revive v2\n")
     check go(dir, "add", ".").exitCode == 0
     check go(dir, "commit", "-m", "c3").exitCode == 0
 
-    # fresh.txt must NOT materialize a history shard; revive.txt preserves [v1, v2]
     check countFilesUnder(repo / "histories") == 2
     check not read_history_shard(repo, "./fresh.txt").found
     let revivedHist = get_path_history(repo, "./revive.txt")
@@ -240,7 +195,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
       hash_contents_for_OID("revive v1\n"),
       hash_contents_for_OID("revive v2\n")]
 
-    # Direct apply_index_to_tree verification for file <-> dir replacement & missing delete
     var tBatch = init_tree_write_batch(repo)
     let c3Obj = load_commit_obj(current_commit_oid(repo), repo)
     var idx = initTable[string, IndexEntry]()
@@ -265,7 +219,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "init").exitCode == 0
     let repo = dir / ".Forrest"
 
-    # 1,000 files in one clustered subtree + 1,100 files across 100 scattered dirs = 2,100 files
     let clusterDir = dir / "cluster" / "sub"
     createDir(clusterDir)
     for i in 0 ..< 1000:
@@ -283,9 +236,8 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     let c1 = c1Res.output.strip()
     check countFilesUnder(repo / "histories") == 0
     let treesAfterC1 = countFilesUnder(repo / "trees")
-    check treesAfterC1 == 103 # root + cluster + cluster/sub + 100 s_dd dirs
+    check treesAfterC1 == 103
 
-    # Clustered 1,000-file edit
     for i in 0 ..< 1000:
       writeFile(clusterDir / ("c_" & align($i, 4, '0') & ".txt"), "cluster v2 " & $i & "\n")
     check go(dir, "add", ".").exitCode == 0
@@ -294,12 +246,11 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check c2Res.exitCode == 0
     let c2 = c2Res.output.strip()
     check load_commit_obj(c2, repo).changedCount == 1000
-    check (countFilesUnder(repo / "trees") - treesAfterC1) == 3 # root, cluster, cluster/sub only
+    check (countFilesUnder(repo / "trees") - treesAfterC1) == 3
     check countFilesUnder(repo / "histories") == 1000
     check countTmpFiles(repo / "histories") == 0
     let treesAfterC2 = countFilesUnder(repo / "trees")
 
-    # Scattered 1,000-file edit (10 files in each of 100 dirs)
     for d in 0 ..< 100:
       let sdir = dir / ("s_" & align($d, 2, '0'))
       for f in 0 ..< 10:
@@ -310,7 +261,7 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check c3Res.exitCode == 0
     let c3 = c3Res.output.strip()
     check load_commit_obj(c3, repo).changedCount == 1000
-    check (countFilesUnder(repo / "trees") - treesAfterC2) == 101 # root + 100 s_dd dirs
+    check (countFilesUnder(repo / "trees") - treesAfterC2) == 101
     check countFilesUnder(repo / "histories") == 2000
     check countTmpFiles(repo / "histories") == 0
 
@@ -320,7 +271,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check "  new:" notin st.output
     check "  deleted:" notin st.output
 
-    # Spot-check history chains and commit diff
     check get_path_history(repo, "./cluster/sub/c_0420.txt") == @[
       hash_contents_for_OID("cluster v1 420\n"),
       hash_contents_for_OID("cluster v2 420\n")]
@@ -340,7 +290,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "init").exitCode == 0
     let repo = dir / ".Forrest"
 
-    # Legacy Forrest.json single-load path
     var legacy = initTable[string, seq[string]]()
     let o1 = hash_contents_for_OID("leg1\n")
     let o2 = hash_contents_for_OID("leg2\n")
@@ -352,7 +301,6 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     flush_history_batch(legBatch)
     check get_path_history(repo, "./leg.txt") == @[o1, o2]
 
-    # Duplicate path queued in same batch falls back safely to sequential
     removeFile(repo / "serialized" / "Forrest.json")
     var dupBatch = init_history_write_batch(repo)
     let o3 = hash_contents_for_OID("dup3\n")

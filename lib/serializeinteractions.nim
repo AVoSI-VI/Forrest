@@ -5,6 +5,8 @@ import jsony
 import ../TYPEDEFS/[indexObj, stashObj, tagObj]
 import indexcodec, repopath
 
+export is_oid_hex
+
 proc repo_file(repoDir, tail: string): string =
     resolve_repo_dir(repoDir) / tail
 
@@ -18,10 +20,7 @@ proc read_json_table[T](path: string, fallback: T): T =
 
 proc write_json[T](path: string, value: T, label: string) =
     try:
-        let parent = parentDir(path)
-        if parent.len > 0:
-            createDir(parent)
-        writeFile(path, value.toJson() & "\n")
+        write_file_atomic(path, value.toJson() & "\n")
     except CatchableError as e:
         echo "unable to write serialized " & label
         echo ""
@@ -107,14 +106,6 @@ proc return_stashes*(repoDir: string = ""): seq[StashObj] =
 proc serialize_and_write_stashes*(stashes: seq[StashObj], repoDir: string = "") =
     write_json(repo_file(repoDir, "stashes" / "stashes.json"), stashes, "stashes.json file")
 
-proc is_oid_hex*(value: string): bool =
-    if value.len != 64:
-        return false
-    for c in value:
-        if c notin {'0' .. '9', 'a' .. 'f'}:
-            return false
-    true
-
 proc read_head*(repoDir: string = ""): string =
     let path = repo_file(repoDir, "HEAD")
     if fileExists(path):
@@ -124,7 +115,7 @@ proc read_head*(repoDir: string = ""): string =
     "main"
 
 proc write_head*(name: string, repoDir: string = "") =
-    writeFile(repo_file(repoDir, "HEAD"), name & "\n")
+    write_file_atomic(repo_file(repoDir, "HEAD"), name & "\n")
 
 proc is_detached_head*(repoDir: string = ""): bool =
     let dir = resolve_repo_dir(repoDir)
@@ -178,13 +169,13 @@ proc read_merge_head*(repoDir: string = ""): string =
     ""
 
 proc write_merge_head*(oid: string, repoDir: string = "") =
-    writeFile(repo_file(repoDir, "MERGE_HEAD"), oid & "\n")
+    write_file_atomic(repo_file(repoDir, "MERGE_HEAD"), oid & "\n")
 
 proc read_merge_conflicts*(repoDir: string = ""): seq[string] =
     read_json_table(repo_file(repoDir, "MERGE_CONFLICTS"), newSeq[string]())
 
 proc write_merge_conflicts*(paths: seq[string], repoDir: string = "") =
-    writeFile(repo_file(repoDir, "MERGE_CONFLICTS"), paths.toJson() & "\n")
+    write_file_atomic(repo_file(repoDir, "MERGE_CONFLICTS"), paths.toJson() & "\n")
 
 proc clear_merge_state*(repoDir: string = "") =
     let dir = resolve_repo_dir(repoDir)

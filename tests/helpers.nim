@@ -47,6 +47,11 @@ proc buildBinaries*() =
   compile(cliBin(), false)
   compile(webBin(), true)
 
+proc ensureBinariesBuilt*(needWeb: bool = false) =
+  useIsolatedGlobalConfig()
+  if not fileExists(cliBin()) or (needWeb and not fileExists(webBin())):
+    buildBinaries()
+
 proc readToEof*(s: Stream): string =
   ## Reads until EOF. `std/streams.readAll` stops on the first short read,
   ## which truncates Windows pipe output after the child's first line.
@@ -79,11 +84,11 @@ proc isOid*(text: string): bool =
   for ch in value:
     if ch notin {'0'..'9', 'a'..'f'}:
       return false
-  return true
+  true
 
 proc hasSubcommand*(helpText, name: string): bool =
   for line in helpText.splitLines():
     let trimmed = line.strip()
     if trimmed == name or trimmed.startsWith(name & " "):
       return true
-  return false
+  false

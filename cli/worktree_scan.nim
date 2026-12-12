@@ -13,7 +13,6 @@ const
     MaxStageWorkers* = 16
     ParallelMinTasks* = 5
     ParallelLstatMin* = 256
-    ScanHexDigits = "0123456789abcdef"
 
 type
     ScanOutcome* = enum
@@ -91,7 +90,7 @@ proc lstat_full_cstr(path: cstring, pathLen: int): EntryStat {.inline, gcsafe.} 
     when defined(posix): lstat_cstr(path)
     else: lstat_entry(cstr_to_str(path, pathLen))
 
-proc lstat_join_root(root: cstring, rootLen: int, rel: cstring, relLen: int): EntryStat {.gcsafe.} =
+proc lstat_join_root*(root: cstring, rootLen: int, rel: cstring, relLen: int): EntryStat {.gcsafe.} =
     ## Calls `lstat` on `root / rel` (stripping a leading `./`), using a stack
     ## buffer on POSIX for zero heap allocations on normal-length paths.
     if root.isNil or rootLen <= 0 or rel.isNil or relLen <= 0:
@@ -127,14 +126,6 @@ proc lstat_join_root(root: cstring, rootLen: int, rel: cstring, relLen: int): En
             let ch = rel[off + i]
             joined[pos + i] = if ch == '/': '\\' else: ch
         lstat_entry(joined)
-
-proc write_hex_bytes(dst: ptr UncheckedArray[char], pos: var int,
-        src: array[32, uint8], startByte, countBytes: int) {.inline, gcsafe.} =
-    for i in startByte ..< startByte + countBytes:
-        let b = src[i]
-        dst[pos] = ScanHexDigits[int(b shr 4)]
-        dst[pos + 1] = ScanHexDigits[int(b and 0x0f'u8)]
-        pos += 2
 
 when defined(posix):
     proc regular_or_link_exists_cstr(path: cstring): bool {.inline, gcsafe.} =
@@ -201,10 +192,10 @@ proc is_blocked*(memo: var SymlinkAncestorMemo, key: string): bool =
     if parent_slice_equals(key, slash, memo.lastParent):
         return memo.lastBlocked
     let parentKey = key[0 ..< slash]
-    if memo.dirBlocked.hasKey(parentKey):
+    memo.dirBlocked.withValue(parentKey, bp):
         memo.lastParent = parentKey
-        memo.lastBlocked = memo.dirBlocked[parentKey]
-        return memo.lastBlocked
+        memo.lastBlocked = bp[]
+        return bp[]
     let startPos = if parentKey.len >= 2 and parentKey[0] == '.' and parentKey[1] == '/': 2 else: 0
     var blocked = false
     var i = startPos
@@ -212,9 +203,9 @@ proc is_blocked*(memo: var SymlinkAncestorMemo, key: string): bool =
         var j = i
         while j < parentKey.len and parentKey[j] != '/': inc j
         let prefix = parentKey[0 ..< j]
-        if memo.dirBlocked.hasKey(prefix):
-            blocked = memo.dirBlocked[prefix]
-        else:
+        memo.dirBlocked.withValue(prefix, bp):
+            blocked = bp[]
+        do:
             if not blocked:
                 let st = lstat_join_root(memo.worktree.cstring, memo.worktree.len,
                     prefix.cstring, prefix.len)
@@ -236,10 +227,9 @@ proc intern_parent*(t: var DirAncestryTable, key: string): int32 =
     if parent_slice_equals(key, slash, t.lastParent):
         return t.lastDirIdx
     let parentKey = key[0 ..< slash]
-    if t.dirMap.hasKey(parentKey):
-        let idx = t.dirMap[parentKey]
-        t.lastParent = parentKey; t.lastDirIdx = idx
-        return idx
+    t.dirMap.withValue(parentKey, ip):
+        t.lastParent = parentKey; t.lastDirIdx = ip[]
+        return ip[]
     let startPos = if parentKey.len >= 2 and parentKey[0] == '.' and parentKey[1] == '/': 2 else: 0
     var prevIdx = -1'i32
     var i = startPos
@@ -247,9 +237,9 @@ proc intern_parent*(t: var DirAncestryTable, key: string): int32 =
         var j = i
         while j < parentKey.len and parentKey[j] != '/': inc j
         let prefix = parentKey[0 ..< j]
-        if t.dirMap.hasKey(prefix):
-            prevIdx = t.dirMap[prefix]
-        else:
+        t.dirMap.withValue(prefix, ip):
+            prevIdx = ip[]
+        do:
             let nextIdx = int32(t.dirs.len)
             t.dirs.add(prefix)
             t.parentIdx.add(prevIdx)
@@ -365,8 +355,6 @@ when compileOption("threads"):
 
 proc resolve_blocked_dirs*(t: DirAncestryTable, worktree: string,
         maxWorkers: int = 0): seq[bool] =
-    ## Evaluates `isSymlink` across unique ancestor directories (in parallel when
-    ## large) and propagates blocked flags top-down in O(D).
     let n = t.dirs.len
     if n == 0: return @[]
     var isLink = newSeq[bool](n)

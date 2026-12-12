@@ -24,9 +24,6 @@ type
         deletes*: seq[string]
         conflicts*: seq[ConflictEntry]
 
-proc join_key(prefix, name: string): string {.inline, gcsafe.} =
-    if prefix.len == 0: "./" & name else: prefix & "/" & name
-
 proc diff_trees_rec(repoDir, oldTreeOid, newTreeOid, prefix: string,
         filters: seq[string], outDiffs: var seq[TreeDiffEntry]) {.gcsafe.} =
     if oldTreeOid == newTreeOid:
@@ -35,6 +32,7 @@ proc diff_trees_rec(repoDir, oldTreeOid, newTreeOid, prefix: string,
         return
     let oldEntries = if oldTreeOid.len > 0: load_tree_node(repoDir, oldTreeOid) else: @[]
     let newEntries = if newTreeOid.len > 0: load_tree_node(repoDir, newTreeOid) else: @[]
+    let unscoped = filters.len == 0
     var oi = 0
     var ni = 0
     while oi < oldEntries.len or ni < newEntries.len:
@@ -45,22 +43,22 @@ proc diff_trees_rec(repoDir, oldTreeOid, newTreeOid, prefix: string,
         if takeOld:
             let oe = oldEntries[oi]
             inc oi
-            let key = join_key(prefix, oe.name)
+            let key = join_repo_key(prefix, oe.name)
             if oe.kind == TreeKindDir:
-                if filter_may_descend(filters, key):
+                if unscoped or filter_may_descend(filters, key):
                     diff_trees_rec(repoDir, oe.oid, "", key, filters, outDiffs)
-            elif filter_matches(filters, key):
+            elif unscoped or filter_matches(filters, key):
                 outDiffs.add(TreeDiffEntry(
                     path: key, oldPresent: true, newPresent: false,
                     oldOid: oe.oid, oldMode: entry_mode(oe.kind)))
         elif takeNew:
             let ne = newEntries[ni]
             inc ni
-            let key = join_key(prefix, ne.name)
+            let key = join_repo_key(prefix, ne.name)
             if ne.kind == TreeKindDir:
-                if filter_may_descend(filters, key):
+                if unscoped or filter_may_descend(filters, key):
                     diff_trees_rec(repoDir, "", ne.oid, key, filters, outDiffs)
-            elif filter_matches(filters, key):
+            elif unscoped or filter_matches(filters, key):
                 outDiffs.add(TreeDiffEntry(
                     path: key, oldPresent: false, newPresent: true,
                     newOid: ne.oid, newMode: entry_mode(ne.kind)))
@@ -69,35 +67,35 @@ proc diff_trees_rec(repoDir, oldTreeOid, newTreeOid, prefix: string,
             let ne = newEntries[ni]
             inc oi
             inc ni
-            let key = join_key(prefix, oe.name)
+            let key = join_repo_key(prefix, oe.name)
             if oe.kind == TreeKindDir and ne.kind == TreeKindDir:
-                if oe.oid != ne.oid and filter_may_descend(filters, key):
+                if oe.oid != ne.oid and (unscoped or filter_may_descend(filters, key)):
                     diff_trees_rec(repoDir, oe.oid, ne.oid, key, filters, outDiffs)
             elif oe.kind != TreeKindDir and ne.kind != TreeKindDir:
-                if (oe.oid != ne.oid or oe.kind != ne.kind) and filter_matches(filters, key):
+                if (oe.oid != ne.oid or oe.kind != ne.kind) and (unscoped or filter_matches(filters, key)):
                     outDiffs.add(TreeDiffEntry(
                         path: key, oldPresent: true, newPresent: true,
                         oldOid: oe.oid, newOid: ne.oid,
                         oldMode: entry_mode(oe.kind), newMode: entry_mode(ne.kind)))
             elif oe.kind == TreeKindDir:
-                if filter_may_descend(filters, key):
+                if unscoped or filter_may_descend(filters, key):
                     diff_trees_rec(repoDir, oe.oid, "", key, filters, outDiffs)
-                if filter_matches(filters, key):
+                if unscoped or filter_matches(filters, key):
                     outDiffs.add(TreeDiffEntry(
                         path: key, oldPresent: false, newPresent: true,
                         newOid: ne.oid, newMode: entry_mode(ne.kind)))
             else:
-                if filter_matches(filters, key):
+                if unscoped or filter_matches(filters, key):
                     outDiffs.add(TreeDiffEntry(
                         path: key, oldPresent: true, newPresent: false,
                         oldOid: oe.oid, oldMode: entry_mode(oe.kind)))
-                if filter_may_descend(filters, key):
+                if unscoped or filter_may_descend(filters, key):
                     diff_trees_rec(repoDir, "", ne.oid, key, filters, outDiffs)
 
 proc diff_trees*(repoDir, oldTreeOid, newTreeOid: string,
         filters: seq[string] = @[]): seq[TreeDiffEntry] {.gcsafe.} =
     result = @[]
-    diff_trees_rec(repoDir, oldTreeOid, newTreeOid, "", filters, result)
+    diff_trees_rec(resolve_repo_dir(repoDir), oldTreeOid, newTreeOid, "", filters, result)
 
 proc diff_commits*(repoDir: string, oldCommit, newCommit: COMMIT,
         filters: seq[string] = @[]): seq[TreeDiffEntry] {.gcsafe.} =
@@ -196,7 +194,7 @@ proc three_way_rec(repoDir, baseTree, ourTree, theirTree, prefix: string,
             inc ti
         if o == t or t == b:
             continue
-        let key = join_key(prefix, name)
+        let key = join_repo_key(prefix, name)
         if o == b:
             if not t.present:
                 if b.kind == TreeKindDir:
@@ -232,7 +230,7 @@ proc three_way_merge_trees*(repoDir, baseTreeOid, ourTreeOid,
     result.addModes = initTable[string, string]()
     result.deletes = @[]
     result.conflicts = @[]
-    three_way_rec(repoDir, baseTreeOid, ourTreeOid, theirTreeOid, "", result)
+    three_way_rec(resolve_repo_dir(repoDir), baseTreeOid, ourTreeOid, theirTreeOid, "", result)
     result.deletes.sort()
 
 proc tree_touches_path*(repoDir: string, commit: COMMIT, pathKey: string): bool {.gcsafe.} =
@@ -260,39 +258,36 @@ proc tree_touches_path*(repoDir: string, commit: COMMIT, pathKey: string): bool 
 proc collect_tree_diff_oids*(repoDir, baseTreeOid, targetTreeOid: string,
         knownTrees: var HashSet[string], outTrees: var seq[string],
         outBlobs: var HashSet[string]) {.gcsafe.} =
-    ## Collects only tree & blob OIDs present in `targetTreeOid` that differ from
-    ## `baseTreeOid` and are not already in `knownTrees`, skipping equal subtrees in O(1).
     if targetTreeOid.len == 0 or targetTreeOid == baseTreeOid or targetTreeOid in knownTrees:
         return
     knownTrees.incl(targetTreeOid)
     outTrees.add(targetTreeOid)
     let targetEntries = load_tree_node(repoDir, targetTreeOid)
-    var baseMap = initTable[string, TreeEntry]()
-    if baseTreeOid.len > 0:
-        for be in load_tree_node(repoDir, baseTreeOid):
-            baseMap[be.name] = be
+    let baseEntries = if baseTreeOid.len > 0: load_tree_node(repoDir, baseTreeOid) else: @[]
     for te in targetEntries:
-        if baseMap.hasKey(te.name):
-            let be = baseMap[te.name]
-            if be.kind == te.kind and be.oid == te.oid:
-                continue
+        let bIdx = find_sorted_index(baseEntries, te.name, it.name)
+        if bIdx >= 0 and baseEntries[bIdx].kind == te.kind and baseEntries[bIdx].oid == te.oid:
+            continue
         if te.kind == TreeKindDir:
-            let baseSub = if baseMap.hasKey(te.name) and baseMap[te.name].kind == TreeKindDir:
-                baseMap[te.name].oid else: ""
+            let baseSub = if bIdx >= 0 and baseEntries[bIdx].kind == TreeKindDir:
+                baseEntries[bIdx].oid else: ""
             collect_tree_diff_oids(repoDir, baseSub, te.oid, knownTrees, outTrees, outBlobs)
         else:
             outBlobs.incl(te.oid)
 
 proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe.} =
-    ## Replays newly fetched/pushed commits in parent-before-child order into `.Forrest/histories/`.
+    ## Replays newly fetched/pushed commits in parent-before-child order into
+    ## `.Forrest/histories/` using subtree-skipping `diff_commits` and parallel
+    ## `HistoryWriteBatch` (avoiding uncached per-path tree lookups and sequential mkdirs).
     if commitOids.len == 0:
         return
+    let dir = resolve_repo_dir(repoDir)
     var oidSet = initHashSet[string](max(16, commitOids.len))
     var loaded = initTable[string, COMMIT](max(16, commitOids.len))
     for oid in commitOids:
         if oid.len == 0 or oid in oidSet:
             continue
-        let r = load_commit_raw(repoDir, oid)
+        let r = load_commit_raw(dir, oid)
         if r.ok:
             oidSet.incl(oid)
             loaded[oid] = r.commit
@@ -308,39 +303,37 @@ proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe
         ordered.add(oid)
     for oid in commitOids:
         visit(oid)
+    var histBatch = init_history_write_batch(dir)
     for oid in ordered:
         let c = loaded[oid]
         if c.treeOid.len == 0:
-            merge_v1_histories_to_shards(repoDir, c.commitContent)
+            flush_history_batch(histBatch)
+            merge_v1_histories_to_shards(dir, c.commitContent)
             continue
         if c.parents.len == 0 or c.parents[0].len == 0:
             continue
-        let pLoaded = load_commit_raw(repoDir, c.parents[0])
-        if not pLoaded.ok:
-            continue
-        let pCommit = pLoaded.commit
-        if c.changes.len > 0:
-            for path, oids in c.changes.pairs:
-                let prev = lookup_commit_entry(repoDir, pCommit, path)
-                if oids.len == 0:
-                    preserve_deleted_history(repoDir, path, prev.oid, prev.mode)
-                else:
-                    let cur = lookup_commit_entry(repoDir, c, path)
-                    let curMode = if cur.found: cur.mode else: modeRegular
-                    append_path_history(repoDir, path, oids[^1], curMode, prev.oid, prev.mode)
-        else:
-            for d in diff_commits(repoDir, pCommit, c):
-                if not d.newPresent:
-                    preserve_deleted_history(repoDir, d.path, d.oldOid, d.oldMode)
-                else:
-                    append_path_history(repoDir, d.path, d.newOid, d.newMode, d.oldOid, d.oldMode)
+        let pCommit =
+            if loaded.hasKey(c.parents[0]): loaded[c.parents[0]]
+            else:
+                let pLoaded = load_commit_raw(dir, c.parents[0])
+                if not pLoaded.ok: continue
+                pLoaded.commit
+        for d in diff_commits(dir, pCommit, c):
+            if not d.newPresent:
+                queue_history_preserve_deleted(histBatch, d.path, d.oldOid, d.oldMode)
+            else:
+                queue_history_append(histBatch, d.path, d.newOid, d.newMode,
+                    d.oldOid, d.oldMode, dedupExisting = true)
+    flush_history_batch(histBatch)
 
 proc refresh_headtree_from_diffs*(repoDir, oldTreeOid, newTreeOid: string,
-        diffs: openArray[TreeDiffEntry], oldWasEmpty: bool = false) {.gcsafe.} =
+        diffs: openArray[TreeDiffEntry], oldWasEmpty: bool = false): HeadTree {.discardable, gcsafe.} =
     ## Incrementally updates `.Forrest/serialized/headtree.bin` from `diff_commits`
-    ## output without re-walking Merkle trees.
-    if newTreeOid.len == 0 or is_bare_repo(repoDir):
-        return
+    ## output without re-walking Merkle trees, returning the updated `HeadTree`.
+    if newTreeOid.len == 0:
+        return HeadTree()
+    if is_bare_repo(repoDir):
+        return HeadTree()
     var deltas = newSeqOfCap[HeadTreeDelta](diffs.len)
     for d in diffs:
         if not d.newPresent:
@@ -348,11 +341,8 @@ proc refresh_headtree_from_diffs*(repoDir, oldTreeOid, newTreeOid: string,
         else:
             var oidRaw: array[32, uint8]
             if not hex_to_raw32(d.newOid, oidRaw):
-                discard load_or_build_headtree(repoDir, newTreeOid)
-                return
+                return load_or_build_headtree(repoDir, newTreeOid)
             deltas.add(HeadTreeDelta(
-                path: d.path,
-                present: true,
-                oidRaw: oidRaw,
+                path: d.path, present: true, oidRaw: oidRaw,
                 modeByte: mode_to_byte(d.newMode)))
     update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)

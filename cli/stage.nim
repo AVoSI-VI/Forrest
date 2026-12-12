@@ -16,18 +16,13 @@ proc require_repo(): string =
     result = find_repo_dir()
     if result.len == 0: echo "not a Forrest repository"
 
-proc fs(repo, key: string): string =
-    worktree_file(worktree_root(repo), key)
-
 proc apply_staged_add(index: var Table[string, IndexEntry], key, oid, mode: string,
         hasHead: bool, ht: HeadTree, hIdx: int, conflictSet: HashSet[string]) =
     let normMode = normalize_mode(mode)
-    if hasHead and key notin conflictSet and hIdx >= 0:
-        var oidRaw: array[32, uint8]
-        if hex_to_raw32(oid, oidRaw) and ht.entries[hIdx].oidRaw == oidRaw and
-                ht.entries[hIdx].modeByte == mode_to_byte(normMode):
-            if index.hasKey(key): index.del(key)
-            return
+    if hasHead and key notin conflictSet and hIdx >= 0 and
+            headtree_entry_matches(ht.entries[hIdx], oid, normMode):
+        if index.hasKey(key): index.del(key)
+        return
     index[key] = IndexEntry(action: actionAdd, oid: oid, mode: normMode)
 
 proc head_entry_matches(repo, key, oid, normMode: string): bool =
@@ -42,7 +37,7 @@ proc head_entry_matches(repo, key, oid, normMode: string): bool =
 
 proc stage_add_cached*(repo: string, index: var Table[string, IndexEntry],
         cache: var StatCache, key: string): bool =
-    let native = fs(repo, key)
+    let native = worktree_file(worktree_root(repo), key)
     let st = lstat_entry(native)
     let hit = stat_matches(cache, key, st)
     var oid, mode: string
@@ -81,9 +76,6 @@ proc leaves_to_sorted_headtree(leaves: seq[TreeLeaf]): HeadTree =
 
 proc load_baseline_headtree(repo: string, filters: seq[string] = @[]): tuple[
         ht: HeadTree, hasHead: bool] =
-    ## Loads `HEAD` (or legacy `Forrest.json`) as a sorted `HeadTree` without
-    ## allocating a 524k hash table. Unscoped v2 repos read `headtree.bin` directly;
-    ## scoped filters use O(depth) Merkle tree lookups.
     let headOid = current_commit_oid(repo)
     if headOid.len > 0:
         result.hasHead = true
@@ -130,24 +122,6 @@ proc tracked_keys_for_clearing(ht: HeadTree, index: Table[string, IndexEntry]): 
     for path, entry in index.pairs:
         if entry.action == actionAdd: result.incl(path)
 
-proc record_stat_delta(deltas: var seq[StatCacheDelta], forceSave: var bool,
-        cache: SortedStatCache, scIdx: int, key: string, st: EntryStat, oid, mode: string) =
-    if not st.ok or st.isDir or oid.len == 0:
-        return
-    var oidRaw: array[32, uint8]
-    if not hex_to_raw32(oid, oidRaw):
-        return
-    let nextE = make_statcache_entry_raw(oidRaw, mode_to_byte(mode), st)
-    if scIdx >= 0 and cache.entries[scIdx].entry == nextE:
-        if is_racy_ts(cache.writtenSec, cache.writtenNsec, st):
-            forceSave = true
-        return
-    deltas.add(StatCacheDelta(path: key, present: true, entry: nextE))
-
-proc remove_stat_delta(deltas: var seq[StatCacheDelta], cache: SortedStatCache, key: string) =
-    if find_statcache_entry(cache, key) >= 0:
-        deltas.add(StatCacheDelta(path: key, present: false))
-
 proc stage_missing_tracked(root: string, index: var Table[string, IndexEntry],
         cache: SortedStatCache, statDeltas: var seq[StatCacheDelta], ht: HeadTree, dirKey: string,
         seenHead: seq[bool] = @[], seenIndex: HashSet[string] = initHashSet[string](),
@@ -173,7 +147,8 @@ proc collect_directory(root: string, matcher: ClearingMatcher, hasClearing: bool
     let start = worktree_file(root, dirKey)
     if start.len == 0 or not is_real_dir(start): return true
     result = true
-    let walked = walk_worktree_entries(root, dirKey, proc(d: string): bool = should_prune_dir(matcher, d))
+    var walked = walk_worktree_entries(root, dirKey, proc(d: string): bool = should_prune_dir(matcher, d))
+    let noWalkErrs = walked.errors.len == 0
     for err in walked.errors:
         echo err; result = false
     var seenHead = newSeq[bool](ht.entries.len)
@@ -183,7 +158,7 @@ proc collect_directory(root: string, matcher: ClearingMatcher, hasClearing: bool
             let hIdx = find_headtree_entry(ht, item.key)
             if hIdx >= 0: seenHead[hIdx] = true
             if index.len > 0 and index.hasKey(item.key): seenIndex.incl(item.key)
-        pending = walked.entries
+        pending = move(walked.entries)
     else:
         for item in walked.entries:
             let key = item.key
@@ -196,7 +171,7 @@ proc collect_directory(root: string, matcher: ClearingMatcher, hasClearing: bool
                 seenPending.incl(key)
             pending.add(item)
     stage_missing_tracked(root, index, cache, statDeltas, ht, dirKey,
-        seenHead, seenIndex, useSeen = (walked.errors.len == 0))
+        seenHead, seenIndex, useSeen = noWalkErrs)
 
 proc collect_add_one(root: string, matcher: ClearingMatcher, hasClearing: bool,
         index: var Table[string, IndexEntry], cache: SortedStatCache,
@@ -228,7 +203,6 @@ proc collect_add_one(root: string, matcher: ClearingMatcher, hasClearing: bool,
     true
 
 proc baseline_filters_for_add(root: string, paths: seq[string]): seq[string] =
-    ## Uses O(depth) scoped tree lookups when adding specific files/subtrees instead of `.`.
     result = @[]
     for raw in paths:
         let classed = classify_repo_path(raw, root)
@@ -339,10 +313,14 @@ proc unstage_paths*(paths: seq[string]) =
     serialize_and_write_index(index, repo)
     if failed: quit(QuitFailure)
 
-proc echo_sorted(prefix: string, paths: seq[string]) =
-    var ordered = paths
-    ordered.sort()
-    for path in ordered: echo prefix & path
+proc append_sorted_lines(buf: var string, prefix: string, paths: var seq[string]) =
+    if paths.len == 0:
+        return
+    paths.sort()
+    for path in paths:
+        buf.add(prefix)
+        buf.add(path)
+        buf.add('\n')
 
 proc show_status*() =
     ## shows staged, unstaged, and untracked paths
@@ -350,7 +328,8 @@ proc show_status*() =
     if repo.len == 0: quit(QuitFailure)
     let index = return_index_as_table(repo)
     let ht = load_baseline_headtree(repo).ht
-    let matcher = if has_clearing_file(repo): load_clearing_from(repo, tracked_keys_for_clearing(ht, index))
+    let hasClearing = has_clearing_file(repo)
+    let matcher = if hasClearing: load_clearing_from(repo, tracked_keys_for_clearing(ht, index))
                   else: ClearingMatcher()
     let root = worktree_root(repo)
     let cache = load_statcache_sorted(repo)
@@ -361,12 +340,8 @@ proc show_status*() =
         else:
             let hIdx = find_headtree_entry(ht, path)
             if hIdx < 0: stagedNew.add(path)
-            else:
-                var oidRaw: array[32, uint8]
-                let ok = hex_to_raw32(entry.oid, oidRaw)
-                if (not ok) or ht.entries[hIdx].oidRaw != oidRaw or
-                        ht.entries[hIdx].modeByte != mode_to_byte(entry.mode):
-                    stagedModified.add(path)
+            elif not headtree_entry_matches(ht.entries[hIdx], entry.oid, entry.mode):
+                stagedModified.add(path)
 
     var unstagedModified, untracked: seq[string] = @[]
     var hadError = false
@@ -385,7 +360,7 @@ proc show_status*() =
         if hIdx >= 0: seenHead[hIdx] = true
         let inIndex = index.len > 0 and index.hasKey(path)
         if inIndex: seenIndex.incl(path)
-        if path.len == 0 or path == "." or is_ignored(matcher, path, false): continue
+        if path.len == 0 or path == "." or (hasClearing and is_ignored(matcher, path, false)): continue
         let isTracked = (inIndex and index[path].action != actionDelete) or ((not inIndex) and hIdx >= 0)
         if not isTracked:
             when defined(posix):
@@ -438,13 +413,8 @@ proc show_status*() =
                 let e = index[path]
                 if e.oid != h.oid or normalize_mode(e.mode) != h.mode:
                     unstagedModified.add(path)
-            else:
-                let hIdx = int(trackedHeadIdx[si])
-                var hRaw: array[32, uint8]
-                let ok = hex_to_raw32(h.oid, hRaw)
-                if (not ok) or ht.entries[hIdx].oidRaw != hRaw or
-                        ht.entries[hIdx].modeByte != mode_to_byte(h.mode):
-                    unstagedModified.add(path)
+            elif not headtree_entry_matches(ht.entries[int(trackedHeadIdx[si])], h.oid, h.mode):
+                unstagedModified.add(path)
         except CatchableError as e:
             echo "cannot read " & path & ": " & e.msg; hadError = true
 
@@ -460,13 +430,18 @@ proc show_status*() =
             unstagedDeleted.add(path)
 
     apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
-    echo "Staged:"
-    echo_sorted("  new: ", stagedNew)
-    echo_sorted("  modified: ", stagedModified)
-    echo_sorted("  deleted: ", stagedDeleted)
-    echo "Unstaged:"
-    echo_sorted("  modified: ", unstagedModified)
-    echo_sorted("  deleted: ", unstagedDeleted)
-    echo "Untracked:"
-    echo_sorted("  ", untracked)
+    let totalLines = stagedNew.len + stagedModified.len + stagedDeleted.len +
+        unstagedModified.len + unstagedDeleted.len + untracked.len
+    var outBuf = newStringOfCap(64 + totalLines * 48)
+    outBuf.add("Staged:\n")
+    append_sorted_lines(outBuf, "  new: ", stagedNew)
+    append_sorted_lines(outBuf, "  modified: ", stagedModified)
+    append_sorted_lines(outBuf, "  deleted: ", stagedDeleted)
+    outBuf.add("Unstaged:\n")
+    append_sorted_lines(outBuf, "  modified: ", unstagedModified)
+    append_sorted_lines(outBuf, "  deleted: ", unstagedDeleted)
+    outBuf.add("Untracked:\n")
+    append_sorted_lines(outBuf, "  ", untracked)
+    stdout.write(outBuf)
+    flushFile(stdout)
     if hadError: quit(QuitFailure)

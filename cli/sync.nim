@@ -2,7 +2,7 @@ import std/[algorithm, httpclient, os, sets, strutils, tables, uri]
 
 import jsony
 
-import ../lib/[headcache, historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[historystore, objectcodec, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj, syncObj, tagObj]
 import base, branch, commitbase, data, hooks, merge, reflog, remote, stage, sync_http, treediff
 
@@ -20,20 +20,38 @@ proc resolve_local_remote_dir*(target: string): string =
     return absolutePath(target)
   ""
 
-proc copy_missing_tree_local(srcRepo, dstRepo, treeOid: string,
+proc copy_missing_tree_local(srcRepo: string, dstBatch: var SyncWriteBatch, treeOid: string,
     copiedTrees: var HashSet[string], copiedBlobs: var int) =
-  if treeOid.len == 0 or treeOid in copiedTrees or data.has_tree(treeOid, dstRepo):
+  if treeOid.len == 0 or treeOid in copiedTrees or has_sharded_in(dstBatch.treesDir, treeOid):
     return
   copiedTrees.incl(treeOid)
-  let raw = data.get_tree_raw(treeOid, srcRepo)
-  data.write_tree_raw(treeOid, raw, dstRepo)
+  let wire = data.get_wire_tree(treeOid, srcRepo)
+  let raw = decode_object(wire)
+  write_sync_tree(dstBatch, treeOid, wire, raw)
   for e in decode_tree_node(raw):
     if e.kind == TreeKindDir:
-      copy_missing_tree_local(srcRepo, dstRepo, e.oid, copiedTrees, copiedBlobs)
+      copy_missing_tree_local(srcRepo, dstBatch, e.oid, copiedTrees, copiedBlobs)
     else:
-      if not data.has_object(e.oid, dstRepo):
-        data.write_object_raw(e.oid, data.get_object(e.oid, srcRepo), dstRepo)
+      if not has_sharded_in(dstBatch.objectsDir, e.oid):
+        let bWire = data.get_wire_object(e.oid, srcRepo)
+        write_sync_blob(dstBatch, e.oid, bWire, decode_object(bWire))
         inc copiedBlobs
+
+proc save_fetched_refs_and_tags(repoDir, remoteName, branchFilter: string,
+    rBranches: Table[string, string], rTags: Table[string, TagObj]) =
+  var remoteRefs = return_remote_refs_as_table(repoDir)
+  var tracked = remoteRefs.getOrDefault(remoteName, initTable[string, string]())
+  for bName, bOid in rBranches.pairs:
+    if branchFilter.len == 0 or bName == branchFilter:
+      tracked[bName] = bOid
+  remoteRefs[remoteName] = tracked
+  serialize_and_write_remote_refs(remoteRefs, repoDir)
+  if rTags.len > 0:
+    var localTags = return_tags_as_table(repoDir)
+    for tName, tObj in rTags.pairs:
+      if not localTags.hasKey(tName):
+        localTags[tName] = tObj
+    serialize_and_write_tags(localTags, repoDir)
 
 proc sync_fetch_local*(repoDir, remoteName, target, branchFilter: string): SyncFetchResult =
   let srcRepo = resolve_local_remote_dir(target)
@@ -62,46 +80,36 @@ proc sync_fetch_local*(repoDir, remoteName, target, branchFilter: string): SyncF
       if tag.oid.len > 0:
         pending.add(tag.oid)
 
+  var wb = init_sync_write_batch(repoDir)
   var seen = initHashSet[string]()
   var copiedTrees = initHashSet[string]()
   var fetchedOids: seq[string] = @[]
   while pending.len > 0:
     let oid = pending.pop()
-    if oid.len == 0 or oid in seen or data.has_commit(oid, repoDir):
+    if oid.len == 0 or oid in seen or has_sharded_in(wb.commitsDir, oid):
       continue
     seen.incl(oid)
-    let raw = data.get_commit_objects(oid, srcRepo)
-    data.write_commit_raw(oid, raw, repoDir)
+    let cWire = data.get_wire_commit(oid, srcRepo)
+    let cRaw = decode_object(cWire)
+    write_sync_commit(wb, oid, cWire, cRaw)
     inc result.fetchedCommits
     fetchedOids.add(oid)
     let cObj = data.load_commit_obj(oid, repoDir)
     if cObj.treeOid.len > 0:
-      copy_missing_tree_local(srcRepo, repoDir, cObj.treeOid, copiedTrees, result.fetchedBlobs)
+      copy_missing_tree_local(srcRepo, wb, cObj.treeOid, copiedTrees, result.fetchedBlobs)
     else:
       for _, history in cObj.commitContent.pairs:
         for bOid in history:
-          if not data.has_object(bOid, repoDir):
-            data.write_object_raw(bOid, data.get_object(bOid, srcRepo), repoDir)
+          if not has_sharded_in(wb.objectsDir, bOid):
+            let bWire = data.get_wire_object(bOid, srcRepo)
+            write_sync_blob(wb, bOid, bWire, decode_object(bWire))
             inc result.fetchedBlobs
     for p in cObj.parents:
       if p.len > 0 and p notin seen:
         pending.add(p)
 
   replay_commit_histories(repoDir, fetchedOids)
-
-  var remoteRefs = return_remote_refs_as_table(repoDir)
-  var tracked = remoteRefs.getOrDefault(remoteName, initTable[string, string]())
-  for bName, bOid in rBranches.pairs:
-    if branchFilter.len == 0 or bName == branchFilter:
-      tracked[bName] = bOid
-  remoteRefs[remoteName] = tracked
-  serialize_and_write_remote_refs(remoteRefs, repoDir)
-  if rTags.len > 0:
-    var localTags = return_tags_as_table(repoDir)
-    for tName, tObj in rTags.pairs:
-      if not localTags.hasKey(tName):
-        localTags[tName] = tObj
-    serialize_and_write_tags(localTags, repoDir)
+  save_fetched_refs_and_tags(repoDir, remoteName, branchFilter, rBranches, rTags)
 
 proc sync_fetch_http*(repoDir, remoteName, rawUrl, branchFilter, token: string): SyncFetchResult =
   let baseUrl = normalize_http_remote(rawUrl)
@@ -165,20 +173,7 @@ proc sync_fetch_http*(repoDir, remoteName, rawUrl, branchFilter, token: string):
     return
   result.fetchedBlobs = tb.blobs
   replay_commit_histories(repoDir, fetchedOids)
-
-  var remoteRefs = return_remote_refs_as_table(repoDir)
-  var tracked = remoteRefs.getOrDefault(remoteName, initTable[string, string]())
-  for bName, bOid in result.refs.branches.pairs:
-    if branchFilter.len == 0 or bName == branchFilter:
-      tracked[bName] = bOid
-  remoteRefs[remoteName] = tracked
-  serialize_and_write_remote_refs(remoteRefs, repoDir)
-  if result.refs.tags.len > 0:
-    var localTags = return_tags_as_table(repoDir)
-    for tName, tObj in result.refs.tags.pairs:
-      if not localTags.hasKey(tName):
-        localTags[tName] = tObj
-    serialize_and_write_tags(localTags, repoDir)
+  save_fetched_refs_and_tags(repoDir, remoteName, branchFilter, result.refs.branches, result.refs.tags)
 
 proc sync_fetch*(repoDir, remoteName, branchFilter, explicitToken: string): SyncFetchResult =
   let remotes = remote.list_remotes(repoDir)
@@ -264,15 +259,19 @@ proc clone_http_sparse*(repoDir, remoteAlias, rawUrl: string, rawPaths: seq[stri
   let checkErr = base.validate_tree_materialization(root, sparseKeys, refs.sparse_modes)
   if checkErr.len > 0:
     return checkErr
-  var cache = init_statcache()
+  var scEntries = newSeqOfCap[SortedStatEntry](sparseKeys.len)
   for pathKey in sparseKeys:
     let oid = refs.sparse_oids[pathKey][^1]
     let mode = mode_of(refs.sparse_modes, pathKey)
     let err = base.write_worktree_entry(repoDir, pathKey, data.get_object(oid, repoDir), mode)
     if err.len > 0:
       return err
-    record_stat(cache, pathKey, worktree_file(root, pathKey), oid, mode)
-  save_statcache(repoDir, cache)
+    let st = lstat_entry(worktree_file(root, pathKey))
+    let sce = make_statcache_entry(oid, mode, st)
+    if st.ok and not st.isDir and sce.hasOid:
+      scEntries.add(SortedStatEntry(path: pathKey, entry: sce))
+  var sc = SortedStatCache(entries: scEntries)
+  discard save_sorted_statcache(repoDir, sc)
   ""
 
 proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[output, error: string] =
@@ -293,27 +292,7 @@ proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[ou
 
   let ourOid = current_commit_oid(repoDir)
   if ourOid.len == 0:
-    let theirCommit = get_commit(theirOid, repoDir)
-    let leaves =
-      if theirCommit.treeOid.len > 0: headtree_to_leaves(load_or_build_headtree(repoDir, theirCommit.treeOid))
-      else: walk_commit_entries(repoDir, theirCommit)
-    var theirKeys = newSeqOfCap[string](leaves.len)
-    var theirModes = initTable[string, string]()
-    for leaf in leaves:
-      theirKeys.add(leaf.path)
-      if is_symlink_mode(leaf.mode):
-        theirModes[leaf.path] = modeSymlink
-    let root = worktree_root(repoDir)
-    let checkErr = base.validate_tree_materialization(root, theirKeys, theirModes)
-    if checkErr.len > 0:
-      return ("", checkErr)
-    var cache = init_statcache()
-    for leaf in leaves:
-      let err = base.write_worktree_entry(repoDir, leaf.path, data.get_object(leaf.oid, repoDir), leaf.mode)
-      if err.len > 0:
-        return ("", err)
-      record_stat(cache, leaf.path, worktree_file(root, leaf.path), leaf.oid, leaf.mode)
-    save_statcache(repoDir, cache)
+    branch.switch_to_commit(theirOid, "", repoDir)
     serialize_and_write_deleted(@[], repoDir)
     update_head_oid(theirOid, repoDir)
     record_reflog("", theirOid, current_ref_label(repoDir),
@@ -388,21 +367,24 @@ proc sync_push*(repoDir, remoteName, branchArg, explicitToken: string,
       return ("", "pre-push hook failed")
     if remoteOid.len > 0 and not force and not commitbase.is_ancestor(repoDir, remoteOid, localOid):
       return ("", "non-fast-forward push rejected (use --force to override)")
+    var wb = init_sync_write_batch(dstRepo)
     var copiedTrees = initHashSet[string]()
     var pushedOids: seq[string] = @[]
     var dummyBlobs = 0
     for oid in commitbase.ancestors(repoDir, localOid):
-      if not data.has_commit(oid, dstRepo):
-        data.write_commit_raw(oid, data.get_commit_objects(oid, repoDir), dstRepo)
+      if not has_sharded_in(wb.commitsDir, oid):
+        let cWire = data.get_wire_commit(oid, repoDir)
+        write_sync_commit(wb, oid, cWire, decode_object(cWire))
         pushedOids.add(oid)
         let cObj = get_commit(oid, repoDir)
         if cObj.treeOid.len > 0:
-          copy_missing_tree_local(repoDir, dstRepo, cObj.treeOid, copiedTrees, dummyBlobs)
+          copy_missing_tree_local(repoDir, wb, cObj.treeOid, copiedTrees, dummyBlobs)
         else:
           for _, hist in cObj.commitContent.pairs:
             for bOid in hist:
-              if not data.has_object(bOid, dstRepo):
-                data.write_object_raw(bOid, data.get_object(bOid, repoDir), dstRepo)
+              if not has_sharded_in(wb.objectsDir, bOid):
+                let bWire = data.get_wire_object(bOid, repoDir)
+                write_sync_blob(wb, bOid, bWire, decode_object(bWire))
     replay_commit_histories(dstRepo, pushedOids)
     dstBranches[targetBranch] = localOid
     serialize_and_write_branch(dstBranches, dstRepo)

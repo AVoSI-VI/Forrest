@@ -1,36 +1,14 @@
-import std/[atomics, os, strutils]
+import std/os
 
 import zippy
 
+import binio
+
+export next_tmp_seq, oid_shard_byte, shard_hex_name
+
 const
     frzMagic* = "FRZ1"
-    ShardHexDigits* = "0123456789abcdef"
-
-var atomicTmpSeq: Atomic[int]
-
-proc next_tmp_seq*(): int {.inline, gcsafe.} =
-    atomicTmpSeq.fetchAdd(1)
-
-proc hex_nibble_byte(ch: char): int {.inline, gcsafe.} =
-    if ch >= '0' and ch <= '9':
-        return ord(ch) - ord('0')
-    if ch >= 'a' and ch <= 'f':
-        return ord(ch) - ord('a') + 10
-    -1
-
-proc oid_shard_byte*(oid: string): int {.inline, gcsafe.} =
-    if oid.len < 3:
-        return -1
-    let hi = hex_nibble_byte(oid[0])
-    let lo = hex_nibble_byte(oid[1])
-    if hi < 0 or lo < 0:
-        return -1
-    (hi shl 4) or lo
-
-proc shard_hex_name*(b: uint8): string {.inline, gcsafe.} =
-    result = newString(2)
-    result[0] = ShardHexDigits[int(b shr 4)]
-    result[1] = ShardHexDigits[int(b and 0x0f'u8)]
+    ShardHexDigits* = LowerHexDigits
 
 proc encode_object*(raw: string, compressOn: bool): string {.gcsafe.} =
     ## `FRZ1` plus zlib when compression is on. Otherwise the raw bytes.
@@ -39,13 +17,26 @@ proc encode_object*(raw: string, compressOn: bool): string {.gcsafe.} =
     frzMagic & zippy.compress(raw, dataFormat = dfZlib)
 
 proc decode_object*(stored: string): string {.gcsafe.} =
-    ## Reverses `encode_object`. Legacy plaintext, including a false `FRZ1` prefix, is returned as-is.
-    if stored.len >= frzMagic.len and stored.startsWith(frzMagic):
+    ## Reverses `encode_object` using zero-copy pointer decompression.
+    ## Legacy plaintext, including a false `FRZ1` prefix, is returned as-is.
+    if stored.len >= frzMagic.len and has_magic4(stored, frzMagic):
+        let payloadLen = stored.len - frzMagic.len
         try:
-            return zippy.uncompress(stored[frzMagic.len .. ^1], dataFormat = dfZlib)
+            if payloadLen == 0:
+                return zippy.uncompress("", dataFormat = dfZlib)
+            return zippy.uncompress(unsafeAddr stored[frzMagic.len], payloadLen, dataFormat = dfZlib)
         except CatchableError:
             return stored
     stored
+
+proc is_valid_frz_wire*(stored: string): bool {.inline, gcsafe.} =
+    ## True when `stored` carries an `FRZ1` magic prefix plus a valid 2-byte zlib header.
+    if stored.len < 10 or not has_magic4(stored, frzMagic):
+        return false
+    let cmf = uint8(stored[4])
+    let flg = uint8(stored[5])
+    (cmf and 0x0f'u8) == 8'u8 and (cmf shr 4) <= 7'u8 and
+        (((uint16(cmf) shl 8) + uint16(flg)) mod 31'u16) == 0'u16
 
 proc kind_sharded_path*(kindDir, oid: string): string {.inline, gcsafe.} =
     if oid.len >= 3:
@@ -65,39 +56,42 @@ proc has_sharded_in*(kindDir, oid: string): bool {.inline, gcsafe.} =
 proc write_object_atomic*(dest, payload: string, pid, workerId, seqNo: int) {.gcsafe.} =
     ## Writes an immutable content-addressed object via unique temp-and-rename so
     ## concurrent writers hashing identical blobs never race or corrupt the object.
-    let tmp = dest & ".tmp." & $pid & "." & $workerId & "." & $seqNo
+    let tmp = make_tmp_path(dest, pid, workerId, seqNo)
     try:
         writeFile(tmp, payload)
     except CatchableError:
-        if fileExists(tmp):
-            try:
-                removeFile(tmp)
-            except CatchableError:
-                discard
+        cleanup_tmp_file(tmp)
         raise
     try:
         moveFile(tmp, dest)
     except CatchableError:
-        if fileExists(tmp):
-            try:
-                removeFile(tmp)
-            except CatchableError:
-                discard
+        cleanup_tmp_file(tmp)
         if not fileExists(dest):
             raise
 
 proc has_sharded_kind*(repoDir, kind, oid: string): bool {.gcsafe.} =
     has_sharded_in(repoDir / kind, oid)
 
-proc read_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
+proc read_stored_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
     let kindDir = repoDir / kind
     let sharded = kind_sharded_path(kindDir, oid)
     if sharded.len > 0 and fileExists(sharded):
-        return decode_object(readFile(sharded))
+        return readFile(sharded)
     let legacy = kind_legacy_path(kindDir, oid)
     if fileExists(legacy):
-        return decode_object(readFile(legacy))
+        return readFile(legacy)
     raise newException(IOError, "cannot open: " & oid)
+
+proc read_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
+    decode_object(read_stored_sharded_kind(repoDir, kind, oid))
+
+proc read_wire_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
+    ## Returns `FRZ1`-compressed wire bytes directly when already compressed on disk,
+    ## avoiding redundant `uncompress` + `compress` round-trips during HTTP sync.
+    let stored = read_stored_sharded_kind(repoDir, kind, oid)
+    if is_valid_frz_wire(stored):
+        return stored
+    encode_object(decode_object(stored), true)
 
 proc write_sharded_kind*(repoDir, kind, oid, raw: string, compressOn: bool) {.gcsafe.} =
     let kindDir = repoDir / kind
@@ -108,3 +102,16 @@ proc write_sharded_kind*(repoDir, kind, oid, raw: string, compressOn: bool) {.gc
     createDir(parentDir(dest))
     write_object_atomic(dest, encode_object(raw, compressOn),
         getCurrentProcessId(), 0, next_tmp_seq())
+
+proc write_verified_sharded_in*(kindDir, oid, wire, raw: string, compressOn: bool,
+        ensured: var set[uint8], pid: int) {.gcsafe.} =
+    ## Writes a hash-verified object into `kindDir`, reusing `wire` directly when
+    ## compression is enabled and `wire` is already in `FRZ1` format.
+    if has_sharded_in(kindDir, oid):
+        return
+    ensure_shard_dir(kindDir, oid, ensured)
+    let sharded = kind_sharded_path(kindDir, oid)
+    let dest = if sharded.len > 0: sharded else: kind_legacy_path(kindDir, oid)
+    let payload = if compressOn and is_valid_frz_wire(wire): wire
+                  else: encode_object(raw, compressOn)
+    write_object_atomic(dest, payload, pid, 0, next_tmp_seq())

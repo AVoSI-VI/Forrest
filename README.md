@@ -8,30 +8,48 @@ Forrest is a fast, Git-inspired version control system written in Nim that treat
 
 ## Why Forrest?
 
-Git is great at what it does, but working with single files inside massive repositories can get painfully slow when the entire repository tree is treated as one giant snapshot. Forrest tracks per-file object IDs (`OID`s) directly, keeping single-file history lookups, file rollbacks, sparse single-file clones, and commits snappy even in repositories with tens of millions of files (original Python benchmarks completed commits in under 30 seconds on a 25-million-file repo, and the Nim rewrite takes it further with sharded, compressed object storage).
+Git is great at what it does, but working with single files inside massive repositories can get painfully slow when the entire repository tree is treated as one giant snapshot. Forrest tracks per-file object IDs (`OID`s) directly, keeping single-file history lookups, file rollbacks, sparse single-file clones, and commits snappy even in repositories with tens of millions of files.
 
 ## Benchmarks
 
-Head-to-head comparison of **Forrest 1.0.2** vs **Git 2.43.0** on the Linux kernel worktree (`torvalds/linux`, **97,401 entries**: 97,295 regular files, 6,336 directories, 94 file symlinks, 12 directory symlinks, ~1.68 GB). Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, with default configuration for both tools (median of 3 runs):
+Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, comparing **Forrest 1.0.2** vs **Git 2.43.0** with default configuration for both tools (median of 3 runs).
+
+### Linux Kernel (`torvalds/linux` — 97,401 entries, 1.68 GB)
+
+97,295 regular files, 6,336 directories, 94 file symlinks, and 12 directory symlinks:
 
 | Task | Git 2.43.0 (s) | Forrest 1.0.2 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `init` | 0.000 | 0.000 | — | 3.89 | 3.87 |
-| `add .` (97,401 entries) | 18.210 | **8.770** | **0.48x** | 40.07 | 394.40 |
-| `status` (everything staged) | 0.160 | 0.530 | 3.31x | 39.77 | 118.15 |
-| `commit` (initial, 97,401 entries) | 5.320 | **0.820** | **0.15x** | 106.86 | 163.29 |
-| `status` (clean) | 0.150 | 0.500 | 3.33x | 29.81 | 100.76 |
-| `diff` (1 dirty file, `init/main.c`) | 0.010 | **0.000** | **<0.5x** | 29.61 | 4.69 |
-| `add` (1 file, `init/main.c`) | 0.070 | 0.170 | 2.43x | 29.34 | 72.97 |
-| `status` (1 file staged) | 0.220 | 0.500 | 2.27x | 29.85 | 100.91 |
-| `commit` (1 file) | 0.070 | **0.000** | **<0.1x** | 30.09 | 4.67 |
-| `log --oneline -5` | 0.000 | 0.000 | — | 4.60 | 4.19 |
-| `diff HEAD~1 HEAD -- init/main.c` | 0.000 | 0.000 | — | 5.06 | 5.50 |
+| `init` | 0.010 | **0.000** | — | 3.90 | 3.36 |
+| `add .` (97,401 entries) | 22.990 | **8.790** | **0.38x** | 39.80 | 391.11 |
+| `status` (everything staged) | 0.330 | 0.350 | 1.06x | 39.74 | 125.27 |
+| `commit` (initial, 97,401 entries) | 8.590 | **0.920** | **0.11x** | 106.88 | 206.83 |
+| `status` (clean) | 0.170 | 0.190 | 1.12x | 29.95 | 78.73 |
+| `diff` (1 dirty file, `init/main.c`) | 0.010 | **0.000** | **<0.5x** | 29.63 | **4.06** |
+| `add` (1 file, `init/main.c`) | 0.250 | **0.140** | **0.56x** | 29.52 | 43.11 |
+| `status` (1 file staged) | 0.280 | **0.200** | **0.71x** | 29.89 | 78.79 |
+| `commit` (1 file) | 0.360 | **0.020** | **0.06x** | 30.02 | 32.44 |
+| `log --oneline -5` | 0.000 | 0.000 | — | 4.77 | **3.59** |
+| `diff HEAD~1 HEAD -- init/main.c` | 0.000 | 0.000 | — | 5.16 | **4.07** |
 
-**Metadata directory size** (after 2 commits, loose objects, 0 packs):
+- **Metadata directory size** (2 commits, loose objects): **Forrest `.Forrest`** `335.2 MiB` vs **Git `.git`** `369.8 MiB` (**9.4% smaller**).
 
-- **Git `.git`**: `369.8 MiB` (`387,748,733` bytes, 103,094 files)
-- **Forrest `.Forrest`**: **`327.9 MiB`** (`343,853,735` bytes, 103,076 files — **11.3% smaller**)
+### Chromium (`chromium/src` — 524,604 entries, 4.57 GB)
+
+524,584 regular files, 47,531 directories, 19 file symlinks, and 1 directory symlink across `100`, `1,000`, and `10,000` clustered (`c*`) and repo-wide scattered (`s*`) multi-file edits:
+
+| Task | Git 2.43.0 (s) | Forrest 1.0.2 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `add .` (524,604 entries) | 169.770 | **61.690** | **0.36x** | 182.24 | 1,858.43 |
+| `commit` (initial, + Git `104s` auto-gc) | 32.190 | **7.100** | **0.22x** | 462.81 | 1,293.88 |
+| `status` (clean, 524,604 entries) | 1.080 | 1.330 | 1.23x | 183.81 | 516.54 |
+| `add .` (`c100` / `s100`, 100 dirty) | 2.450 / 2.530 | **1.450 / 1.430** | **0.59x / 0.57x** | 183.73 | 440.64 |
+| `commit` (`c100`, 100 clustered files) | 1.440 | **0.520** | **0.36x** | 185.27 | 217.61 |
+| `diff HEAD~1 HEAD` (`c1000`, 1,000 files) | 0.030 | **0.030** | **1.00x** | 18.18 | **6.88** |
+| `add .` (`c10000` / `s10000`, 10,000 dirty) | 2.190 / 2.590 | **1.600 / 1.730** | **0.73x / 0.67x** | 183.68 | 457.32 |
+| `commit` (`c10000`, 10,000 clustered files) | 1.620 | **0.970** | **0.60x** | 184.46 | 235.16 |
+| `commit` (`s10000`, 10,000 scattered files) | 2.290 (+2.69s gc) | 4.540 | 1.98x (**0.91x** w/ gc) | 685.55 | **302.13** |
+| `diff HEAD~1 HEAD` (`s10000`, 10,000 files) | 0.820 | 1.050 | 1.28x | 602.29 | **40.06** |
 
 ## Quick Start (CLI)
 

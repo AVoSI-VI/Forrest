@@ -3,7 +3,7 @@ import std/[algorithm, os, sets, strutils, tables, times]
 when defined(posix):
     import std/posix
 
-import filehasher, indexcodec, objectcodec, repopath
+import filehasher, indexcodec, repopath
 
 const
     FrscMagic = "FRSC"
@@ -60,8 +60,7 @@ proc entry_mode*(e: StatCacheEntry): string {.inline, gcsafe.} =
 proc make_statcache_entry_raw*(oidRaw: array[32, uint8], modeByte: uint8,
         st: EntryStat): StatCacheEntry {.inline, gcsafe.} =
     StatCacheEntry(
-        oidRaw: oidRaw,
-        modeByte: if modeByte == ModeByteSymlink: ModeByteSymlink else: ModeByteRegular,
+        oidRaw: oidRaw, modeByte: normalize_mode_byte(modeByte),
         hasOid: true, size: st.size, mtimeSec: st.mtimeSec, mtimeNsec: st.mtimeNsec,
         ino: st.ino, dev: st.dev)
 
@@ -92,7 +91,6 @@ proc stat_entry_matches*(e: StatCacheEntry, st: EntryStat): bool {.inline, gcsaf
 
 when defined(posix):
     proc lstat_cstr*(path: cstring): EntryStat {.inline, gcsafe.} =
-        ## Zero-allocation POSIX `lstat` wrapper shared by sequential and worker scans.
         if path.isNil or path[0] == '\0':
             return EntryStat(ok: false)
         var st: Stat
@@ -115,8 +113,6 @@ when defined(posix):
             result.mtimeNsec = 0'i32
 
 proc lstat_entry*(path: string): EntryStat {.gcsafe.} =
-    ## Inspects a path via `lstat` (or Windows non-following handle query) without
-    ## dereferencing symlinks or opening file contents.
     if path.len == 0:
         return EntryStat(ok: false)
     when defined(posix):
@@ -161,11 +157,9 @@ proc encode_sorted_statcache_bin*(cache: SortedStatCache): string =
         if not e.hasOid:
             continue
         put_str_u32(result, item.path)
-        put_u8(result, if e.modeByte == ModeByteSymlink: ModeByteSymlink else: ModeByteRegular)
+        put_u8(result, normalize_mode_byte(e.modeByte))
         put_u8(result, 1'u8)
-        let prevLen = result.len
-        result.setLen(prevLen + 32)
-        copyMem(addr result[prevLen], unsafeAddr e.oidRaw[0], 32)
+        put_raw32(result, e.oidRaw)
         put_i64(result, e.size)
         put_i64(result, e.mtimeSec)
         put_i32(result, e.mtimeNsec)
@@ -184,24 +178,8 @@ proc to_sorted_statcache(cache: StatCache): SortedStatCache =
 proc encode_statcache_bin*(cache: StatCache): string =
     encode_sorted_statcache_bin(to_sorted_statcache(cache))
 
-proc sort_dedup_by_path[T](items: openArray[T]): seq[T] =
-    var indexed = newSeqOfCap[tuple[idx: int, item: T]](items.len)
-    for i, item in items:
-        if item.path.len > 0:
-            indexed.add((i, item))
-    indexed.sort(proc(a, b: tuple[idx: int, item: T]): int =
-        result = cmp(a.item.path, b.item.path)
-        if result == 0:
-            result = cmp(a.idx, b.idx))
-    result = newSeqOfCap[T](indexed.len)
-    for pair in indexed:
-        if result.len > 0 and result[^1].path == pair.item.path:
-            result[^1] = pair.item
-        else:
-            result.add(pair.item)
-
 proc decode_statcache_sorted*(raw: string): SortedStatCache =
-    if raw.len < 24 or raw[0 .. 3] != FrscMagic:
+    if raw.len < 24 or not has_magic4(raw, FrscMagic):
         raise newException(ValueError, "invalid statcache.bin magic")
     var pos = 4
     let ver = read_u32(raw, pos)
@@ -214,8 +192,7 @@ proc decode_statcache_sorted*(raw: string): SortedStatCache =
         raise newException(ValueError, "invalid statcache.bin entry count")
     result.entries = newSeqOfCap[SortedStatEntry](count)
     var needsSort = false
-    for i in 0 ..< count:
-        discard i
+    for _ in 0 ..< count:
         let path = read_str_u32(raw, pos)
         let modeByte = read_u8(raw, pos)
         let oidKind = read_u8(raw, pos)
@@ -225,10 +202,7 @@ proc decode_statcache_sorted*(raw: string): SortedStatCache =
         of 0'u8:
             hasOid = false
         of 1'u8:
-            if pos + 32 > raw.len:
-                raise newException(ValueError, "truncated raw OID in statcache.bin")
-            copyMem(addr oidRaw[0], unsafeAddr raw[pos], 32)
-            pos += 32
+            oidRaw = read_raw32(raw, pos, "truncated raw OID in statcache.bin")
             hasOid = true
         of 2'u8:
             let n = int(read_u16(raw, pos))
@@ -246,8 +220,7 @@ proc decode_statcache_sorted*(raw: string): SortedStatCache =
             if result.entries.len > 0 and cmp(result.entries[^1].path, path) >= 0:
                 needsSort = true
             result.entries.add(SortedStatEntry(path: path, entry: StatCacheEntry(
-                oidRaw: oidRaw,
-                modeByte: if modeByte == ModeByteSymlink: ModeByteSymlink else: ModeByteRegular,
+                oidRaw: oidRaw, modeByte: normalize_mode_byte(modeByte),
                 hasOid: true, size: size, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec,
                 ino: ino, dev: dev)))
     if pos != raw.len:
@@ -293,25 +266,16 @@ proc load_statcache_sorted*(repoDir: string): SortedStatCache =
 proc load_statcache*(repoDir: string): StatCache =
     sorted_to_table_statcache(load_statcache_sorted(repoDir))
 
-proc find_statcache_entry*(cache: SortedStatCache, path: string): int {.gcsafe.} =
-    var lo = 0
-    var hi = cache.entries.len - 1
-    while lo <= hi:
-        let mid = (lo + hi) shr 1
-        let c = cmp(cache.entries[mid].path, path)
-        if c == 0: return mid
-        elif c < 0: lo = mid + 1
-        else: hi = mid - 1
-    -1
+proc find_statcache_entry*(cache: SortedStatCache, path: string): int {.inline, gcsafe.} =
+    find_sorted_index(cache.entries, path, it.path)
 
-proc save_sorted_statcache*(repoDir: string, cache: var SortedStatCache) =
+proc save_sorted_statcache*(repoDir: string, cache: var SortedStatCache): bool {.discardable.} =
     let path = statcache_path(repoDir)
     let parent = parentDir(path)
     if parent.len > 0:
         createDir(parent)
-    let tmp = path & ".tmp." & $getCurrentProcessId() & "." & $next_tmp_seq()
+    let tmp = make_tmp_path(path)
     try:
-        # Probe filesystem clock via temp file lstat so coarse timestamps never lag wall time.
         writeFile(tmp, "")
         let probe = lstat_entry(tmp)
         if probe.ok:
@@ -323,17 +287,42 @@ proc save_sorted_statcache*(repoDir: string, cache: var SortedStatCache) =
             cache.writtenNsec = int32(nowT.nanosecond)
         writeFile(tmp, encode_sorted_statcache_bin(cache))
         moveFile(tmp, path)
+        true
     except CatchableError:
-        if fileExists(tmp):
-            try: removeFile(tmp)
-            except CatchableError: discard
+        cleanup_tmp_file(tmp)
+        false
 
 proc save_statcache*(repoDir: string, cache: var StatCache) =
     var sorted = to_sorted_statcache(cache)
-    save_sorted_statcache(repoDir, sorted)
-    cache.writtenSec = sorted.writtenSec
-    cache.writtenNsec = sorted.writtenNsec
-    cache.dirty = false
+    if save_sorted_statcache(repoDir, sorted):
+        cache.writtenSec = sorted.writtenSec
+        cache.writtenNsec = sorted.writtenNsec
+        cache.dirty = false
+
+proc record_stat_delta_raw*(deltas: var seq[StatCacheDelta], forceSave: var bool,
+        cache: SortedStatCache, scIdx: int, key: string, st: EntryStat,
+        oidRaw: array[32, uint8], modeByte: uint8) {.inline, gcsafe.} =
+    if not st.ok or st.isDir:
+        return
+    let nextE = make_statcache_entry_raw(oidRaw, modeByte, st)
+    if scIdx >= 0 and cache.entries[scIdx].entry == nextE:
+        if is_racy_ts(cache.writtenSec, cache.writtenNsec, st):
+            forceSave = true
+        return
+    deltas.add(StatCacheDelta(path: key, present: true, entry: nextE))
+
+proc record_stat_delta*(deltas: var seq[StatCacheDelta], forceSave: var bool,
+        cache: SortedStatCache, scIdx: int, key: string, st: EntryStat,
+        oid, mode: string) {.inline, gcsafe.} =
+    if not st.ok or st.isDir or oid.len == 0:
+        return
+    var oidRaw: array[32, uint8]
+    if hex_to_raw32(oid, oidRaw):
+        record_stat_delta_raw(deltas, forceSave, cache, scIdx, key, st, oidRaw, mode_to_byte(mode))
+
+proc remove_stat_delta*(deltas: var seq[StatCacheDelta], cache: SortedStatCache, key: string) {.inline, gcsafe.} =
+    if find_statcache_entry(cache, key) >= 0:
+        deltas.add(StatCacheDelta(path: key, present: false))
 
 proc apply_statcache_deltas*(cache: SortedStatCache,
         deltas: openArray[StatCacheDelta]): SortedStatCache =
@@ -370,7 +359,7 @@ proc apply_statcache_deltas_and_save*(repoDir: string, cache: SortedStatCache,
     if deltas.len == 0 and not forceWrite:
         return
     var merged = apply_statcache_deltas(cache, deltas)
-    save_sorted_statcache(repoDir, merged)
+    discard save_sorted_statcache(repoDir, merged)
 
 proc is_racy*(cache: StatCache, st: EntryStat): bool =
     is_racy_ts(cache.writtenSec, cache.writtenNsec, st)
@@ -392,10 +381,11 @@ proc record_stat_from_raw*(cache: var StatCache, key: string, st: EntryStat,
     if not st.ok or st.isDir:
         return
     let next = make_statcache_entry_raw(oidRaw, modeByte, st)
-    if cache.entries.hasKey(key) and cache.entries[key] == next:
-        if is_racy(cache, st):
-            cache.dirty = true
-        return
+    cache.entries.withValue(key, ep):
+        if ep[] == next:
+            if is_racy(cache, st):
+                cache.dirty = true
+            return
     cache.entries[key] = next
     cache.dirty = true
 
@@ -428,24 +418,25 @@ proc prune_statcache*(cache: var StatCache, keepKeys: HashSet[string]) =
 
 proc cached_has_symlink_ancestor*(worktree, key: string,
         dirCache: var Table[string, bool]): bool =
-    var rel = key.replace('\\', '/')
-    if rel.startsWith("./"): rel = rel[2 .. ^1]
-    if rel.len == 0 or rel == ".": return false
-    let parts = rel.split('/')
-    if parts.len <= 1: return false
-    var prefix = ""
+    let rel = if '\\' in key: key.replace('\\', '/') else: key
+    let startPos = if rel.len >= 2 and rel[0] == '.' and rel[1] == '/': 2 else: 0
+    if rel.len - startPos <= 1: return false
     var cur = worktree
-    for i in 0 ..< parts.len - 1:
-        let seg = parts[i]
-        if seg.len == 0 or seg == ".": continue
-        prefix = if prefix.len == 0: seg else: prefix & "/" & seg
-        cur = cur / seg
-        if dirCache.hasKey(prefix):
-            if dirCache[prefix]: return true
-        else:
-            let isLink = symlinkExists(cur)
-            dirCache[prefix] = isLink
-            if isLink: return true
+    var i = startPos
+    while i < rel.len:
+        var j = i
+        while j < rel.len and rel[j] != '/': inc j
+        if j >= rel.len: break
+        if j > i and not (j - i == 1 and rel[i] == '.'):
+            let prefix = rel[startPos ..< j]
+            cur = cur / rel[i ..< j]
+            dirCache.withValue(prefix, bp):
+                if bp[]: return true
+            do:
+                let isLink = symlinkExists(cur)
+                dirCache[prefix] = isLink
+                if isLink: return true
+        i = j + 1
     false
 
 proc resolve_worktree_oid*(cache: var StatCache, key, nativePath: string,
