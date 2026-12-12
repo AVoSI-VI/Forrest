@@ -41,6 +41,9 @@ jobs:
           ./scripts/check-lines.sh
           ./scripts/check-git-guards.sh
 
+      - name: Install dependencies
+        run: nimble install --depsOnly --accept
+
       - name: Compiler checks
         run: |
           nim check --warnings:on --hints:off --threads:on Forrest.nim

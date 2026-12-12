@@ -1,7 +1,7 @@
-import std/[os, strutils]
+import std/os
 
 when defined(windows):
-    import std/widestrs
+    import std/[strutils, widestrs]
 
 import checksums/sha3
 
