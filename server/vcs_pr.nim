@@ -2,7 +2,7 @@ import std/[algorithm, os, sets, strutils, tables]
 
 import jsony
 
-import ../cli/[commitbase, data, diffcmd, hooks, logcmd, merge]
+import ../cli/[commitbase, data, diffcmd, hooks, logcmd, merge, treediff]
 import ../lib/serializeinteractions
 import ../TYPEDEFS/commitObj
 import errors, vcs_types
@@ -30,7 +30,7 @@ proc prCommitSummary(oid: string, c: COMMIT): CommitSummaryDto {.gcsafe.} =
     author_email: c.authorEmail,
     timestamp: c.timestamp,
     parents: c.parents,
-    changed_files: c.changes.len
+    changed_files: commit_changed_count(c)
   )
 
 proc collectBranchCommits(repoDir, sourceOid, targetOid: string): seq[CommitSummaryDto] {.gcsafe.} =
@@ -49,8 +49,8 @@ proc collectBranchCommits(repoDir, sourceOid, targetOid: string): seq[CommitSumm
       break
 
 proc populateDiffPreview(preview: var PrPreview, repoDir: string,
-    oldSnap, newSnap: Table[string, seq[string]]) {.gcsafe.} =
-  let diffed = diffcmd.diff_snapshot_files(repoDir, oldSnap, newSnap)
+    oldCommit, newCommit: COMMIT) {.gcsafe.} =
+  let diffed = diffcmd.diff_commit_pair_files(repoDir, oldCommit, newCommit)
   var totalAdd = 0
   var totalDel = 0
   for f in diffed:
@@ -61,6 +61,8 @@ proc populateDiffPreview(preview: var PrPreview, repoDir: string,
       status: f.status,
       old_oid: f.oldOid,
       new_oid: f.newOid,
+      old_mode: f.oldMode,
+      new_mode: f.newMode,
       additions: f.additions,
       deletions: f.deletions,
       binary: f.binary,
@@ -70,13 +72,13 @@ proc populateDiffPreview(preview: var PrPreview, repoDir: string,
   preview.additions = totalAdd
   preview.deletions = totalDel
 
-proc loadSnapshotSafe(repoDir, oid: string): Table[string, seq[string]] {.gcsafe.} =
-  result = initTable[string, seq[string]]()
+proc loadCommitSafe(repoDir, oid: string): COMMIT {.gcsafe.} =
   if oid.len == 0:
-    return
+    return COMMIT()
   let loaded = commitbase.load_commit(oid, repoDir)
   if loaded.error.len == 0:
-    result = loaded.commit.commitContent
+    return loaded.commit
+  COMMIT()
 
 proc preview_pr_merge*(repoDir, sourceBranch,
     targetBranch: string): PrPreview {.gcsafe.} =
@@ -113,18 +115,14 @@ proc preview_pr_merge*(repoDir, sourceBranch,
     result.base_oid = targetOid
     result.mergeable = true
     result.merge_strategy = "fast-forward"
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, targetOid),
-      loadSnapshotSafe(repoDir, sourceOid))
+    populateDiffPreview(result, repoDir, loadCommitSafe(repoDir, targetOid), loadCommitSafe(repoDir, sourceOid))
     return
 
   let baseOid = merge.merge_base(repoDir, targetOid, sourceOid)
   if baseOid.len == 0:
     result.mergeable = false
     result.merge_strategy = "unrelated"
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, targetOid),
-      loadSnapshotSafe(repoDir, sourceOid))
+    populateDiffPreview(result, repoDir, loadCommitSafe(repoDir, targetOid), loadCommitSafe(repoDir, sourceOid))
     return
 
   result.base_oid = baseOid
@@ -142,9 +140,7 @@ proc preview_pr_merge*(repoDir, sourceBranch,
     result.mergeable = true
     result.merge_strategy = "merge-commit"
 
-  populateDiffPreview(result, repoDir,
-    loadSnapshotSafe(repoDir, baseOid),
-    loadSnapshotSafe(repoDir, sourceOid))
+  populateDiffPreview(result, repoDir, loadCommitSafe(repoDir, baseOid), loadCommitSafe(repoDir, sourceOid))
 
 proc preview_merged_pr*(repoDir, sourceBranch, targetBranch,
     mergeCommitOid: string): PrPreview {.gcsafe.} =
@@ -163,16 +159,12 @@ proc preview_merged_pr*(repoDir, sourceBranch, targetBranch,
     result.target_oid = loaded.commit.parents[0]
     result.source_oid = loaded.commit.parents[1]
     result.commits = collectBranchCommits(repoDir, loaded.commit.parents[1], loaded.commit.parents[0])
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, loaded.commit.parents[0]),
-      loaded.commit.commitContent)
+    populateDiffPreview(result, repoDir, loadCommitSafe(repoDir, loaded.commit.parents[0]), loaded.commit)
   else:
     result.commits = @[prCommitSummary(mergeCommitOid, loaded.commit)]
     let parentOid = if loaded.commit.parents.len > 0: loaded.commit.parents[0] else: ""
     result.target_oid = parentOid
-    populateDiffPreview(result, repoDir,
-      loadSnapshotSafe(repoDir, parentOid),
-      loaded.commit.commitContent)
+    populateDiffPreview(result, repoDir, loadCommitSafe(repoDir, parentOid), loaded.commit)
 
 proc execute_pr_merge*(repoDir: string, prNumber: int64,
     sourceBranch, targetBranch, message, authorName, authorEmail,
@@ -197,12 +189,16 @@ proc execute_pr_merge*(repoDir: string, prNumber: int64,
       commitbase.is_ancestor(repoDir, sourceOid, targetOid)):
     raise errConflict("pull.conflict", "source branch is already merged into " & targetBranch)
 
-  # Fast-forward when target is empty or an ancestor of source
   if targetOid.len == 0 or commitbase.is_ancestor(repoDir, targetOid, sourceOid):
     let srcLoaded = commitbase.load_commit(sourceOid, repoDir)
     if srcLoaded.error.len > 0:
       raise errUnavailable("failed to load source commit: " & srcLoaded.error)
-    merge_forrest_histories(repoDir, srcLoaded.commit.commitContent)
+    var toReplay: seq[string] = @[]
+    for item in collectBranchCommits(repoDir, sourceOid, targetOid):
+      toReplay.add(item.oid)
+    if toReplay.len == 0:
+      toReplay.add(sourceOid)
+    replay_commit_histories(repoDir, toReplay)
     branches[targetBranch] = sourceOid
     serialize_and_write_branch(branches, repoDir)
     discard hooks.run_post_receive_hook(repoDir, targetBranch, targetOid, sourceOid)
@@ -212,7 +208,6 @@ proc execute_pr_merge*(repoDir: string, prNumber: int64,
       merge_commit_oid: sourceOid
     )
 
-  # 3-way merge commit on diverged branches
   let baseOid = merge.merge_base(repoDir, targetOid, sourceOid)
   if baseOid.len == 0:
     raise errConflict("pull.conflict", "branches share no common ancestor")
@@ -228,11 +223,13 @@ proc execute_pr_merge*(repoDir: string, prNumber: int64,
     paths.sort()
     raise errConflict("pull.conflict", "merge conflicts in: " & paths.join(", "))
 
+  let changedCount = computed.updates.adds.len + computed.updates.deletes.len
   var changes = initTable[string, seq[string]]()
-  for path, oid in computed.updates.adds.pairs:
-    changes[path] = @[oid]
-  for path in computed.updates.deletes:
-    changes[path] = @[]
+  if changedCount <= MaxInlineCommitChanges:
+    for path, oid in computed.updates.adds.pairs:
+      changes[path] = @[oid]
+    for path in computed.updates.deletes:
+      changes[path] = @[]
 
   let finalMsg =
     if message.strip().len > 0: message.strip()
@@ -243,15 +240,18 @@ proc execute_pr_merge*(repoDir: string, prNumber: int64,
     authorName: authorName,
     authorEmail: authorEmail,
     timestamp: timestamp,
-    commitContent: computed.snapshot,
+    treeOid: computed.mergedTreeOid,
+    changedCount: changedCount,
+    commitContent: initTable[string, seq[string]](),
     changes: changes,
+    modes: initTable[string, string](),
     parents: @[targetOid, sourceOid]
   )
   let mergeOid = data.write_commit_objects(commitRec.toJson(), repoDir)
   if not data.has_commit(mergeOid, repoDir):
     raise errUnavailable("failed to write merge commit")
 
-  merge_forrest_histories(repoDir, computed.snapshot)
+  replay_commit_histories(repoDir, @[mergeOid])
   branches[targetBranch] = mergeOid
   serialize_and_write_branch(branches, repoDir)
   discard hooks.run_post_receive_hook(repoDir, targetBranch, targetOid, mergeOid)

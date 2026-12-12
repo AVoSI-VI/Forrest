@@ -31,10 +31,12 @@ proc buildBinaries*() =
   useIsolatedGlobalConfig()
   let root = repoRoot()
   proc compile(output: string, web: bool) =
-    var argv = @["c", "--hints:off"]
+    var argv = @["c", "-d:release", "--opt:speed", "--threads:on", "--hints:off"]
     if web:
       argv.add("-d:forrestWeb")
-      argv.add("--threads:on")
+      argv.add("--nimcache:" & (root / "nimcache" / "web"))
+    else:
+      argv.add("--nimcache:" & (root / "nimcache" / "cli"))
     argv.add("-o:" & output)
     argv.add(root / "Forrest.nim")
     var p = startProcess("nim", workingDir = root, args = argv,
@@ -44,6 +46,11 @@ proc buildBinaries*() =
     doAssert code == 0, "failed to compile " & output
   compile(cliBin(), false)
   compile(webBin(), true)
+
+proc ensureBinariesBuilt*(needWeb: bool = false) =
+  useIsolatedGlobalConfig()
+  if not fileExists(cliBin()) or (needWeb and not fileExists(webBin())):
+    buildBinaries()
 
 proc readToEof*(s: Stream): string =
   ## Reads until EOF. `std/streams.readAll` stops on the first short read,
@@ -77,11 +84,11 @@ proc isOid*(text: string): bool =
   for ch in value:
     if ch notin {'0'..'9', 'a'..'f'}:
       return false
-  return true
+  true
 
 proc hasSubcommand*(helpText, name: string): bool =
   for line in helpText.splitLines():
     let trimmed = line.strip()
     if trimmed == name or trimmed.startsWith(name & " "):
       return true
-  return false
+  false

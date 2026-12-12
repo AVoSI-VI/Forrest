@@ -12,5 +12,5 @@ export FORREST_WEB_DIR="${FORREST_WEB_DIR:-$root/web}"
 export FORREST_STORE="${FORREST_STORE:-sqlite}"
 export FORREST_SECRET_KEY="${FORREST_SECRET_KEY:-dev-local-forrest-secret-key-change-me-32bytes}"
 
-nim c --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim
+nim c -d:release --opt:speed --hints:off -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim
 exec "$root/Forrest-web" serve

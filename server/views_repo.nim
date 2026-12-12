@@ -161,8 +161,15 @@ proc renderRepoTreePage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
           "<td><a href=\"" & histHref & "\" class=\"oid-count-link\">" & $e.oid_count &
             (if e.oid_count == 1: " OID" else: " OIDs") & "</a></td>"
         else: ""
-      h.add("<tr><td><span class=\"entry-kind entry-file\">FILE</span> <a href=\"" & href &
-        "\" class=\"tree-link\">" & escapeHtml(e.name) & "</a></td>" &
+      let kindBadge =
+        if e.kind == "symlink": "<span class=\"entry-kind entry-symlink\">LINK</span>"
+        else: "<span class=\"entry-kind entry-file\">FILE</span>"
+      let targetBadge =
+        if e.kind == "symlink":
+          " <span class=\"badge symlink-badge\">-&gt; " & escapeHtml(e.symlink_target) & "</span>"
+        else: ""
+      h.add("<tr><td>" & kindBadge & " <a href=\"" & href &
+        "\" class=\"tree-link\">" & escapeHtml(e.name) & "</a>" & targetBadge & "</td>" &
         "<td><code>" & escapeHtml(shortOid(e.oid)) & "</code></td>" &
         revCell & "<td class=\"muted\">" & formatBytes(e.size) & "</td></tr>")
   h.add("</tbody></table></section>")
@@ -286,8 +293,14 @@ proc renderRepoBlobPage*(ctx: AuthContext, repo: RepoRecord, refs: RepoRefs,
       "<a href=\"" & rawHref & "\" class=\"btn btn-sm\">Raw</a>"
     else: ""
 
+  let symlinkMeta =
+    if blob.kind == "symlink":
+      " <span class=\"badge symlink-badge\">symlink (120000) -&gt; " &
+        escapeHtml(blob.symlink_target) & "</span>"
+    else: ""
+
   h.add("<section class=\"card blob-card\"><div class=\"blob-head\">" &
-    "<div class=\"blob-meta\"><strong>" & escapeHtml(blob.path) & "</strong> " &
+    "<div class=\"blob-meta\"><strong>" & escapeHtml(blob.path) & "</strong>" & symlinkMeta & " " &
     "<code id=\"blob-oid-val\" title=\"" & escapeHtml(blob.oid) & "\">" & escapeHtml(shortOid(blob.oid)) & "</code> " &
     "<span class=\"muted\">" & formatBytes(blob.size) & oidCountMeta & "</span></div>" &
     "<div class=\"blob-tabs\">" &

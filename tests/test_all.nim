@@ -102,8 +102,9 @@ suite "local clone":
     writeFile(src / "a.txt", "hello\n")
     check go(src, "add", "a.txt").exitCode == 0
     check isOid(go(src, "commit", "-m", "first").output)
-    let sourceMap = readFile(src / ".Forrest" / "serialized" / "Forrest.json")
-    check "./a.txt" in sourceMap
+    check dirExists(src / ".Forrest" / "trees")
+    check "./a.txt" in go(src, "show_oid_history", "--fileandpath=a.txt").output or
+      go(src, "show_oid_history", "--fileandpath=a.txt").output.startsWith("@[\"")
 
     let dst = makeSandbox()
     defer: removeDir(dst)
@@ -111,8 +112,7 @@ suite "local clone":
     let origin = src / ".Forrest"
     check go(dst, "set_remote", "-r", "origin", "--remoteorigin=" & origin).exitCode == 0
     check go(dst, "clone_repo", "-r", "origin").exitCode == 0
-    let copied = readFile(dst / ".Forrest" / "serialized" / "Forrest.json")
-    check "./a.txt" in copied
     check dirExists(dst / ".Forrest" / "objects")
+    check dirExists(dst / ".Forrest" / "trees")
     check dirExists(dst / ".Forrest" / "commits")
     check readFile(dst / "a.txt") == "hello\n"

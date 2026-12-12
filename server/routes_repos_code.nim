@@ -19,6 +19,9 @@ type
     commit_oid: string
     oid: string
     path: string
+    kind: string
+    mode: string
+    symlink_target: string
     size: int
     is_binary: bool
     truncated: bool
@@ -110,6 +113,9 @@ proc handleApiBlob*(state: AppState, req: Request) {.gcsafe.} =
     commit_oid: blob.commit_oid,
     oid: blob.oid,
     path: blob.path,
+    kind: blob.kind,
+    mode: blob.mode,
+    symlink_target: blob.symlink_target,
     size: blob.size,
     is_binary: blob.is_binary,
     truncated: blob.truncated,

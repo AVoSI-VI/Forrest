@@ -6,8 +6,8 @@ Two binaries share this command list:
 
 | binary | build | `serve` |
 | --- | --- | --- |
-| `Forrest` | `nimble buildCli` (default, no `-d:forrestWeb`) | absent |
-| `Forrest-web` | `nimble buildWeb` (`-d:forrestWeb --threads:on`) | present |
+| `Forrest` | `nimble buildCli` (`-d:release --opt:speed --threads:on`, no `-d:forrestWeb`) | absent |
+| `Forrest-web` | `nimble buildWeb` (`-d:release --opt:speed -d:forrestWeb --threads:on`) | present |
 
 `Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are relative to the current directory; stored keys use `./relative/path` and forward slashes. Commands find `.Forrest` by walking upward from the current directory, so `add`, `status`, and `commit` work from nested directories. `\` is a separator on every OS and is stored as `/`.
 
@@ -38,7 +38,7 @@ Two binaries share this command list:
 | `cherry_pick` | args | Copies one commit onto `HEAD` as a new single-parent commit, keeping the source message and author. Prints the new OID. A merge commit is refused. An empty result prints `nothing to cherry-pick`. Conflicts write markers, stage the clean parts, and exit 1 without moving `HEAD`. |
 | `rebase` | `--onto`, `--continue`, `--abort`, args | Replays the current branch's first-parent commits that are not in `<upstream>` onto `<upstream>` (or `--onto`). `rebase <upstream> [branch]` checks out `[branch]` first when it is given. A clean replay prints `rebased onto <oid8>`. Conflicts stop with markers and `.Forrest/REBASE_STATE.json`; resolve, `add`, then `--continue`. `--abort` restores the pre-rebase `HEAD` and deletes that file. Already current prints `already up to date`. No commits to replay prints `fast-forward` and moves `HEAD` to the new base. |
 | `log` | `--oid`, `--limit`, `--oneline`, `--stat`, `--path` | Walks commits reachable from `--oid` (default `HEAD`). A commit is printed only after every descendant in that walk, and the newest timestamp is chosen when several commits are ready. Accepts `HEAD`, `HEAD@{n}`, `~N`/`^` parent suffixes, a branch name, a tag name, a full OID, or an 8+ char OID prefix. Prints the OID, author, date, parents, and message. `--oneline` prints an 8-character OID and the subject. `--stat` adds a diffstat against the first parent. `--path` keeps commits whose changes include that path. `--limit N` stops after N printed commits. An unknown ref prints `ref not found:` and exits 1. No commits prints `no commits`. |
-| `diff` | `--staged`, `--from`, `--to`, paths | Unified diff. With no flags, compares the worktree to the index. `--staged` compares the index to `HEAD`. `--from` and `--to` compare two commits (`HEAD`, branch, tag, full OID, or 8+ char OID prefix). `--from` alone compares that commit to the worktree. `--to` alone compares `HEAD` to that commit. Paths limit the files. A NUL in the first 8000 bytes prints `Binary files`. A missing side prints `new file` or `deleted file`. `--staged` with `--from` or `--to` exits 1. |
+| `diff` | `--staged`, `--from`, `--to`, paths | Unified diff. With no flags, compares the worktree to the index. `--staged` compares the index to `HEAD`. `--from` and `--to` compare two commits (`HEAD`, branch, tag, full OID, or 8+ char OID prefix). `--from` alone compares that commit to the worktree. `--to` alone compares `HEAD` to that commit. Paths limit the files. A NUL in the first 8000 bytes prints `Binary files`. A missing side prints `new file` / `deleted file` (or `new file mode 120000` / `deleted file mode 120000` for symlinks), and mode flips print `old mode` / `new mode`. `--staged` with `--from` or `--to` exits 1. |
 | `show` | `--oid` | Prints one commit (default `HEAD`) and the unified diff against its first parent. Accepts `HEAD`, a branch name, a tag name, a full OID, or an 8+ char OID prefix. When given an annotated tag, prints the tag header before the commit. |
 | `branch` | `--delete` (`-d`), `--forceDelete` (`-D`), `--move` (`-m`), args | With no args, lists branches (marking the current branch or detached `HEAD` with `* `). With one arg, creates a branch at `HEAD`. `--delete` deletes a branch only when merged into `HEAD`. `--forceDelete` deletes even unmerged branches. `--move` renames `[old] <new>` and updates `HEAD` if renaming the current branch. |
 | `tag` | `--message` (`-m`), `--delete` (`-d`), `--force` (`-f`), args | With no args, lists tags. `tag <name> [target]` creates a lightweight tag at `HEAD` or `[target]` (branch, tag, or 8+ char OID prefix). Adding `-m <msg>` creates an annotated tag storing tagger and UTC timestamp. `--force` replaces an existing tag. `--delete <name>...` removes tags. |
@@ -61,6 +61,10 @@ Two binaries share this command list:
 | `push` | `--remote`, `--branch`, `--force` (`-f`), `--tags`, `--token`, args | Runs `pre-push`, then uploads missing commits and compressed blobs (and optional `--tags`) to the remote using `FORREST_TOKEN`, `--token`, or `auth.token` config. Rejects non-fast-forward updates unless `--force` is permitted. |
 | `serve` | `--listenAddr`, `--port` | Web binary only (`-d:forrestWeb`). Starts the multi-repository `mummy` HTTP server described in `docs/deploy.md` and `docs/api.md`. Optional flags override `FORREST_LISTEN_ADDR` and `FORREST_LISTEN_PORT`. |
 
+## Symlinks (`120000`)
+
+File, directory, and dangling symlinks are tracked as first-class mode `120000` entries (regular files use `100644`). Forrest hashes and stores the raw symlink target text (`readlink` on POSIX, `FSCTL_GET_REPARSE_POINT` normalized to `/` on Windows) as the blob payload without dereferencing targets or descending into symlinked directories. `COMMIT.modes` stores non-`100644` modes sparsely so regular-file commits stay compact and legacy commits without `modes` load as `100644`. Materializing worktrees (`checkout`, `checkout_commit`, `read_tree`, `restore`, `reset --hard`, `clone_*`, `pull`) refuses to write beneath any intermediate symlink inside the worktree, and `clean -fd` unlinks directory symlinks without touching target contents. On unprivileged Windows hosts where symlink creation is denied, `120000` entries fall back to writing the target text as a plain file while preserving mode `120000` in repository metadata.
+
 ## `.clearing`
 
 A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `dir/`, `**`, and `!` to un-ignore. `add`, `status`, and `write_tree` skip untracked paths that match. Tracked files stay tracked. `.git` and `.Forrest` are always skipped. `read_tree` and `checkout_commit` leave ignored files on disk.
@@ -71,7 +75,9 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | --- | --- |
 | `.Forrest/objects/<aa>/<rest>` | new blob. `FRZ1` plus zlib when `storage.compress` is true (the default); raw bytes when it is false |
 | `.Forrest/objects/<oid>` | legacy uncompressed blob, still read when the sharded file is absent |
-| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `authorName`, `authorEmail`, `timestamp` (RFC 3339 UTC), `commitContent`, `changes`, `parents`. Older objects may omit the author fields or be a JSON array without `parents`; those load with empty author, email, timestamp, and parents |
+| `.Forrest/trees/<aa>/<rest>` | Merkle directory tree node (`FRT1` binary sorted `D`/`F`/`L` entries, compressed with `FRZ1` when `storage.compress` is true), enabling $O(\text{depth})$ commits, diffs, merges, and web directory views |
+| `.Forrest/histories/<aa>/<rest>` | lazy sharded per-file OID history (`SHA3-256("path:" & key)`); materialized on multi-revision edits, deletes, `mv`, and sparse clones (single-revision paths resolve from `HEAD`'s Merkle tree in $O(\text{depth})$; falls back to legacy `Forrest.json`) |
+| `.Forrest/commits/<aa>/<rest>` | new commit, same `FRZ1` rule as blobs. JSON fields: `commitMessage`, `authorName`, `authorEmail`, `timestamp` (RFC 3339 UTC), `treeOid` (v2 root Merkle tree OID), `changedCount`, `commitContent` (empty in v2; populated in legacy v1 commits), `changes` (inline map for `<= 1024` changed files, omitted on larger commits in favor of Merkle tree diff), `modes` (sparse `"120000"` map in v1; stored in tree entries in v2), `parents` |
 | `.Forrest/commits/<oid>` | legacy uncompressed commit |
 | `.Forrest/branches/branches.json` | branch name to commit OID. The initial branch comes from `core.defaultBranch` and starts empty |
 | `.Forrest/tags/tags.json` | tag name to `TagObj` (`oid`, `annotated`, `message`, `tagger`, `timestamp`) |
@@ -86,7 +92,9 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | `.Forrest/HEAD` | current branch name, or a 64-character commit OID when `HEAD` is detached |
 | `.Forrest/config.json` | local config. Overrides the global file per key |
 | `.Forrest/serialized/Forrest.json` | path to ordered file OIDs. Keys are `./relative/path` with `/` |
-| `.Forrest/serialized/index.json` | staged `IndexEntry` rows |
+| `.Forrest/serialized/index.bin` | delta-only staged `IndexEntry` rows in compact `FRIX` v1 binary format (written atomically; `add` stores only differences from `HEAD` and unstages paths reverted back to `HEAD`, while retaining full staging on unborn branches, missing-blob self-healing in `.Forrest/objects/`, and active `MERGE_CONFLICTS` entries; transparently reads legacy `index.json` when `index.bin` is absent) |
+| `.Forrest/serialized/statcache.bin` | persistent worktree `lstat` cache in `FRSC` v1 binary format (raw 32-byte `oid`, `mode`, `size`, `mtime`, `ino`, `dev`) with a racy-mtime guard so clean `status`, `diff`, `checkout`, `stash`, `rm`, and `add` skip reading unchanged files |
+| `.Forrest/serialized/headtree.bin` | content-addressed flat sorted `HEAD` tree cache in `FRHT` v1 binary format (40-byte header with `"FRHT"` magic, version `1`, and 32-byte `COMMIT.treeOid`, followed by `count` and lexicographically sorted `(path, modeByte, oidRaw32)` records); validated in $O(1)$ against `HEAD`'s `treeOid`, updated incrementally on commits/ref changes, and transparently rebuilt from `.Forrest/trees/` if missing, corrupt, or stale |
 | `.Forrest/serialized/deleted.json` | deleted tracked paths |
 | `.Forrest/serialized/remotes.json` | remote name to local path or `http(s)://` URL |
 | `.Forrest/serialized/remote_refs.json` | cached remote-tracking branch tips (`remote -> branch -> oid`) resolvable as `<remote>/<branch>` |

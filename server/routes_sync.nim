@@ -1,16 +1,21 @@
-import std/[base64, locks, options, sets, strutils, tables]
+import std/[base64, locks, options, os, sets, strutils, tables]
 
 import jsony, mummy
 
-import ../cli/[commitbase, data, hooks]
-import ../lib/[filehasher, objectcodec, repopath, serializeinteractions]
-import ../TYPEDEFS/[commitObj, syncObj, tagObj]
+import ../cli/[commitbase, data, hooks, treediff]
+import ../lib/[filehasher, historystore, objectcodec, repopath, serializeinteractions, treestore]
+import ../TYPEDEFS/[commitObj, indexObj, syncObj, tagObj]
 import auth, config, errors, middleware, routes_repos_meta, vcs_service
 import store/store_iface
 
 const
-  MaxMissingObjects = 10_000
-  MaxPushObjects = 10_000
+  MaxMissingObjects = 20_000
+  MaxPushObjects = 20_000
+
+type
+  VerifiedPayload = object
+    wire: string
+    raw: string
 
 proc checkRepoNotQuarantined(repo: RepoRecord, user: Option[UserRecord]) {.gcsafe.} =
   if repo.isQuarantined and not isSiteAdmin(user):
@@ -42,10 +47,7 @@ proc loadWritableSyncRepo(state: AppState, req: Request,
     raise errForbidden("repo.archived", "repository is archived")
   repo
 
-proc encodeSyncPayload(raw: string): string {.gcsafe.} =
-  base64.encode(encode_object(raw, true))
-
-proc decodeSyncPayload(encoded, expectedOid, kindLabel: string): string {.gcsafe.} =
+proc decodeSyncPayload(encoded, expectedOid, kindLabel: string): VerifiedPayload {.gcsafe.} =
   if not is_oid_hex(expectedOid):
     raise errBadRequest("input.invalid", "invalid " & kindLabel & " oid")
   var wire = ""
@@ -56,13 +58,15 @@ proc decodeSyncPayload(encoded, expectedOid, kindLabel: string): string {.gcsafe
   let raw = decode_object(wire)
   if hash_contents_for_OID(raw) != expectedOid:
     raise errBadRequest("input.invalid", kindLabel & " OID integrity check failed for " & expectedOid)
-  raw
+  VerifiedPayload(wire: wire, raw: raw)
 
 proc validateCommitPayload(oid, raw: string): COMMIT {.gcsafe.} =
   try:
     result = raw.fromJson(COMMIT)
   except CatchableError:
     raise errBadRequest("input.invalid", "malformed commit JSON for " & oid)
+  if result.treeOid.len > 0 and not is_oid_hex(result.treeOid):
+    raise errBadRequest("input.invalid", "invalid treeOid in commit " & oid)
   for p in result.parents:
     if p.len > 0 and not is_oid_hex(p):
       raise errBadRequest("input.invalid", "invalid parent oid in commit " & oid)
@@ -80,23 +84,48 @@ proc validateCommitPayload(oid, raw: string): COMMIT {.gcsafe.} =
     for blobOid in history:
       if blobOid.len > 0 and not is_oid_hex(blobOid):
         raise errBadRequest("input.invalid", "invalid change oid in commit " & oid)
+  for k, modeVal in result.modes.pairs:
+    let classed = normalize_bare_repo_path(k)
+    if classed.kind != pathOk or classed.key == ".":
+      raise errBadRequest("path.invalid", "invalid mode path in commit " & oid & ": " & k)
+    if modeVal != modeRegular and modeVal != modeSymlink:
+      raise errBadRequest("input.invalid", "invalid file mode in commit " & oid & ": " & modeVal)
+
+proc validateTreePayload(oid, raw: string): seq[TreeEntry] {.gcsafe.} =
+  try:
+    decode_tree_node(raw)
+  except CatchableError as e:
+    if "name" in e.msg:
+      raise errBadRequest("path.invalid", "invalid tree entry in " & oid & ": " & e.msg)
+    raise errBadRequest("input.invalid", "malformed tree object " & oid & ": " & e.msg)
 
 proc loadCommitFromPendingOrDisk(repoDir: string,
     pending: Table[string, COMMIT], oid: string): tuple[ok: bool, commit: COMMIT] {.gcsafe.} =
   if pending.hasKey(oid):
     return (true, pending[oid])
-  if data.has_commit(oid, repoDir):
-    try:
-      return (true, data.load_commit_obj(oid, repoDir))
-    except CatchableError:
-      return (false, COMMIT())
-  (false, COMMIT())
+  load_commit_raw(repoDir, oid)
+
+proc collectReachableOnDisk(repoDir: string, tips: openArray[string]): HashSet[string] {.gcsafe.} =
+  result = initHashSet[string]()
+  var stack: seq[string] = @[]
+  for t in tips:
+    if t.len > 0 and t notin result and data.has_commit(t, repoDir):
+      stack.add(t)
+  while stack.len > 0:
+    let cur = stack.pop()
+    if cur.len == 0 or cur in result:
+      continue
+    let loaded = load_commit_raw(repoDir, cur)
+    if not loaded.ok:
+      continue
+    result.incl(cur)
+    for p in loaded.commit.parents:
+      if p.len > 0 and p notin result:
+        stack.add(p)
 
 proc isAncestorWithPending(repoDir: string, pending: Table[string, COMMIT],
     olderOid, newerOid: string): bool {.gcsafe.} =
-  if olderOid.len == 0:
-    return true
-  if olderOid == newerOid:
+  if olderOid.len == 0 or olderOid == newerOid:
     return true
   var seen = initHashSet[string]()
   var stack = @[newerOid]
@@ -115,6 +144,28 @@ proc isAncestorWithPending(repoDir: string, pending: Table[string, COMMIT],
         stack.add(p)
   false
 
+proc verifyTreeReachable(wb: SyncWriteBatch, rootTreeOid: string,
+    parsedTrees: Table[string, seq[TreeEntry]],
+    blobPayloads: Table[string, VerifiedPayload],
+    verifiedTrees: var HashSet[string]) {.gcsafe.} =
+  var stack = @[rootTreeOid]
+  while stack.len > 0:
+    let tOid = stack.pop()
+    if tOid.len == 0 or tOid in verifiedTrees:
+      continue
+    verifiedTrees.incl(tOid)
+    if has_sharded_in(wb.treesDir, tOid):
+      continue
+    if not parsedTrees.hasKey(tOid):
+      raise errBadRequest("input.invalid", "missing tree object: " & tOid)
+    for e in parsedTrees[tOid]:
+      if e.kind == TreeKindDir:
+        if e.oid notin verifiedTrees:
+          stack.add(e.oid)
+      else:
+        if not (blobPayloads.hasKey(e.oid) or has_sharded_in(wb.objectsDir, e.oid)):
+          raise errBadRequest("input.invalid", "missing blob object: " & e.oid)
+
 proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
   let ctx = resolveAuth(state, req)
   let repo = loadReadableSyncRepo(state, req, ctx)
@@ -124,6 +175,7 @@ proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
   let headOid = branches.getOrDefault(headBranch, current_commit_oid(repo.diskPath))
 
   var sparseOids = initTable[string, seq[string]]()
+  var sparseModes = initTable[string, string]()
   let rawPaths = req.queryParams["paths"].strip()
   if rawPaths.len > 0:
     var requestedKeys: seq[string] = @[]
@@ -142,25 +194,43 @@ proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
       if loaded.error == "no commits":
         raise errNotFound("blob.not_found", "repository has no commits")
       raise errNotFound("ref.not_found", loaded.error)
-    let forrestMap = return_forrest_as_table(repo.diskPath)
     for key in requestedKeys:
+      let found = lookup_commit_entry(repo.diskPath, loaded.commit, key)
       var oids: seq[string] = @[]
-      if loaded.commit.commitContent.hasKey(key) and loaded.commit.commitContent[key].len > 0:
-        oids = loaded.commit.commitContent[key]
-      elif forrestMap.hasKey(key) and forrestMap[key].len > 0:
-        oids = forrestMap[key]
+      var mode = modeRegular
+      if found.found:
+        oids = get_path_history_at_commit(repo.diskPath, loaded.commit, key, found.oid)
+        mode = found.mode
+      else:
+        oids = get_path_history(repo.diskPath, key)
       if oids.len == 0:
         raise errNotFound("blob.not_found", "file not found: " & displayPath(key))
       sparseOids[key] = oids
+      if is_symlink_mode(mode):
+        sparseModes[key] = modeSymlink
 
   let dto = SyncRefsResp(
-    head: headBranch,
-    head_oid: headOid,
-    branches: branches,
-    tags: tags,
-    sparse_oids: sparseOids
-  )
+    head: headBranch, head_oid: headOid,
+    branches: branches, tags: tags,
+    sparse_oids: sparseOids, sparse_modes: sparseModes)
   respondJson(req, 200, dto.toJson())
+
+proc appendMissingWire(repoDir, kindDir, kindName, errCode, label: string,
+    wanted: seq[string], outItems: var seq[SyncObjectItem]) {.gcsafe.} =
+  if wanted.len == 0:
+    return
+  var seen = initHashSet[string](max(16, wanted.len))
+  outItems = newSeqOfCap[SyncObjectItem](wanted.len)
+  for oid in wanted:
+    if not is_oid_hex(oid):
+      raise errBadRequest("input.invalid", "invalid " & label & " oid: " & oid)
+    if oid in seen:
+      continue
+    seen.incl(oid)
+    if not has_sharded_in(kindDir, oid):
+      raise errNotFound(errCode, label & " not found: " & oid)
+    let wire = read_wire_sharded_kind(repoDir, kindName, oid)
+    outItems.add(SyncObjectItem(oid: oid, data: base64.encode(wire)))
 
 proc handleApiSyncMissing*(state: AppState, req: Request) {.gcsafe.} =
   checkBodyLimit(state, req)
@@ -173,36 +243,20 @@ proc handleApiSyncMissing*(state: AppState, req: Request) {.gcsafe.} =
   except CatchableError:
     raise errBadRequest("input.invalid", "malformed JSON body")
 
-  if body.want_commits.len + body.want_blobs.len > MaxMissingObjects:
+  if body.want_commits.len + body.want_trees.len + body.want_blobs.len > MaxMissingObjects:
     raise errBadRequest("input.invalid", "too many requested objects")
 
-  var seenCommits = initHashSet[string]()
-  var outCommits: seq[SyncObjectItem] = @[]
-  for oid in body.want_commits:
-    if not is_oid_hex(oid):
-      raise errBadRequest("input.invalid", "invalid commit oid: " & oid)
-    if oid in seenCommits:
-      continue
-    seenCommits.incl(oid)
-    if not data.has_commit(oid, repo.diskPath):
-      raise errNotFound("ref.not_found", "commit not found: " & oid)
-    let raw = data.get_commit_objects(oid, repo.diskPath)
-    outCommits.add(SyncObjectItem(oid: oid, data: encodeSyncPayload(raw)))
+  let dir = resolve_repo_dir(repo.diskPath)
+  var outCommits, outTrees, outBlobs: seq[SyncObjectItem] = @[]
+  appendMissingWire(dir, dir / "commits", "commits", "ref.not_found", "commit",
+    body.want_commits, outCommits)
+  appendMissingWire(dir, dir / "trees", "trees", "blob.not_found", "tree",
+    body.want_trees, outTrees)
+  appendMissingWire(dir, dir / "objects", "objects", "blob.not_found", "blob",
+    body.want_blobs, outBlobs)
 
-  var seenBlobs = initHashSet[string]()
-  var outBlobs: seq[SyncObjectItem] = @[]
-  for oid in body.want_blobs:
-    if not is_oid_hex(oid):
-      raise errBadRequest("input.invalid", "invalid blob oid: " & oid)
-    if oid in seenBlobs:
-      continue
-    seenBlobs.incl(oid)
-    if not data.has_object(oid, repo.diskPath):
-      raise errNotFound("blob.not_found", "blob not found: " & oid)
-    let raw = data.get_object(oid, repo.diskPath)
-    outBlobs.add(SyncObjectItem(oid: oid, data: encodeSyncPayload(raw)))
-
-  respondJson(req, 200, SyncMissingResp(commits: outCommits, blobs: outBlobs).toJson())
+  respondJson(req, 200, SyncMissingResp(
+    commits: outCommits, trees: outTrees, blobs: outBlobs).toJson())
 
 proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
   checkRateLimit(state, req)
@@ -216,6 +270,39 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
   except CatchableError:
     raise errBadRequest("input.invalid", "malformed JSON body")
 
+  if body.commits.len + body.trees.len + body.blobs.len > MaxPushObjects:
+    raise errBadRequest("input.invalid", "too many objects in push")
+
+  var blobPayloads = initTable[string, VerifiedPayload](max(16, body.blobs.len))
+  for item in body.blobs:
+    blobPayloads[item.oid] = decodeSyncPayload(item.data, item.oid, "blob")
+
+  var treePayloads = initTable[string, VerifiedPayload](max(16, body.trees.len))
+  var parsedTrees = initTable[string, seq[TreeEntry]](max(16, body.trees.len))
+  for item in body.trees:
+    let dec = decodeSyncPayload(item.data, item.oid, "tree")
+    parsedTrees[item.oid] = validateTreePayload(item.oid, dec.raw)
+    treePayloads[item.oid] = dec
+
+  var commitPayloads = initTable[string, VerifiedPayload](max(16, body.commits.len))
+  var parsedCommits = initTable[string, COMMIT](max(16, body.commits.len))
+  for item in body.commits:
+    let dec = decodeSyncPayload(item.data, item.oid, "commit")
+    parsedCommits[item.oid] = validateCommitPayload(item.oid, dec.raw)
+    commitPayloads[item.oid] = dec
+
+  if body.stage_only:
+    withRepoWriteLock(state.repoLocks, repo.diskPath):
+      var wb = init_sync_write_batch(repo.diskPath)
+      for oid, p in blobPayloads.pairs:
+        write_sync_blob(wb, oid, p.wire, p.raw)
+      for oid, p in treePayloads.pairs:
+        write_sync_tree(wb, oid, p.wire, p.raw)
+      for oid, p in commitPayloads.pairs:
+        write_sync_commit(wb, oid, p.wire, p.raw)
+    respondJson(req, 200, SyncPushResp(updated_ref: "", new_oid: "").toJson())
+    return
+
   let branchName = body.branch.strip()
   if not is_valid_ref_name(branchName):
     raise errBadRequest("input.invalid", "invalid branch name")
@@ -223,25 +310,10 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
     raise errBadRequest("input.invalid", "invalid new_oid")
   if body.old_oid.len > 0 and not is_oid_hex(body.old_oid):
     raise errBadRequest("input.invalid", "invalid old_oid")
-  if body.commits.len + body.blobs.len > MaxPushObjects:
-    raise errBadRequest("input.invalid", "too many objects in push")
   if body.force and branchName == repo.defaultBranch and
       not canAdminRepo(state.store, repo, ctx.user):
     raise errForbidden("auth.forbidden",
       "force push to default branch requires owner or admin permission")
-
-  # Validate all blobs & commits before taking the repo write lock
-  var blobRaw = initTable[string, string]()
-  for item in body.blobs:
-    blobRaw[item.oid] = decodeSyncPayload(item.data, item.oid, "blob")
-
-  var commitRaw = initTable[string, string]()
-  var parsedCommits = initTable[string, COMMIT]()
-  for item in body.commits:
-    let raw = decodeSyncPayload(item.data, item.oid, "commit")
-    let parsed = validateCommitPayload(item.oid, raw)
-    commitRaw[item.oid] = raw
-    parsedCommits[item.oid] = parsed
 
   for tName, tObj in body.tags.pairs:
     if not is_valid_ref_name(tName):
@@ -251,7 +323,9 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
 
   var oldServerOid = ""
   withRepoWriteLock(state.repoLocks, repo.diskPath):
+    var wb = init_sync_write_batch(repo.diskPath)
     var branches = return_branches_as_table(repo.diskPath)
+    let existingTags = return_tags_as_table(repo.diskPath)
     oldServerOid = branches.getOrDefault(branchName, "")
 
     if not body.force:
@@ -262,54 +336,74 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
         raise errConflict("push.non_fast_forward",
           "remote branch does not match expected old_oid")
 
-    # Verify new_oid and all reachable newly-uploaded commits and blobs exist
-    if not (parsedCommits.hasKey(body.new_oid) or data.has_commit(body.new_oid, repo.diskPath)):
+    if not (parsedCommits.hasKey(body.new_oid) or has_sharded_in(wb.commitsDir, body.new_oid)):
       raise errBadRequest("input.invalid", "missing target commit: " & body.new_oid)
 
+    # Stop ancestor replay/verification at commits already reachable from any
+    # existing server ref so pushing a new branch or force-pushing never re-replays
+    # shared history out of order while still verifying `stage_only` commits.
+    var knownTips: seq[string] = @[]
+    if oldServerOid.len > 0:
+      knownTips.add(oldServerOid)
+    for _, bOid in branches.pairs:
+      if bOid.len > 0:
+        knownTips.add(bOid)
+    for _, tObj in existingTags.pairs:
+      if tObj.oid.len > 0:
+        knownTips.add(tObj.oid)
+    let knownReachable =
+      if oldServerOid.len > 0 and not body.force and branches.len <= 1 and existingTags.len == 0:
+        toHashSet([oldServerOid])
+      else:
+        collectReachableOnDisk(repo.diskPath, knownTips)
+
     var checked = initHashSet[string]()
+    var verifiedTrees = initHashSet[string]()
+    var replayOids: seq[string] = @[]
     var stack = @[body.new_oid]
     while stack.len > 0:
       let curOid = stack.pop()
       if curOid.len == 0 or curOid in checked:
         continue
       checked.incl(curOid)
-      if data.has_commit(curOid, repo.diskPath):
-        continue
-      if not parsedCommits.hasKey(curOid):
+      let loaded = loadCommitFromPendingOrDisk(repo.diskPath, parsedCommits, curOid)
+      if not loaded.ok:
         raise errBadRequest("input.invalid", "missing parent commit: " & curOid)
-      let c = parsedCommits[curOid]
-      for _, history in c.commitContent.pairs:
-        for bOid in history:
-          if not (blobRaw.hasKey(bOid) or data.has_object(bOid, repo.diskPath)):
-            raise errBadRequest("input.invalid", "missing blob object: " & bOid)
+      if curOid == oldServerOid or curOid in knownReachable:
+        continue
+      replayOids.add(curOid)
+      let c = loaded.commit
+      if c.treeOid.len > 0:
+        verifyTreeReachable(wb, c.treeOid, parsedTrees, blobPayloads, verifiedTrees)
+      else:
+        for _, history in c.commitContent.pairs:
+          for bOid in history:
+            if not (blobPayloads.hasKey(bOid) or has_sharded_in(wb.objectsDir, bOid)):
+              raise errBadRequest("input.invalid", "missing blob object: " & bOid)
       for p in c.parents:
         if p.len > 0 and p notin checked:
           stack.add(p)
 
-    # Fast-forward ancestry check
     if oldServerOid.len > 0 and not body.force:
       if not isAncestorWithPending(repo.diskPath, parsedCommits, oldServerOid, body.new_oid):
         raise errConflict("push.non_fast_forward",
           "push is not a fast-forward; pull first or use --force")
 
-    # Persist verified blobs and commits
-    for oid, raw in blobRaw.pairs:
-      data.write_object_raw(oid, raw, repo.diskPath)
-    for oid, raw in commitRaw.pairs:
-      data.write_commit_raw(oid, raw, repo.diskPath)
+    for oid, p in blobPayloads.pairs:
+      write_sync_blob(wb, oid, p.wire, p.raw)
+    for oid, p in treePayloads.pairs:
+      write_sync_tree(wb, oid, p.wire, p.raw)
+    for oid, p in commitPayloads.pairs:
+      write_sync_commit(wb, oid, p.wire, p.raw)
 
-    # Merge histories into Forrest.json so per-file OID maps stay up to date
-    let tipLoaded = loadCommitFromPendingOrDisk(repo.diskPath, parsedCommits, body.new_oid)
-    if tipLoaded.ok:
-      merge_forrest_histories(repo.diskPath, tipLoaded.commit.commitContent)
-
+    replay_commit_histories(repo.diskPath, replayOids)
     branches[branchName] = body.new_oid
     serialize_and_write_branch(branches, repo.diskPath)
 
     if body.tags.len > 0:
-      var tags = return_tags_as_table(repo.diskPath)
+      var tags = existingTags
       for tName, tObj in body.tags.pairs:
-        if not data.has_commit(tObj.oid, repo.diskPath):
+        if not has_sharded_in(wb.commitsDir, tObj.oid):
           raise errBadRequest("input.invalid", "tag target commit missing: " & tObj.oid)
         tags[tName] = tObj
       serialize_and_write_tags(tags, repo.diskPath)
