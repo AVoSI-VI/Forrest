@@ -11,5 +11,7 @@ type
         timestamp*: string
         index*: Table[string, IndexEntry]
         worktreeFiles*: Table[string, string]
+        worktreeModes*: Table[string, string]
         worktreeDeleted*: seq[string]
         untrackedFiles*: Table[string, string]
+        untrackedModes*: Table[string, string]

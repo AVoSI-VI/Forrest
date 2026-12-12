@@ -21,8 +21,8 @@ cli_bin="$tmp_dir/Forrest"
 web_bin="$tmp_dir/Forrest-web"
 
 echo "[e2e] Building CLI-only and Web-enabled binaries..."
-nim c --hints:off -o:"$cli_bin" Forrest.nim
-nim c --hints:off -d:forrestWeb --threads:on -o:"$web_bin" Forrest.nim
+nim c -d:release --opt:speed --threads:on --hints:off -o:"$cli_bin" Forrest.nim
+nim c -d:release --opt:speed --hints:off -d:forrestWeb --threads:on -o:"$web_bin" Forrest.nim
 
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')"
 base_url="http://127.0.0.1:${port}"

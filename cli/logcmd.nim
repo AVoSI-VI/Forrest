@@ -1,90 +1,49 @@
-import std/[algorithm, sets, strutils, tables]
+import std/[sets, strutils, tables]
 
-import diffcmd, commitbase
+import diffcmd, commitbase, treediff
 import ../lib/[repopath, serializeinteractions]
 import ../TYPEDEFS/[commitObj, tagObj]
 
 type
-    WalkNode = object
+    FrontierItem = object
+        oid: string
         commit: COMMIT
 
-proc touches(commit: COMMIT, key: string): bool =
-    if key.len == 0:
-        return true
-    for path in commit.changes.keys:
-        if path_is_under(key, path):
-            return true
-    false
-
-proc load_graph(start, repo: string): tuple[nodes: Table[string, WalkNode], error: string] =
-    result.nodes = initTable[string, WalkNode]()
-    var pending = @[start]
-    while pending.len > 0:
-        let oid = pending.pop()
-        if oid.len == 0 or result.nodes.hasKey(oid):
-            continue
-        let loaded = load_commit(oid, repo)
-        if loaded.error.len > 0:
-            return (result.nodes, loaded.error)
-        result.nodes[oid] = WalkNode(commit: loaded.commit)
-        for parent in loaded.commit.parents:
-            pending.add(parent)
-
-proc take_ready(ready: var seq[string], nodes: Table[string, WalkNode]): string =
+proc take_newest(frontier: var seq[FrontierItem]): FrontierItem {.gcsafe.} =
     var best = 0
-    for i in 1 ..< ready.len:
-        let ts = nodes[ready[i]].commit.timestamp
-        let bestTs = nodes[ready[best]].commit.timestamp
-        if ts > bestTs:
+    for i in 1 ..< frontier.len:
+        if frontier[i].commit.timestamp > frontier[best].commit.timestamp:
             best = i
-    result = ready[best]
-    ready.delete(best)
+    result = frontier[best]
+    frontier.delete(best)
 
-proc under_limit(count, limit: int): bool =
+proc under_limit(count, limit: int): bool {.inline, gcsafe.} =
     limit == 0 or count < limit
 
-proc walk_commits*(start, repo, pathKey: string, limit: int): tuple[items: seq[tuple[oid: string, commit: COMMIT]], error: string] =
-    ## Children before parents. Among ready commits, the newest timestamp is next.
-    let graph = load_graph(start, repo)
-    if graph.error.len > 0:
-        return (@[], graph.error)
-    var childCount = initTable[string, int]()
-    for oid in graph.nodes.keys:
-        childCount[oid] = 0
-    for node in graph.nodes.values:
-        for parent in node.commit.parents:
-            if childCount.hasKey(parent):
-                childCount[parent] += 1
-    var ready: seq[string] = @[]
-    for oid, count in childCount.pairs:
-        if count == 0:
-            ready.add(oid)
-    var emitted = initHashSet[string]()
-    while ready.len > 0 and under_limit(result.items.len, limit):
-        let oid = take_ready(ready, graph.nodes)
-        if oid in emitted:
-            continue
-        emitted.incl(oid)
-        if touches(graph.nodes[oid].commit, pathKey):
-            result.items.add((oid, graph.nodes[oid].commit))
-        for parent in graph.nodes[oid].commit.parents:
-            if not childCount.hasKey(parent):
-                continue
-            childCount[parent] -= 1
-            if childCount[parent] == 0:
-                ready.add(parent)
-    if under_limit(result.items.len, limit) and emitted.len < graph.nodes.len:
-        var rest: seq[string] = @[]
-        for oid in graph.nodes.keys:
-            if oid notin emitted:
-                rest.add(oid)
-        rest.sort(proc (a, b: string): int =
-            cmp(graph.nodes[b].commit.timestamp, graph.nodes[a].commit.timestamp))
-        for oid in rest:
+proc walk_commits*(start, repo, pathKey: string, limit: int): tuple[items: seq[tuple[oid: string, commit: COMMIT]], error: string] {.gcsafe.} =
+    ## Lazily streams commits reachable from `start` up to `limit` without loading the
+    ## entire ancestor graph upfront. Children are emitted before their parents, picking
+    ## the newest timestamp among ready frontier commits.
+    let first = load_commit(start, repo)
+    if first.error.len > 0:
+        return (@[], first.error)
+    var frontier = @[FrontierItem(oid: start, commit: first.commit)]
+    var seen = initHashSet[string]()
+    seen.incl(start)
+    while frontier.len > 0 and under_limit(result.items.len, limit):
+        let cur = take_newest(frontier)
+        if tree_touches_path(repo, cur.commit, pathKey):
+            result.items.add((cur.oid, cur.commit))
             if not under_limit(result.items.len, limit):
                 break
-            if touches(graph.nodes[oid].commit, pathKey):
-                result.items.add((oid, graph.nodes[oid].commit))
+        for parent in cur.commit.parents:
+            if parent.len == 0 or parent in seen:
+                continue
+            seen.incl(parent)
+            let pLoaded = load_commit(parent, repo)
+            if pLoaded.error.len > 0:
+                return (result.items, pLoaded.error)
+            frontier.add(FrontierItem(oid: parent, commit: pLoaded.commit))
 
 proc short_oid(oid: string): string =
     if oid.len > 8: oid[0 .. 7] else: oid

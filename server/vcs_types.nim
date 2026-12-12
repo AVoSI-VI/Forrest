@@ -32,6 +32,7 @@ type
     oid*: string
     size*: int
     oid_count*: int
+    symlink_target*: string
 
   CommitSummaryDto* = object
     oid*: string
@@ -71,6 +72,9 @@ type
     commit_oid*: string
     oid*: string
     path*: string
+    kind*: string
+    mode*: string
+    symlink_target*: string
     size*: int
     is_binary*: bool
     truncated*: bool
@@ -97,6 +101,8 @@ type
     status*: string
     old_oid*: string
     new_oid*: string
+    old_mode*: string
+    new_mode*: string
     additions*: int
     deletions*: int
     binary*: bool

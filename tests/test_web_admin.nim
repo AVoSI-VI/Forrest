@@ -119,9 +119,13 @@ proc seedBareCommit(repoDir, branch, author, email, message: string,
   serialize_and_write_branch(branches, repoDir)
 
   var baseSnap = initTable[string, seq[string]]()
+  var baseTree = ""
   var parents: seq[string] = @[]
   if parentOid.len > 0:
-    baseSnap = get_commit(parentOid, repoDir).commitContent
+    let pc = get_commit(parentOid, repoDir)
+    baseTree = pc.treeOid
+    if baseTree.len == 0:
+      baseSnap = pc.commitContent
     parents.add(parentOid)
 
   var idx = initTable[string, IndexEntry]()
@@ -133,7 +137,7 @@ proc seedBareCommit(repoDir, branch, author, email, message: string,
     idx[key] = IndexEntry(oid: oid, action: actionAdd)
   serialize_and_write_index(idx, repoDir)
   result = stage.commit_staged(message, parents, baseSnap, repoDir,
-    authorName = author, authorEmail = email)
+    authorName = author, authorEmail = email, baseTreeOid = baseTree)
 
 suite "web admin and moderation integration":
   test "RBAC, user suspend/ban/reset, repo archive/quarantine/transfer/delete, reports, redaction, and audit":

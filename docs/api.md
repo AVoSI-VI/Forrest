@@ -32,15 +32,15 @@ Browser mutations send the session cookie plus `X-CSRF-Token` or a `_csrf` form 
 | `PUT /api/v1/repos/:owner/:repo/collaborators/:username` | repo-owner or admin | `{permission}` (`read`, `write`, `admin`) | `200 {username, permission, added_at}` |
 | `DELETE /api/v1/repos/:owner/:repo/collaborators/:username` | repo-owner or admin | | `204` |
 | `GET /api/v1/repos/:owner/:repo/tree` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, path, empty, entries, readme_name}` |
-| `GET /api/v1/repos/:owner/:repo/blob` | repo-read | `?ref=&path=&oid=` | `200 {ref, commit_oid, oid, path, size, is_binary, truncated, content, history}` |
+| `GET /api/v1/repos/:owner/:repo/blob` | repo-read | `?ref=&path=&oid=` | `200 {ref, commit_oid, oid, path, kind, mode, symlink_target, size, is_binary, truncated, content, history}` |
 | `GET /api/v1/repos/:owner/:repo/raw` | repo-read, gated by `features.allow_raw_download` | `?ref=&path=&oid=` | `200` raw bytes, `Content-Disposition: inline`, `Content-Security-Policy: default-src 'none'; sandbox` |
 | `GET /api/v1/repos/:owner/:repo/commits` | repo-read | `?ref=&path=&limit=&offset=` | `200 {ref, commit_oid, path, items: [CommitSummary], has_more}` |
 | `GET /api/v1/repos/:owner/:repo/commits/:oid` | repo-read | | `200 CommitDetail` with stats and per-file unified diffs |
 | `GET /api/v1/repos/:owner/:repo/blame` | repo-read | `?ref=&path=` | `200 {ref, commit_oid, path, is_binary, lines: [BlameLine]}` |
 | `GET /api/v1/repos/:owner/:repo/grep` | repo-read, gated by `features.enable_code_search` | `?ref=&q=&path=&ignore_case=&literal=` | `200 {ref, commit_oid, query, matches: [GrepMatch], binary_paths, truncated}` |
-| `GET /api/v1/repos/:owner/:repo/sync/refs` | repo-read | `?paths=&ref=` optional sparse filter | `200 {head, head_oid, branches, tags, sparse_oids}` |
-| `POST /api/v1/repos/:owner/:repo/sync/missing` | repo-read | `{want_commits, want_blobs}` | `200 {commits, blobs}` base64 plus `FRZ1` zlib |
-| `POST /api/v1/repos/:owner/:repo/sync/push` | repo-write | `{branch, old_oid, new_oid, force?, commits, blobs, tags?}` | `200 {updated_ref, new_oid}` |
+| `GET /api/v1/repos/:owner/:repo/sync/refs` | repo-read | `?paths=&ref=` optional sparse filter | `200 {head, head_oid, branches, tags, sparse_oids, sparse_modes}` |
+| `POST /api/v1/repos/:owner/:repo/sync/missing` | repo-read | `{want_commits, want_trees?, want_blobs}` | `200 {commits, trees, blobs}` base64 plus `FRZ1` zlib |
+| `POST /api/v1/repos/:owner/:repo/sync/push` | repo-write | `{branch, old_oid, new_oid, force?, stage_only?, commits, trees?, blobs, tags?}` | `200 {updated_ref, new_oid}` |
 | `GET /api/v1/repos/:owner/:repo/issues` | repo-read, gated by `features.issues_enabled` | `?state=&label=&q=&page=&per_page=` | `200 {items: [Issue], total}` |
 | `POST /api/v1/repos/:owner/:repo/issues` | required | `{title, body, labels}` | `201 Issue` |
 | `GET /api/v1/repos/:owner/:repo/issues/:num` | repo-read | | `200 IssueDetail` (issue + `comments`) |
@@ -70,13 +70,14 @@ All code browsing endpoints accept `ref` (branch name, tag name, full commit OID
   "path": "src",
   "empty": false,
   "entries": [
-    {"name": "app.nim", "path": "src/app.nim", "kind": "file", "oid": "4b1c...64hex", "size": 48, "oid_count": 2}
+    {"name": "app.nim", "path": "src/app.nim", "kind": "file", "oid": "4b1c...64hex", "size": 48, "oid_count": 2, "symlink_target": ""},
+    {"name": "link", "path": "src/link", "kind": "symlink", "oid": "9e1a...64hex", "size": 7, "oid_count": 1, "symlink_target": "app.nim"}
   ],
   "readme_name": ""
 }
 ```
 
-`GET /api/v1/repos/:owner/:repo/blob?ref=main&path=src/app.nim` (optional `&oid=<oid>` selects a historical revision from the file's OID timeline; binary blobs return `is_binary: true` and `content: ""`):
+`GET /api/v1/repos/:owner/:repo/blob?ref=main&path=src/app.nim` (optional `&oid=<oid>` selects a historical revision from the file's OID timeline; binary blobs return `is_binary: true` and `content: ""`; symlinks return `kind: "symlink"`, `mode: "120000"`, and `symlink_target`):
 
 ```json
 {
@@ -84,6 +85,9 @@ All code browsing endpoints accept `ref` (branch name, tag name, full commit OID
   "commit_oid": "9a3f...64hex",
   "oid": "4b1c...64hex",
   "path": "src/app.nim",
+  "kind": "file",
+  "mode": "100644",
+  "symlink_target": "",
   "size": 48,
   "is_binary": false,
   "truncated": false,
@@ -173,19 +177,21 @@ HTTP sync endpoints enforce repository visibility (`404 repo.not_found` for unau
   "head_oid": "9a3f...64hex",
   "branches": {"main": "9a3f...64hex"},
   "tags": {"v1.0": {"oid": "9a3f...64hex", "annotated": true, "message": "Release 1.0", "tagger": "Alice <alice@example.com>", "timestamp": "2026-12-03T15:00:00Z"}},
-  "sparse_oids": {"./src/app.nim": ["1d8e...64hex", "4b1c...64hex"]}
+  "sparse_oids": {"./src/app.nim": ["1d8e...64hex", "4b1c...64hex"]},
+  "sparse_modes": {"./src/link": "120000"}
 }
 ```
 
 `POST /api/v1/repos/:owner/:repo/sync/missing`
 
-Request: `{"want_commits": ["9a3f...64hex"], "want_blobs": ["4b1c...64hex"]}`
+Request: `{"want_commits": ["9a3f...64hex"], "want_trees": ["2e4a...64hex"], "want_blobs": ["4b1c...64hex"]}`
 
 Response (`data` is `base64("FRZ1" || zlib(rawBytes))`):
 
 ```json
 {
   "commits": [{"oid": "9a3f...64hex", "data": "RlJaMXja..."}],
+  "trees": [{"oid": "2e4a...64hex", "data": "RlJaMXja..."}],
   "blobs": [{"oid": "4b1c...64hex", "data": "RlJaMXja..."}]
 }
 ```
@@ -200,13 +206,15 @@ Request:
   "old_oid": "7c2a...64hex",
   "new_oid": "9a3f...64hex",
   "force": false,
+  "stage_only": false,
   "commits": [{"oid": "9a3f...64hex", "data": "RlJaMXja..."}],
+  "trees": [{"oid": "2e4a...64hex", "data": "RlJaMXja..."}],
   "blobs": [{"oid": "4b1c...64hex", "data": "RlJaMXja..."}],
   "tags": {}
 }
 ```
 
-Response (`200`): `{"updated_ref": "main", "new_oid": "9a3f...64hex"}`
+Response (`200`): `{"updated_ref": "main", "new_oid": "9a3f...64hex"}` (or empty strings when `stage_only: true` uploads an intermediate object chunk for large pushes within `FORREST_MAX_BODY_BYTES`).
 
 Non-fast-forward updates return `409 push.non_fast_forward` unless `force: true` is set. Force-pushing the repository's `default_branch` requires repository owner, `admin` collaborator, or site `admin` permission (`403 auth.forbidden` otherwise). After persisting verified objects and updating the branch pointer, the server executes `.Forrest/hooks/post-receive` if present and executable.
 

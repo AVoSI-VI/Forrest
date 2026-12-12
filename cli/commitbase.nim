@@ -1,15 +1,37 @@
 import std/[algorithm, os, strutils, tables]
 
 import data, base, hooks, stage, reflog
-import ../lib/[repopath, serializeinteractions]
-import ../TYPEDEFS/commitObj
+import ../lib/[headcache, repopath, serializeinteractions, statcache, treestore]
+import ../TYPEDEFS/[commitObj, indexObj]
 
-proc read_tree_commit(repo: string, commitContent: Table[string, seq[string]]) =
+proc read_tree_commit(repo: string, commit: COMMIT) =
+    let leaves =
+        if commit.treeOid.len > 0:
+            let cached = try_load_headtree(repo, commit.treeOid)
+            if cached.hit: headtree_to_leaves(cached.tree)
+            else: walk_commit_entries(repo, commit)
+        else:
+            walk_commit_entries(repo, commit)
+    var keys = newSeqOfCap[string](leaves.len)
+    var modes = initTable[string, string]()
+    for leaf in leaves:
+        keys.add(leaf.path)
+        if is_symlink_mode(leaf.mode):
+            modes[leaf.path] = modeSymlink
+    let root = worktree_root(repo)
+    let checkErr = base.validate_tree_materialization(root, keys, modes)
+    if checkErr.len > 0:
+        echo checkErr
+        quit(QuitFailure)
     base.empty_current_directory(repo)
-    for key, history in commitContent.pairs:
-        if history.len == 0:
-            continue
-        base.write_worktree_file(repo, key, data.get_object(history[^1], repo))
+    var cache = init_statcache()
+    for leaf in leaves:
+        let err = base.write_worktree_entry(repo, leaf.path, data.get_object(leaf.oid, repo), leaf.mode)
+        if err.len > 0:
+            echo err
+            quit(QuitFailure)
+        record_stat(cache, leaf.path, worktree_file(root, leaf.path), leaf.oid, leaf.mode)
+    save_statcache(repo, cache)
 
 proc is_hex_prefix(value: string): bool =
     if value.len < 8 or value.len >= 64:
@@ -220,16 +242,26 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
         if hookErr.len > 0:
             return hookErr
         var diffBase = initTable[string, seq[string]]()
+        var diffBaseModes = initTable[string, string]()
+        var diffBaseTree = ""
         if prev.parents.len > 0 and prev.parents[0].len > 0:
-            diffBase = get_commit(prev.parents[0], repo).commitContent
+            let pCommit = get_commit(prev.parents[0], repo)
+            diffBaseTree = pCommit.treeOid
+            if diffBaseTree.len == 0:
+                diffBase = pCommit.commitContent
+                diffBaseModes = pCommit.modes
         let oid = stage.commit_staged(
             finalMsg,
             prev.parents,
-            prev.commitContent,
+            if prev.treeOid.len > 0: initTable[string, seq[string]]() else: prev.commitContent,
             repo,
             allowEmpty = true,
             useDiffBase = true,
-            diffBaseSnapshot = diffBase)
+            diffBaseSnapshot = diffBase,
+            baseModes = prev.modes,
+            diffBaseModes = diffBaseModes,
+            baseTreeOid = prev.treeOid,
+            diffBaseTreeOid = diffBaseTree)
         if is_oid_hex(oid):
             clear_merge_state(repo)
             record_reflog(headOid, oid, refLabel, "commit (amend): " & commit_subject(finalMsg), repo)
@@ -244,9 +276,16 @@ proc commit*(message: string = "", amend: bool = false, repoDir: string = ""): s
     if hookErr.len > 0:
         return hookErr
     var baseSnapshot = initTable[string, seq[string]]()
+    var baseModes = initTable[string, string]()
+    var baseTree = ""
     if headOid.len > 0:
-        baseSnapshot = get_commit(headOid, repo).commitContent
-    let oid = stage.commit_staged(finalMsg, parents_for_next_commit(repo), baseSnapshot, repo)
+        let headCommit = get_commit(headOid, repo)
+        baseTree = headCommit.treeOid
+        if baseTree.len == 0:
+            baseSnapshot = headCommit.commitContent
+            baseModes = headCommit.modes
+    let oid = stage.commit_staged(finalMsg, parents_for_next_commit(repo), baseSnapshot, repo,
+        baseModes = baseModes, baseTreeOid = baseTree)
     if is_oid_hex(oid):
         clear_merge_state(repo)
         let actionPrefix = if merging: "commit (merge): " else: "commit: "
@@ -259,4 +298,4 @@ proc checkout_commit*(oid: string, repoDir: string = "") =
     if loaded.error.len > 0:
         echo loaded.error
         quit(QuitFailure)
-    read_tree_commit(repo, loaded.commit.commitContent)
+    read_tree_commit(repo, loaded.commit)

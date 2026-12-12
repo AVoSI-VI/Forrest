@@ -57,7 +57,9 @@ proc parseUnifiedPatch(patch: string): seq[ParsedHunk] {.gcsafe.} =
   var newLine = 0
   for rawLine in patch.splitLines():
     if rawLine.startsWith("diff --forrest ") or rawLine.startsWith("--- ") or
-        rawLine.startsWith("+++ ") or rawLine == "new file" or rawLine == "deleted file":
+        rawLine.startsWith("+++ ") or rawLine.startsWith("new file") or
+        rawLine.startsWith("deleted file") or rawLine.startsWith("old mode ") or
+        rawLine.startsWith("new mode "):
       continue
     if rawLine.startsWith("@@ "):
       if inHunk:
@@ -249,7 +251,11 @@ proc renderFileDiffList*(repoBase, refForBlob: string,
     else:
       let hunks = parseUnifiedPatch(f.patch)
       if hunks.len == 0:
-        h.add("<p class=\"muted diff-binary-note\">No line differences.</p>")
+        if f.old_mode.len > 0 and f.new_mode.len > 0 and f.old_mode != f.new_mode:
+          h.add("<p class=\"muted diff-binary-note\">Mode changed (" &
+            escapeHtml(f.old_mode) & " -&gt; " & escapeHtml(f.new_mode) & ").</p>")
+        else:
+          h.add("<p class=\"muted diff-binary-note\">No line differences.</p>")
       else:
         let uCls = if isSplit: "diff-view-unified hidden" else: "diff-view-unified"
         let sCls = if isSplit: "diff-view-split" else: "diff-view-split hidden"

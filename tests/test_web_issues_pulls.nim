@@ -3,7 +3,7 @@ import std/[atomics, httpclient, json, net, os, strutils, tables, tempfiles, uni
 import mummy, tiny_sqlite
 
 import ../cli/[commitbase, data, stage]
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/indexObj
 import ../server/[config, http_app]
 import ../server/store/store_iface
@@ -110,9 +110,13 @@ proc seedBareCommit(repoDir, branch, author, email, message: string,
   serialize_and_write_branch(branches, repoDir)
 
   var baseSnap = initTable[string, seq[string]]()
+  var baseTree = ""
   var parents: seq[string] = @[]
   if parentOid.len > 0:
-    baseSnap = get_commit(parentOid, repoDir).commitContent
+    let pc = get_commit(parentOid, repoDir)
+    baseTree = pc.treeOid
+    if baseTree.len == 0:
+      baseSnap = pc.commitContent
     parents.add(parentOid)
 
   var idx = initTable[string, IndexEntry]()
@@ -124,7 +128,7 @@ proc seedBareCommit(repoDir, branch, author, email, message: string,
     idx[key] = IndexEntry(oid: oid, action: actionAdd)
   serialize_and_write_index(idx, repoDir)
   result = stage.commit_staged(message, parents, baseSnap, repoDir,
-    authorName = author, authorEmail = email)
+    authorName = author, authorEmail = email, baseTreeOid = baseTree)
 
 suite "web issues and pull requests (merge requests)":
   test "issue lifecycle, filters, comments, locking, RBAC, XSS escaping, and private repo isolation":
@@ -404,8 +408,9 @@ suite "web issues and pull requests (merge requests)":
 
     let mergeCommit = get_commit(mergeOid, repoDisk)
     check mergeCommit.parents == @[c2, cleanFeatOid]
-    check mergeCommit.commitContent.hasKey("./src/helper.nim")
-    check mergeCommit.commitContent.hasKey("./src/app.nim")
+    check mergeCommit.treeOid.len == 64
+    check lookup_commit_entry(repoDisk, mergeCommit, "./src/helper.nim").found
+    check lookup_commit_entry(repoDisk, mergeCommit, "./src/app.nim").found
 
     # Re-merging or closing an already merged PR -> 409 pull.conflict
     check httpReq(srv.baseUrl, "POST", "/api/v1/repos/alice/app/pulls/1/merge",

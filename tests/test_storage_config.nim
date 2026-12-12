@@ -85,13 +85,18 @@ suite "repo paths":
       check go(realDir, "init").exitCode == 0
       writeFile(realDir / "abs.txt", "abs\n")
       writeFile(outer / "escape.txt", "nope\n")
+      createDir(outer / "extdir")
+      writeFile(outer / "extdir" / "secret.txt", "nope\n")
       createSymlink(outer / "escape.txt", realDir / "escape-link.txt")
+      createSymlink(outer / "extdir", realDir / "escape-dir")
       setCurrentDir(realDir)
       check classify_repo_path(".\\a.txt", linkDir).kind == pathOk
       check classify_repo_path(".\\a.txt", linkDir).key == "./a.txt"
       check classify_repo_path("nested/.git/config", linkDir).kind == pathInvalid
       check classify_repo_path("nested/.Forrest/HEAD", linkDir).kind == pathInvalid
-      check classify_repo_path("escape-link.txt", realDir).kind == pathOutside
+      check classify_repo_path("escape-link.txt", realDir).kind == pathOk
+      check classify_repo_path("escape-link.txt", realDir).key == "./escape-link.txt"
+      check classify_repo_path("escape-dir/secret.txt", realDir).kind == pathInvalid
       setCurrentDir(previous)
       check go(realDir, "add", linkDir / "abs.txt").exitCode == 0
       check "new: ./abs.txt" in go(realDir, "status").output

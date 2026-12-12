@@ -1,7 +1,8 @@
-import std/[algorithm, os, strutils, tables]
+import std/[algorithm, os, strutils]
 
 import commitbase, data
-import ../lib/[diffengine, linematch, repopath]
+import ../lib/[diffengine, linematch, repopath, treestore]
+import ../TYPEDEFS/[commitObj, indexObj]
 
 type
     FileVersion = object
@@ -41,11 +42,6 @@ proc fail_cli(message: string) =
     echo message
     quit(QuitFailure)
 
-proc tip_of(snapshot: Table[string, seq[string]], path: string): string =
-    if (not snapshot.hasKey(path)) or snapshot[path].len == 0:
-        return ""
-    snapshot[path][^1]
-
 proc text_lines(text: string): seq[string] =
     result = @[]
     for change in diff_lines("", text):
@@ -71,7 +67,8 @@ proc file_versions(repo, startOid, path: string): tuple[versions: seq[FileVersio
         let loaded = load_commit(chain[i], repo)
         if loaded.error.len > 0:
             return (@[], loaded.error)
-        let tip = tip_of(loaded.commit.commitContent, path)
+        let entry = lookup_commit_entry(repo, loaded.commit, path)
+        let tip = if entry.found: entry.oid else: ""
         if tip.len == 0:
             prevTip = ""
             continue
@@ -143,7 +140,7 @@ proc get_blame*(repoDir, rawPath, refName: string): BlameResult =
         return BlameResult(error: loaded.error)
     result.path = selected.key
     result.refOid = loaded.oid
-    if tip_of(loaded.commit.commitContent, selected.key).len == 0:
+    if not lookup_commit_entry(repo, loaded.commit, selected.key).found:
         return BlameResult(path: selected.key, refOid: loaded.oid,
             error: "path not found: " & selected.key)
     let history = file_versions(repo, loaded.oid, selected.key)
@@ -190,12 +187,6 @@ proc run_blame*(args: seq[string], refName: string) =
     for line in blamed.lines:
         echo format_blame_line(line)
 
-proc under_any(filters: seq[string], path: string): bool =
-    for filter in filters:
-        if path_is_under(filter, path):
-            return true
-    false
-
 proc line_hit(line, pattern: string, literal, ignoreCase: bool, pat: Pattern): tuple[hit: bool, error: string] =
     if literal:
         if ignoreCase:
@@ -226,14 +217,11 @@ proc run_grep*(repoDir, pattern, refName: string, paths: seq[string] = @[],
         if compiled.error.len > 0:
             return GrepResult(error: compiled.error)
         pat = compiled.pat
-    var keys: seq[string] = @[]
-    for path in loaded.commit.commitContent.keys():
-        keys.add(path)
-    keys.sort()
-    for path in keys:
-        if filters.len > 0 and not under_any(filters, path):
+    for leaf in walk_commit_entries(repo, loaded.commit, filters):
+        let path = leaf.path
+        if is_symlink_mode(leaf.mode):
             continue
-        let tip = tip_of(loaded.commit.commitContent, path)
+        let tip = leaf.oid
         if tip.len == 0:
             continue
         var text = ""
