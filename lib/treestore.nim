@@ -22,6 +22,12 @@ type
         oid*: string
         mode*: string
 
+    AppliedTreeLeaf* = object
+        path*, action*: string
+        prevFound*: bool
+        prevOid*, prevMode*: string
+        newOid*, newMode*: string
+
     TreeWriteBatch* = object
         repoDir*: string
         treesDir*: string
@@ -192,7 +198,8 @@ proc insert_delta(root: TreeDeltaNode, segs: seq[string], entry: IndexEntry) {.g
     cur.leaves[segs[^1]] = entry
 
 proc apply_delta(repoDir: string, batch: var TreeWriteBatch, baseTreeOid: string,
-        delta: TreeDeltaNode, prefix: string): tuple[oid, error: string] {.gcsafe.} =
+        delta: TreeDeltaNode, prefix: string, collectChanges: bool,
+        outChanges: var seq[AppliedTreeLeaf]): tuple[oid, error: string] {.gcsafe.} =
     var cur = initTable[string, TreeEntry]()
     if baseTreeOid.len > 0:
         try:
@@ -201,11 +208,24 @@ proc apply_delta(repoDir: string, batch: var TreeWriteBatch, baseTreeOid: string
         except CatchableError as e:
             return ("", "failed to load tree " & baseTreeOid & ": " & e.msg)
 
+    var leafNames = newSeqOfCap[string](delta.leaves.len)
+    for name in delta.leaves.keys:
+        leafNames.add(name)
+    leafNames.sort()
+
     # Step A: remove deleted leaf entries before processing subdirs/adds
-    for name, entry in delta.leaves.pairs:
+    for name in leafNames:
+        let entry = delta.leaves[name]
         if entry.action == actionDelete:
-            if cur.hasKey(name) and cur[name].kind != TreeKindDir:
+            let hadPrev = cur.hasKey(name) and cur[name].kind != TreeKindDir
+            let prevOid = if hadPrev: cur[name].oid else: ""
+            let prevMode = if hadPrev: entry_mode(cur[name].kind) else: ""
+            if hadPrev:
                 cur.del(name)
+            if collectChanges:
+                outChanges.add(AppliedTreeLeaf(path: join_key(prefix, name),
+                    action: actionDelete, prevFound: hadPrev, prevOid: prevOid,
+                    prevMode: prevMode, newOid: "", newMode: ""))
 
     # Step B: recursively update touched subdirectories
     var subNames = newSeqOfCap[string](delta.subdirs.len)
@@ -215,7 +235,8 @@ proc apply_delta(repoDir: string, batch: var TreeWriteBatch, baseTreeOid: string
     for name in subNames:
         let childPrefix = join_key(prefix, name)
         let subBase = if cur.hasKey(name) and cur[name].kind == TreeKindDir: cur[name].oid else: ""
-        let subRes = apply_delta(repoDir, batch, subBase, delta.subdirs[name], childPrefix)
+        let subRes = apply_delta(repoDir, batch, subBase, delta.subdirs[name],
+            childPrefix, collectChanges, outChanges)
         if subRes.error.len > 0:
             return ("", subRes.error)
         if subRes.oid.len == 0:
@@ -229,16 +250,22 @@ proc apply_delta(repoDir: string, batch: var TreeWriteBatch, baseTreeOid: string
             cur[name] = TreeEntry(kind: TreeKindDir, name: name, oid: subRes.oid)
 
     # Step C: insert added/updated leaf entries
-    for name, entry in delta.leaves.pairs:
+    for name in leafNames:
+        let entry = delta.leaves[name]
         if entry.action != actionAdd:
             continue
         let childPrefix = join_key(prefix, name)
         if cur.hasKey(name) and cur[name].kind == TreeKindDir:
             return ("", "path conflicts with directory: " & childPrefix)
-        cur[name] = TreeEntry(
-            kind: mode_to_kind(entry.mode),
-            name: name,
-            oid: entry.oid)
+        let hadPrev = cur.hasKey(name) and cur[name].kind != TreeKindDir
+        let prevOid = if hadPrev: cur[name].oid else: ""
+        let prevMode = if hadPrev: entry_mode(cur[name].kind) else: ""
+        let newMode = normalize_mode(entry.mode)
+        cur[name] = TreeEntry(kind: mode_to_kind(newMode), name: name, oid: entry.oid)
+        if collectChanges:
+            outChanges.add(AppliedTreeLeaf(path: childPrefix, action: actionAdd,
+                prevFound: hadPrev, prevOid: prevOid, prevMode: prevMode,
+                newOid: entry.oid, newMode: newMode))
 
     if cur.len == 0:
         return ("", "")
@@ -252,29 +279,34 @@ proc apply_delta(repoDir: string, batch: var TreeWriteBatch, baseTreeOid: string
         ("", e.msg)
 
 proc apply_index_to_tree*(repoDir: string, batch: var TreeWriteBatch,
-        baseTreeOid: string, index: Table[string, IndexEntry]): tuple[oid, error: string] {.gcsafe.} =
-    ## Applies staged additions and deletions to `baseTreeOid` in O(|index| * depth).
+        baseTreeOid: string, index: Table[string, IndexEntry],
+        collectChanges: bool = true): tuple[oid, error: string, changes: seq[AppliedTreeLeaf]] {.gcsafe.} =
+    ## Applies staged additions and deletions to `baseTreeOid` in O(|index| * depth),
+    ## returning each leaf's previous `(found, oid, mode)` directly from loaded tree nodes.
+    var changes: seq[AppliedTreeLeaf] = @[]
     if index.len == 0:
         if baseTreeOid.len > 0:
-            return (baseTreeOid, "")
-        return (write_tree_node(batch, @[]), "")
+            return (baseTreeOid, "", changes)
+        return (write_tree_node(batch, @[]), "", changes)
     let root = TreeDeltaNode(
         leaves: initTable[string, IndexEntry](),
         subdirs: initTable[string, TreeDeltaNode]())
     for rawPath, entry in index.pairs:
         let segs = split_repo_key(rawPath)
         if segs.len == 0:
-            return ("", "path is invalid: " & rawPath)
+            return ("", "path is invalid: " & rawPath, @[])
         for seg in segs:
             if not is_valid_tree_name(seg):
-                return ("", "path is invalid: " & rawPath)
+                return ("", "path is invalid: " & rawPath, @[])
         insert_delta(root, segs, entry)
-    let res = apply_delta(repoDir, batch, baseTreeOid, root, "")
+    if collectChanges:
+        changes = newSeqOfCap[AppliedTreeLeaf](index.len)
+    let res = apply_delta(repoDir, batch, baseTreeOid, root, "", collectChanges, changes)
     if res.error.len > 0:
-        return ("", res.error)
+        return ("", res.error, @[])
     if res.oid.len == 0:
-        return (write_tree_node(batch, @[]), "")
-    res
+        return (write_tree_node(batch, @[]), "", changes)
+    (res.oid, "", changes)
 
 proc build_tree_from_v1_commit*(repoDir: string, batch: var TreeWriteBatch,
         c: COMMIT): tuple[oid, error: string] {.gcsafe.} =
@@ -285,7 +317,8 @@ proc build_tree_from_v1_commit*(repoDir: string, batch: var TreeWriteBatch,
     for path, hist in c.commitContent.pairs:
         if hist.len > 0:
             idx[path] = IndexEntry(action: actionAdd, oid: hist[^1], mode: commit_mode_of(c, path))
-    apply_index_to_tree(repoDir, batch, "", idx)
+    let res = apply_index_to_tree(repoDir, batch, "", idx, collectChanges = false)
+    (res.oid, res.error)
 
 proc lookup_tree_entry*(repoDir, treeOid, key: string): tuple[found: bool, oid, mode: string] {.gcsafe.} =
     if treeOid.len == 0:

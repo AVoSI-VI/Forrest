@@ -92,7 +92,7 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 | `.Forrest/HEAD` | current branch name, or a 64-character commit OID when `HEAD` is detached |
 | `.Forrest/config.json` | local config. Overrides the global file per key |
 | `.Forrest/serialized/Forrest.json` | path to ordered file OIDs. Keys are `./relative/path` with `/` |
-| `.Forrest/serialized/index.bin` | staged `IndexEntry` rows in compact `FRIX` v1 binary format (written atomically; transparently reads legacy `index.json` when `index.bin` is absent) |
+| `.Forrest/serialized/index.bin` | delta-only staged `IndexEntry` rows in compact `FRIX` v1 binary format (written atomically; `add` stores only differences from `HEAD` and unstages paths reverted back to `HEAD`, while retaining full staging on unborn branches, missing-blob self-healing in `.Forrest/objects/`, and active `MERGE_CONFLICTS` entries; transparently reads legacy `index.json` when `index.bin` is absent) |
 | `.Forrest/serialized/statcache.bin` | persistent worktree `lstat` cache in `FRSC` v1 binary format (`oid`, `mode`, `size`, `mtime`, `ino`, `dev`) with a racy-mtime guard so clean `status`, `diff`, `checkout`, `stash`, `rm`, and `add` skip reading unchanged files |
 | `.Forrest/serialized/deleted.json` | deleted tracked paths |
 | `.Forrest/serialized/remotes.json` | remote name to local path or `http(s)://` URL |

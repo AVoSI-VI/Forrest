@@ -179,7 +179,8 @@ proc compute_three_way_merge*(repoDir, baseOid, ourOid, theirOid: string): Compu
             ourTree = built.oid
 
     if result.updates.conflicts.len == 0:
-        let applied = apply_index_to_tree(repo, batch, ourTree, updates_to_index(result.updates))
+        let applied = apply_index_to_tree(repo, batch, ourTree,
+            updates_to_index(result.updates), collectChanges = false)
         if applied.error.len > 0:
             return ComputedMerge(error: applied.error)
         result.mergedTreeOid = applied.oid
