@@ -32,3 +32,4 @@ tests/test_web_issues_pulls
 tests/test_web_admin
 tests/test_switches
 tests/test_symlinks
+tests/test_statcache

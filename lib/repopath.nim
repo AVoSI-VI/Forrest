@@ -433,7 +433,8 @@ proc remove_empty_parents*(worktree, filePath: string) =
             break
         dir = parentDir(dir)
 
-proc walk_worktree_entries*(root: string, startKey: string = "."): WalkResult =
+proc walk_worktree_entries*(root: string, startKey: string = ".",
+        pruneDir: proc(dirKey: string): bool = nil): WalkResult =
     ## Walks real directories under `root` (starting at `startKey`), yielding
     ## normalized `./...` keys directly without per-file `canonical_path` calls.
     ## File, directory, and dangling symlinks are yielded as leaf `120000` entries
@@ -453,6 +454,8 @@ proc walk_worktree_entries*(root: string, startKey: string = "."): WalkResult =
                     continue
                 let entryKey = if cur.key == ".": "./" & base else: cur.key & "/" & base
                 if kind == pcDir and not symlinkExists(path):
+                    if pruneDir != nil and pruneDir(entryKey):
+                        continue
                     result.dirs.add(WalkDirEntry(key: entryKey, native: path))
                     pending.add((native: path, key: entryKey))
                 elif kind in {pcLinkToFile, pcLinkToDir} or symlinkExists(path):

@@ -1,6 +1,6 @@
 import std/[os, sets, strutils, tables]
 
-import serializeinteractions
+import repopath, serializeinteractions
 import ../TYPEDEFS/indexObj
 
 type
@@ -11,6 +11,8 @@ type
     ClearingMatcher* = object
         rules: seq[Rule]
         tracked: HashSet[string]
+        trackedDirs*: HashSet[string]
+        hasNegation*: bool
 
 proc strip_dot_slash(path: string): string =
     var p = path.replace('\\', '/')
@@ -116,23 +118,57 @@ proc load_rules(path: string): seq[Rule] =
         if parsed.ok:
             result.add(parsed.rule)
 
+proc build_tracked_dirs*(tracked: HashSet[string]): HashSet[string] =
+    ## Builds the set of all ancestor directory keys (`"."`, `"./a"`, `"./a/b"`, ...)
+    ## containing at least one tracked entry.
+    result = initHashSet[string]()
+    result.incl(".")
+    for key in tracked:
+        var cur = key.replace('\\', '/')
+        if cur.startsWith("./"):
+            cur = cur[2 .. ^1]
+        let parts = cur.split('/')
+        var prefix = ""
+        for i in 0 ..< parts.len - 1:
+            prefix = if prefix.len == 0: parts[i] else: prefix & "/" & parts[i]
+            result.incl("./" & prefix)
+
+proc build_tracked_dirs*(tracked: openArray[string]): HashSet[string] =
+    var s = initHashSet[string](max(16, tracked.len))
+    for key in tracked:
+        s.incl(key)
+    build_tracked_dirs(s)
+
+proc load_clearing_from*(repoDir: string, trackedKeys: HashSet[string]): ClearingMatcher =
+    ## Builds a `.clearing` matcher from a preloaded set of tracked `./...` keys
+    ## without re-reading `index.bin`, `Forrest.json`, or `deleted.json`.
+    result.tracked = initHashSet[string](max(16, trackedKeys.len * 2))
+    for key in trackedKeys:
+        result.tracked.incl(key)
+        result.tracked.incl(strip_dot_slash(key))
+    result.trackedDirs = build_tracked_dirs(trackedKeys)
+    result.rules = load_rules(parentDir(resolve_repo_dir(repoDir)) / ".clearing")
+    result.hasNegation = false
+    for r in result.rules:
+        if r.negated:
+            result.hasNegation = true
+            break
+
 proc load_clearing*(repoDir: string): ClearingMatcher =
     ## One matcher for one repository. No process-wide cache, so callers stay thread-safe.
-    result.tracked = initHashSet[string]()
-    let deleted = return_deleted(repoDir)
+    let deleted = toHashSet(return_deleted(repoDir))
     let index = return_index_as_table(repoDir)
+    var trackedKeys = initHashSet[string]()
     for key in return_forrest_as_table(repoDir).keys():
         if key in deleted:
             continue
         if index.hasKey(key) and index[key].action == actionDelete:
             continue
-        result.tracked.incl(key)
-        result.tracked.incl(strip_dot_slash(key))
+        trackedKeys.incl(key)
     for key, entry in index.pairs:
         if entry.action == actionAdd:
-            result.tracked.incl(key)
-            result.tracked.incl(strip_dot_slash(key))
-    result.rules = load_rules(parentDir(repoDir) / ".clearing")
+            trackedKeys.incl(key)
+    load_clearing_from(repoDir, trackedKeys)
 
 proc class_matches(pat: string, start: int, ch: char): tuple[parsed: bool, matched: bool, next: int] =
     var i = start + 1
@@ -230,6 +266,8 @@ proc rules_ignore(rules: seq[Rule], segs: seq[string], isDir: bool): bool =
 proc is_ignored*(matcher: ClearingMatcher, path: string, isDir: bool): bool =
     if has_builtin(path):
         return true
+    if matcher.rules.len == 0:
+        return false
     let stripped = strip_dot_slash(path)
     if matcher.tracked.contains(path) or matcher.tracked.contains(stripped):
         return false
@@ -241,3 +279,15 @@ proc is_ignored*(matcher: ClearingMatcher, path: string, isDir: bool): bool =
             if rules_ignore(matcher.rules, segs[0 .. i], true):
                 return true
     rules_ignore(matcher.rules, segs, isDir)
+
+proc should_prune_dir*(matcher: ClearingMatcher, dirKey: string): bool =
+    ## True when an entire directory subtree can be skipped during worktree walk:
+    ## no `!` negation rule can re-include children, no tracked path lives under
+    ## `dirKey`, and `.clearing` ignores `dirKey`.
+    if matcher.rules.len == 0 or matcher.hasNegation:
+        return false
+    if dirKey.len == 0 or dirKey == "." or dirKey == "./":
+        return false
+    if dirKey in matcher.trackedDirs:
+        return false
+    is_ignored(matcher, dirKey, true)

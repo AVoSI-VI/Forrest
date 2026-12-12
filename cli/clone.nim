@@ -1,6 +1,6 @@
 import std/[algorithm, os, strutils, tables]
 
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 import ./[base, commitbase, data, remote, sync]
 
@@ -138,15 +138,19 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
     for pathKey in sparseMap.keys():
         sparseKeys.add(pathKey)
     sparseKeys.sort()
-    let checkErr = base.validate_tree_materialization(worktree_root(repo), sparseKeys, sparseModes)
+    let root = worktree_root(repo)
+    let checkErr = base.validate_tree_materialization(root, sparseKeys, sparseModes)
     if checkErr.len > 0:
         return checkErr
+    var cache = init_statcache()
     for pathKey in sparseKeys:
-        let err = base.write_worktree_entry(repo, pathKey,
-            data.get_object(sparseMap[pathKey][^1], repo),
-            mode_of(sparseModes, pathKey))
+        let oid = sparseMap[pathKey][^1]
+        let mode = mode_of(sparseModes, pathKey)
+        let err = base.write_worktree_entry(repo, pathKey, data.get_object(oid, repo), mode)
         if err.len > 0:
             return err
+        record_stat(cache, pathKey, worktree_file(root, pathKey), oid, mode)
+    save_statcache(repo, cache)
     ""
 
 proc clone_file_sparse*(remoteRepoTag: string, fileAndPath: string, token: string = "") =

@@ -37,3 +37,4 @@ task test, "Build both binaries and run the CLI and web test suites":
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_web_admin.nim"
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_switches.nim"
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_symlinks.nim"
+  exec "nim c -r --hints:off tests/test_statcache.nim"

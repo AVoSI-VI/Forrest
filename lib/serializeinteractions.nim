@@ -3,7 +3,7 @@ import std/[os, strutils, tables]
 import jsony
 
 import ../TYPEDEFS/[indexObj, stashObj, tagObj]
-import repopath
+import indexcodec, repopath
 
 proc repo_file(repoDir, tail: string): string =
     resolve_repo_dir(repoDir) / tail
@@ -63,20 +63,28 @@ proc serialize_and_write_remote_refs*(refs: Table[string, Table[string, string]]
     write_json(repo_file(repoDir, "serialized" / "remote_refs.json"), refs, "remote_refs.json file")
 
 proc return_index_as_table*(repoDir: string = ""): Table[string, IndexEntry] =
-    read_json_table(repo_file(repoDir, "serialized" / "index.json"), initTable[string, IndexEntry]())
+    try:
+        read_index_file(resolve_repo_dir(repoDir))
+    except CatchableError:
+        initTable[string, IndexEntry]()
 
 proc return_deleted*(repoDir: string = ""): seq[string] =
     read_json_table(repo_file(repoDir, "serialized" / "deleted.json"), newSeq[string]())
 
 proc serialize_and_write_index*(index: Table[string, IndexEntry], repoDir: string = "") =
-    write_json(repo_file(repoDir, "serialized" / "index.json"), index, "index.json file")
+    try:
+        write_index_file(resolve_repo_dir(repoDir), index)
+    except CatchableError as e:
+        echo "unable to write serialized index.bin file"
+        echo ""
+        echo e.msg
 
 proc serialize_and_write_deleted*(deleted: seq[string], repoDir: string = "") =
     write_json(repo_file(repoDir, "serialized" / "deleted.json"), deleted, "deleted.json file")
 
 proc ensure_staging_files*(repoDir: string = "") =
     let dir = resolve_repo_dir(repoDir)
-    if not fileExists(dir / "serialized" / "index.json"):
+    if not fileExists(index_bin_path(dir)) and not fileExists(index_json_path(dir)):
         serialize_and_write_index(initTable[string, IndexEntry](), dir)
     if not fileExists(dir / "serialized" / "deleted.json"):
         serialize_and_write_deleted(@[], dir)

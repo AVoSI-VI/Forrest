@@ -1,7 +1,7 @@
-import std/[algorithm, strutils, tables]
+import std/[algorithm, sets, strutils, tables]
 
 import base, commitbase, data, merge, stage
-import ../lib/[clearing, filehasher, repopath, serializeinteractions]
+import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj, stashObj]
 
 proc fail(message: string) =
@@ -41,6 +41,8 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
         headSubj = commit_subject(loaded.commit.commitMessage)
 
     let index = return_index_as_table(repo)
+    var cache = load_statcache(repo)
+    var dirCache = initTable[string, bool]()
     var workFiles = initTable[string, string]()
     var workModes = initTable[string, string]()
     var workDeleted: seq[string] = @[]
@@ -49,18 +51,26 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
 
     for path, headFileOid in headTips.pairs:
         let headMode = mode_of(headModes, path)
-        if worktree_entry_exists(root, path):
+        if not cached_has_symlink_ancestor(root, path, dirCache):
             let native = fs(repo, path)
-            let h = hash_worktree_entry(native)
-            if h.oid != headFileOid or h.mode != headMode:
-                let saved = data.hash_entry_object(native, repo)
-                if saved.error.len > 0:
-                    fail(saved.error)
-                workFiles[path] = saved.oid
-                if is_symlink_mode(saved.mode):
-                    workModes[path] = modeSymlink
-        else:
-            workDeleted.add(path)
+            let st = lstat_entry(native)
+            if st.ok and not st.isDir:
+                let res = resolve_worktree_oid(cache, path, native, st)
+                if res.error.len > 0:
+                    if cache.dirty:
+                        save_statcache(repo, cache)
+                    fail(res.error)
+                if res.oid != headFileOid or res.mode != headMode:
+                    let saved = data.hash_entry_object(native, repo)
+                    if saved.error.len > 0:
+                        if cache.dirty:
+                            save_statcache(repo, cache)
+                        fail(saved.error)
+                    workFiles[path] = saved.oid
+                    if is_symlink_mode(saved.mode):
+                        workModes[path] = modeSymlink
+                continue
+        workDeleted.add(path)
 
     for path, entry in index.pairs:
         if entry.action != actionAdd or headTips.hasKey(path):
@@ -69,6 +79,8 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
             let native = fs(repo, path)
             let saved = data.hash_entry_object(native, repo)
             if saved.error.len > 0:
+                if cache.dirty:
+                    save_statcache(repo, cache)
                 fail(saved.error)
             workFiles[path] = saved.oid
             if is_symlink_mode(saved.mode):
@@ -77,8 +89,16 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
             workDeleted.add(path)
 
     if includeUntracked:
-        let matcher = load_clearing(repo)
-        let walked = walk_worktree_entries(root)
+        var trackedKeys = initHashSet[string](max(16, headTips.len + index.len))
+        for k in headTips.keys():
+            if not (index.hasKey(k) and index[k].action == actionDelete):
+                trackedKeys.incl(k)
+        for k, e in index.pairs:
+            if e.action == actionAdd:
+                trackedKeys.incl(k)
+        let matcher = load_clearing_from(repo, trackedKeys)
+        let walked = walk_worktree_entries(root, ".",
+            proc(d: string): bool = should_prune_dir(matcher, d))
         for err in walked.errors:
             fail(err)
         for item in walked.entries:
@@ -97,6 +117,8 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
                     untrackedModes[key] = modeSymlink
 
     if index.len == 0 and workFiles.len == 0 and workDeleted.len == 0 and untrackedFiles.len == 0:
+        if cache.dirty:
+            save_statcache(repo, cache)
         echo "No local changes to save"
         return
 
@@ -139,30 +161,37 @@ proc stash_push(repo, customMessage: string, includeUntracked: bool) =
             if native.len > 0 and entry_exists(native):
                 remove_worktree_entry(native)
                 remove_empty_parents(root, native)
+            remove_stat(cache, path)
     for path, idxEntry in index.pairs:
         if idxEntry.action == actionAdd and not headTips.hasKey(path):
             let native = fs(repo, path)
             if native.len > 0 and entry_exists(native):
                 remove_worktree_entry(native)
                 remove_empty_parents(root, native)
+            remove_stat(cache, path)
     for path in untrackedFiles.keys():
         let native = fs(repo, path)
         if native.len > 0 and entry_exists(native):
             remove_worktree_entry(native)
             remove_empty_parents(root, native)
+        remove_stat(cache, path)
     for path in workFiles.keys():
         if headTips.hasKey(path):
-            let err = base.write_worktree_entry(repo, path, data.get_object(headTips[path], repo),
-                mode_of(headModes, path))
+            let mode = mode_of(headModes, path)
+            let err = base.write_worktree_entry(repo, path, data.get_object(headTips[path], repo), mode)
             if err.len > 0:
                 fail(err)
+            record_stat(cache, path, fs(repo, path), headTips[path], mode)
     for path in workDeleted:
         if headTips.hasKey(path):
-            let err = base.write_worktree_entry(repo, path, data.get_object(headTips[path], repo),
-                mode_of(headModes, path))
+            let mode = mode_of(headModes, path)
+            let err = base.write_worktree_entry(repo, path, data.get_object(headTips[path], repo), mode)
             if err.len > 0:
                 fail(err)
+            record_stat(cache, path, fs(repo, path), headTips[path], mode)
 
+    if cache.dirty:
+        save_statcache(repo, cache)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     clear_merge_state(repo)
     echo "Saved working directory and index state " & msg
@@ -198,6 +227,7 @@ proc stash_apply(repo: string, idx: int, dropAfter: bool) =
     for path in entry.worktreeFiles.keys():
         workKeys.add(path)
     workKeys.sort()
+    var cache = load_statcache(repo)
 
     for path in workKeys:
         let stashOid = entry.worktreeFiles[path]
@@ -215,11 +245,13 @@ proc stash_apply(repo: string, idx: int, dropAfter: bool) =
                 let err = base.write_worktree_entry(repo, path, marked, modeRegular)
                 if err.len > 0:
                     fail(err)
+                remove_stat(cache, path)
                 conflicts.add(path)
                 continue
         let err = base.write_worktree_entry(repo, path, data.get_object(stashOid, repo), stashMode)
         if err.len > 0:
             fail(err)
+        record_stat(cache, path, fs(repo, path), stashOid, stashMode)
 
     for path in entry.worktreeDeleted:
         if worktree_entry_exists(root, path):
@@ -230,14 +262,19 @@ proc stash_apply(repo: string, idx: int, dropAfter: bool) =
             if baseTip.len == 0 or (cur.oid == baseTip and cur.mode == baseMode):
                 remove_worktree_entry(native)
                 remove_empty_parents(root, native)
+                remove_stat(cache, path)
             else:
                 conflicts.add(path)
 
     for path, oid in entry.untrackedFiles.pairs:
-        let err = base.write_worktree_entry(repo, path, data.get_object(oid, repo),
-            mode_of(entry.untrackedModes, path))
+        let uMode = mode_of(entry.untrackedModes, path)
+        let err = base.write_worktree_entry(repo, path, data.get_object(oid, repo), uMode)
         if err.len > 0:
             fail(err)
+        record_stat(cache, path, fs(repo, path), oid, uMode)
+
+    if cache.dirty:
+        save_statcache(repo, cache)
 
     var index = return_index_as_table(repo)
     for path, idxEntry in entry.index.pairs:

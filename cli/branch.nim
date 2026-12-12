@@ -1,7 +1,7 @@
 import std/[algorithm, sets, tables]
 
 import data, base, commitbase, reflog
-import ../lib/[filehasher, repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/commitObj
 
 proc fail(message: string) =
@@ -21,18 +21,23 @@ proc worktree_block*(repoDir: string = ""): string =
         return ""
     let root = worktree_root(repo)
     let commit = commitbase.get_commit(oid, repo)
+    var cache = load_statcache(repo)
+    var dirCache = initTable[string, bool]()
     for path, history in commit.commitContent.pairs:
         if history.len == 0:
             continue
-        if not worktree_entry_exists(root, path):
+        if cached_has_symlink_ancestor(root, path, dirCache):
+            if cache.dirty:
+                save_statcache(repo, cache)
             return "worktree does not match the current commit"
         let native = fs(repo, path)
-        try:
-            let h = hash_worktree_entry(native)
-            if h.oid != history[^1] or h.mode != commit_mode_of(commit, path):
-                return "worktree does not match the current commit"
-        except CatchableError:
+        let res = resolve_worktree_oid(cache, path, native)
+        if res.error.len > 0 or res.oid != history[^1] or res.mode != commit_mode_of(commit, path):
+            if cache.dirty:
+                save_statcache(repo, cache)
             return "worktree does not match the current commit"
+    if cache.dirty:
+        save_statcache(repo, cache)
     ""
 
 proc deleted_for_snapshot*(repo: string, snapshot: Table[string, seq[string]]): seq[string] =
@@ -57,25 +62,32 @@ proc switch_to_commit*(oid, previousOid: string, repoDir: string = "") =
             removing.incl(path)
             removeList.add(path)
     var targetKeys: seq[string] = @[]
+    var keepKeys = initHashSet[string](max(16, target.len))
     for path, history in target.pairs:
         if history.len > 0:
             targetKeys.add(path)
+            keepKeys.incl(path)
     targetKeys.sort()
     let checkErr = base.validate_tree_materialization(root, targetKeys, targetCommit.modes, removing)
     if checkErr.len > 0:
         fail(checkErr)
+    var cache = load_statcache(repo)
     removeList.sort(proc(a, b: string): int = cmp(b.len, a.len))
     for path in removeList:
         let native = fs(repo, path)
         if native.len > 0 and entry_exists(native):
             remove_worktree_entry(native)
             remove_empty_parents(root, native)
+        remove_stat(cache, path)
     for path in targetKeys:
         let history = target[path]
-        let err = base.write_worktree_entry(repo, path, data.get_object(history[^1], repo),
-            commit_mode_of(targetCommit, path))
+        let mode = commit_mode_of(targetCommit, path)
+        let err = base.write_worktree_entry(repo, path, data.get_object(history[^1], repo), mode)
         if err.len > 0:
             fail(err)
+        record_stat(cache, path, fs(repo, path), history[^1], mode)
+    prune_statcache(cache, keepKeys)
+    save_statcache(repo, cache)
     serialize_and_write_deleted(deleted_for_snapshot(repo, target), repo)
 
 proc list_branches*() =

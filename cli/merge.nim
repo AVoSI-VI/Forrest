@@ -1,7 +1,7 @@
 import std/[algorithm, os, tables]
 
 import data, base, branch, commitbase, reflog
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 type
@@ -193,23 +193,30 @@ proc apply_three_way*(repo: string, res: ThreeWayResult, label: string,
         index: var Table[string, IndexEntry]): seq[string] =
     ## Applies a 3-way merge result to the worktree and index, returning conflicted paths.
     result = @[]
+    var cache = load_statcache(repo)
     var deletes = res.deletes
     deletes.sort(proc(a, b: string): int = cmp(b.len, a.len))
     for path in deletes:
         take_delete(repo, index, path)
+        remove_stat(cache, path)
     var addKeys: seq[string] = @[]
     for path in res.adds.keys():
         addKeys.add(path)
     addKeys.sort()
     for path in addKeys:
-        take_add(repo, index, path, res.adds[path], mode_of(res.addModes, path))
+        let mode = mode_of(res.addModes, path)
+        take_add(repo, index, path, res.adds[path], mode)
+        record_stat(cache, path, fs(repo, path), res.adds[path], mode)
     for c in res.conflicts:
         let marked = conflict_text(side_text(repo, c.oursOid), side_text(repo, c.theirsOid), label)
         let err = base.write_worktree_entry(repo, c.path, marked, modeRegular)
         if err.len > 0:
             echo err
             quit(QuitFailure)
+        remove_stat(cache, c.path)
         result.add(c.path)
+    if cache.dirty:
+        save_statcache(repo, cache)
     result.sort()
 
 proc merge_branch*(tag: string) =

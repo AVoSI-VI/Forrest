@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import base, commitbase, data, stage
-import ../lib/[clearing, filehasher, repopath, serializeinteractions]
+import ../lib/[clearing, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
@@ -24,7 +24,7 @@ proc head_state(repo: string): tuple[tips, modes: Table[string, string]] =
     result.modes = loaded.commit.modes
 
 proc is_tracked_key(key: string, headTips: Table[string, string],
-        objectMap: Table[string, seq[string]], deleted: seq[string],
+        objectMap: Table[string, seq[string]], deleted: HashSet[string],
         index: Table[string, IndexEntry]): bool =
     if index.hasKey(key):
         return index[key].action == actionAdd
@@ -33,7 +33,7 @@ proc is_tracked_key(key: string, headTips: Table[string, string],
     objectMap.hasKey(key) and key notin deleted
 
 proc all_tracked_keys(headTips: Table[string, string],
-        objectMap: Table[string, seq[string]], deleted: seq[string],
+        objectMap: Table[string, seq[string]], deleted: HashSet[string],
         index: Table[string, IndexEntry]): seq[string] =
     var seen = initHashSet[string]()
     for k in headTips.keys():
@@ -76,7 +76,8 @@ proc relative_under(dirKey, fullKey: string): string =
 
 proc check_rm_safe(repo, key: string, cached: bool,
         headTips, headModes: Table[string, string],
-        index: Table[string, IndexEntry]): string =
+        index: Table[string, IndexEntry], cache: var StatCache,
+        dirCache: var Table[string, bool]): string =
     let root = worktree_root(repo)
     let inHead = headTips.hasKey(key)
     let headOid = if inHead: headTips[key] else: ""
@@ -84,17 +85,19 @@ proc check_rm_safe(repo, key: string, cached: bool,
     let hasIdx = index.hasKey(key)
     let idxEntry = if hasIdx: index[key] else: IndexEntry()
     let idxMode = normalize_mode(idxEntry.mode)
-    let onDisk = worktree_entry_exists(root, key)
     let native = fs(repo, key)
+    var onDisk = false
     var diskOid = ""
     var diskMode = modeRegular
-    if onDisk:
-        try:
-            let h = hash_worktree_entry(native)
-            diskOid = h.oid
-            diskMode = h.mode
-        except CatchableError as e:
-            return "cannot read " & key & ": " & e.msg
+    if not cached_has_symlink_ancestor(root, key, dirCache):
+        let st = lstat_entry(native)
+        if st.ok and not st.isDir:
+            onDisk = true
+            let res = resolve_worktree_oid(cache, key, native, st)
+            if res.error.len > 0:
+                return res.error
+            diskOid = res.oid
+            diskMode = res.mode
     let idxDiffersHead = hasIdx and idxEntry.action == actionAdd and
         (idxEntry.oid != headOid or idxMode != headMode)
     if cached:
@@ -119,7 +122,7 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
     let head = head_state(repo)
     let headTips = head.tips
     let objectMap = return_forrest_as_table(repo)
-    let deleted = return_deleted(repo)
+    let deleted = toHashSet(return_deleted(repo))
     var index = return_index_as_table(repo)
     let tracked = all_tracked_keys(headTips, objectMap, deleted, index)
 
@@ -148,10 +151,14 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
         targets.add(k)
     targets.sort()
 
+    var cache = load_statcache(repo)
+    var dirCache = initTable[string, bool]()
     if not force:
         for key in targets:
-            let err = check_rm_safe(repo, key, cached, headTips, head.modes, index)
+            let err = check_rm_safe(repo, key, cached, headTips, head.modes, index, cache, dirCache)
             if err.len > 0:
+                if cache.dirty:
+                    save_statcache(repo, cache)
                 fail(err)
 
     for key in targets:
@@ -164,8 +171,11 @@ proc run_rm*(paths: seq[string], cached: bool = false, force: bool = false, recu
                 let native = fs(repo, key)
                 remove_worktree_entry(native)
                 remove_empty_parents(root, native)
+            remove_stat(cache, key)
         echo "rm '" & key & "'"
     serialize_and_write_index(index, repo)
+    if cache.dirty:
+        save_statcache(repo, cache)
 
 proc run_mv*(args: seq[string], force: bool = false) =
     let repo = open_repo()
@@ -176,8 +186,9 @@ proc run_mv*(args: seq[string], force: bool = false) =
     let headTips = head.tips
     var objectMap = return_forrest_as_table(repo)
     var deleted = return_deleted(repo)
+    var deletedSet = toHashSet(deleted)
     var index = return_index_as_table(repo)
-    let tracked = all_tracked_keys(headTips, objectMap, deleted, index)
+    let tracked = all_tracked_keys(headTips, objectMap, deletedSet, index)
 
     let dstRaw = args[^1]
     let dstClassed = classify_repo_path(dstRaw, root)
@@ -217,7 +228,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
         else:
             if not entry_exists(srcNative):
                 fail("source does not exist: " & srcKey)
-            if not is_tracked_key(srcKey, headTips, objectMap, deleted, index):
+            if not is_tracked_key(srcKey, headTips, objectMap, deletedSet, index):
                 fail("source is not tracked: " & srcKey)
             let target = if dstIsDir: join_repo_key(dstKey, extractFilename(srcNative)) else: dstKey
             moves.add((srcKey, target))
@@ -237,6 +248,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
         if entry_exists(targetNative) and not force:
             fail("destination already exists: " & item.dstKey & " (use --force to overwrite)")
 
+    var cache = load_statcache(repo)
     for item in moves:
         let srcNative = fs(repo, item.srcKey)
         let targetNative = fs(repo, item.dstKey)
@@ -254,8 +266,9 @@ proc run_mv*(args: seq[string], force: bool = false) =
                 remove_worktree_entry(targetNative)
             moveFile(srcNative, targetNative)
         remove_empty_parents(root, srcNative)
+        remove_stat(cache, item.srcKey)
 
-        if headTips.hasKey(item.srcKey) or (objectMap.hasKey(item.srcKey) and item.srcKey notin deleted):
+        if headTips.hasKey(item.srcKey) or (objectMap.hasKey(item.srcKey) and item.srcKey notin deletedSet):
             stage.stage_delete(index, item.srcKey)
         elif index.hasKey(item.srcKey):
             index.del(item.srcKey)
@@ -265,6 +278,7 @@ proc run_mv*(args: seq[string], force: bool = false) =
             fail(hashed.error)
         let newOid = hashed.oid
         index[item.dstKey] = IndexEntry(action: actionAdd, oid: newOid, mode: hashed.mode)
+        record_stat(cache, item.dstKey, targetNative, newOid, hashed.mode)
 
         var chain: seq[string] = @[]
         if objectMap.hasKey(item.srcKey):
@@ -273,15 +287,18 @@ proc run_mv*(args: seq[string], force: bool = false) =
             chain = @[headTips[item.srcKey]]
         if chain.len == 0 or chain[^1] != newOid:
             chain.add(newOid)
-        let dstWasTracked = objectMap.hasKey(item.dstKey) and item.dstKey notin deleted
+        let dstWasTracked = objectMap.hasKey(item.dstKey) and item.dstKey notin deletedSet
         objectMap[item.dstKey] = chain
-        if (not dstWasTracked) and item.dstKey notin deleted:
+        if (not dstWasTracked) and item.dstKey notin deletedSet:
             deleted.add(item.dstKey)
+            deletedSet.incl(item.dstKey)
         echo "mv '" & item.srcKey & "' -> '" & item.dstKey & "'"
 
     serialize_and_write_forrest(objectMap, repo)
     serialize_and_write_deleted(deleted, repo)
     serialize_and_write_index(index, repo)
+    if cache.dirty:
+        save_statcache(repo, cache)
 
 type
     CleanTarget = object
@@ -304,19 +321,6 @@ proc filter_descends(filters: seq[string], dirKey: string): bool =
         if path_is_under(fk, dirKey) or path_is_under(dirKey, fk):
             return true
     false
-
-proc build_tracked_dirs(tracked: seq[string]): HashSet[string] =
-    result = initHashSet[string]()
-    result.incl(".")
-    for key in tracked:
-        var cur = key.replace('\\', '/')
-        if cur.startsWith("./"):
-            cur = cur[2 .. ^1]
-        let parts = cur.split('/')
-        var prefix = ""
-        for i in 0 ..< parts.len - 1:
-            prefix = if prefix.len == 0: parts[i] else: prefix & "/" & parts[i]
-            result.incl("./" & prefix)
 
 proc scan_clean_dir(nativeDir, dirKey: string, matcher: ClearingMatcher,
         trackedSet, trackedDirs: HashSet[string], filters: seq[string],
@@ -393,14 +397,14 @@ proc run_clean*(paths: seq[string], dryRun: bool = false, force: bool = false,
         fail(selected.error)
     let headTips = head_state(repo).tips
     let objectMap = return_forrest_as_table(repo)
-    let deleted = return_deleted(repo)
+    let deleted = toHashSet(return_deleted(repo))
     let index = return_index_as_table(repo)
     let tracked = all_tracked_keys(headTips, objectMap, deleted, index)
-    var trackedSet = initHashSet[string]()
+    var trackedSet = initHashSet[string](max(16, tracked.len))
     for k in tracked:
         trackedSet.incl(k)
-    let trackedDirs = build_tracked_dirs(tracked)
-    let matcher = load_clearing(repo)
+    let matcher = load_clearing_from(repo, trackedSet)
+    let trackedDirs = matcher.trackedDirs
 
     var targets: seq[CleanTarget] = @[]
     discard scan_clean_dir(root, ".", matcher, trackedSet, trackedDirs,

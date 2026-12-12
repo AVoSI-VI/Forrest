@@ -1,7 +1,7 @@
 import std/[algorithm, strutils, tables]
 
 import commitbase, data
-import ../lib/[diffengine, filehasher, repopath, serializeinteractions]
+import ../lib/[diffengine, filehasher, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc path_selected(path: string, keys: seq[string]): bool =
@@ -241,6 +241,9 @@ proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
 
 proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string] =
     let staged = staged_state(repo, head_state(repo))
+    let root = worktree_root(repo)
+    var cache = load_statcache(repo)
+    var dirCache = initTable[string, bool]()
     var paths: seq[string] = @[]
     for path in staged.tips.keys:
         paths.add(path)
@@ -253,20 +256,38 @@ proc render_worktree(repo: string, keys: seq[string]): tuple[body, stat: string]
         let basePresent = staged.tips.hasKey(path)
         let baseOid = if basePresent: staged.tips[path] else: ""
         let baseMode = if basePresent: mode_of(staged.modes, path) else: ""
-        let work = side_from_worktree(repo, path)
-        if basePresent and work.present and not work.missing and
-                work.mode == baseMode and hash_contents_for_OID(work.data) == baseOid:
-            continue
+        var work = absent_side()
+        if not cached_has_symlink_ancestor(root, path, dirCache):
+            let native = worktree_file(root, path)
+            let st = lstat_entry(native)
+            if st.ok and not st.isDir:
+                let hit = stat_matches(cache, path, st)
+                if hit.hit:
+                    if basePresent and hit.oid == baseOid and hit.mode == baseMode:
+                        continue
+                    work = side_from_worktree(repo, path)
+                else:
+                    work = side_from_worktree(repo, path)
+                    if work.present and not work.missing:
+                        let workOid = hash_contents_for_OID(work.data)
+                        record_stat_from(cache, path, st, workOid, work.mode)
+                        if basePresent and work.mode == baseMode and workOid == baseOid:
+                            continue
         let oldSide = if basePresent: side_from_oid(repo, baseOid, true, baseMode) else: absent_side()
         let compared = emit_pair(path, oldSide, work)
         if compared.changed:
             parts.add(compared.body)
             rows.add(compared.row)
+    if cache.dirty:
+        save_statcache(repo, cache)
     finish(parts, rows)
 
 proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tuple[body, stat: string] =
     let tips = snapshot_tips(commit.commitContent)
     let index = return_index_as_table(repo)
+    let root = worktree_root(repo)
+    var cache = load_statcache(repo)
+    var dirCache = initTable[string, bool]()
     var paths: seq[string] = @[]
     for path in tips.keys:
         paths.add(path)
@@ -282,14 +303,29 @@ proc render_commit_worktree(repo: string, commit: COMMIT, keys: seq[string]): tu
         let oldPresent = tips.hasKey(path)
         let oldOid = if oldPresent: tips[path] else: ""
         let oldMode = if oldPresent: commit_mode_of(commit, path) else: ""
-        let work = side_from_worktree(repo, path)
-        if oldPresent and work.present and work.mode == oldMode and
-                hash_contents_for_OID(work.data) == oldOid:
-            continue
+        var work = absent_side()
+        if not cached_has_symlink_ancestor(root, path, dirCache):
+            let native = worktree_file(root, path)
+            let st = lstat_entry(native)
+            if st.ok and not st.isDir:
+                let hit = stat_matches(cache, path, st)
+                if hit.hit:
+                    if oldPresent and hit.oid == oldOid and hit.mode == oldMode:
+                        continue
+                    work = side_from_worktree(repo, path)
+                else:
+                    work = side_from_worktree(repo, path)
+                    if work.present and not work.missing:
+                        let workOid = hash_contents_for_OID(work.data)
+                        record_stat_from(cache, path, st, workOid, work.mode)
+                        if oldPresent and work.mode == oldMode and workOid == oldOid:
+                            continue
         let compared = emit_pair(path, side_from_oid(repo, oldOid, oldPresent, oldMode), work)
         if compared.changed:
             parts.add(compared.body)
             rows.add(compared.row)
+    if cache.dirty:
+        save_statcache(repo, cache)
     finish(parts, rows)
 
 proc must_ref(name, repo: string): tuple[oid: string, commit: COMMIT] =

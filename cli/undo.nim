@@ -1,7 +1,7 @@
 import std/[algorithm, sets, tables]
 
 import base, branch, commitbase, data, merge, reflog, stage
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc fail(message: string) =
@@ -104,6 +104,7 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
         targets.add(p)
     targets.sort()
 
+    var cache = if doWorktree: load_statcache(repo) else: init_statcache()
     for p in targets:
         if doStaged:
             let hasSrc = srcTips.hasKey(p)
@@ -122,10 +123,11 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
                     index.del(p)
         if doWorktree:
             if workSrcTips.hasKey(p):
-                let err = base.write_worktree_entry(repo, p, data.get_object(workSrcTips[p], repo),
-                    mode_of(workSrcModes, p))
+                let mode = mode_of(workSrcModes, p)
+                let err = base.write_worktree_entry(repo, p, data.get_object(workSrcTips[p], repo), mode)
                 if err.len > 0:
                     fail(err)
+                record_stat(cache, p, fs(repo, p), workSrcTips[p], mode)
             elif source.len == 0 and (not doStaged) and index.hasKey(p) and index[p].action == actionDelete:
                 fail("path is staged for deletion (use --staged or --source): " & p)
             elif source.len > 0 or doStaged:
@@ -133,9 +135,12 @@ proc run_restore*(paths: seq[string], staged: bool = false, worktree: bool = fal
                 if native.len > 0 and entry_exists(native):
                     remove_worktree_entry(native)
                     remove_empty_parents(root, native)
+                remove_stat(cache, p)
 
     if doStaged:
         serialize_and_write_index(index, repo)
+    if doWorktree and cache.dirty:
+        save_statcache(repo, cache)
 
 proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard: bool = false) =
     ## Moves HEAD (and the current branch) to a target ref/OID with --soft, --mixed, or --hard.

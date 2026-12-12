@@ -2,7 +2,7 @@ import std/[algorithm, httpclient, os, sets, strutils, tables, uri]
 
 import jsony
 
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj, syncObj, tagObj]
 import base, branch, commitbase, data, hooks, merge, reflog, remote, stage, sync_http
 
@@ -232,15 +232,19 @@ proc clone_http_sparse*(repoDir, remoteAlias, rawUrl: string, rawPaths: seq[stri
     if oids.len > 0:
       sparseKeys.add(pathKey)
   sparseKeys.sort()
-  let checkErr = base.validate_tree_materialization(worktree_root(repoDir), sparseKeys, refs.sparse_modes)
+  let root = worktree_root(repoDir)
+  let checkErr = base.validate_tree_materialization(root, sparseKeys, refs.sparse_modes)
   if checkErr.len > 0:
     return checkErr
+  var cache = init_statcache()
   for pathKey in sparseKeys:
-    let err = base.write_worktree_entry(repoDir, pathKey,
-      data.get_object(refs.sparse_oids[pathKey][^1], repoDir),
-      mode_of(refs.sparse_modes, pathKey))
+    let oid = refs.sparse_oids[pathKey][^1]
+    let mode = mode_of(refs.sparse_modes, pathKey)
+    let err = base.write_worktree_entry(repoDir, pathKey, data.get_object(oid, repoDir), mode)
     if err.len > 0:
       return err
+    record_stat(cache, pathKey, worktree_file(root, pathKey), oid, mode)
+  save_statcache(repoDir, cache)
   ""
 
 proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[output, error: string] =
@@ -267,15 +271,19 @@ proc sync_pull*(repoDir, remoteName, branchArg, explicitToken: string): tuple[ou
       if history.len > 0:
         theirKeys.add(pathKey)
     theirKeys.sort()
-    let checkErr = base.validate_tree_materialization(worktree_root(repoDir), theirKeys, theirCommit.modes)
+    let root = worktree_root(repoDir)
+    let checkErr = base.validate_tree_materialization(root, theirKeys, theirCommit.modes)
     if checkErr.len > 0:
       return ("", checkErr)
+    var cache = init_statcache()
     for pathKey in theirKeys:
-      let err = base.write_worktree_entry(repoDir, pathKey,
-        data.get_object(theirCommit.commitContent[pathKey][^1], repoDir),
-        commit_mode_of(theirCommit, pathKey))
+      let oid = theirCommit.commitContent[pathKey][^1]
+      let mode = commit_mode_of(theirCommit, pathKey)
+      let err = base.write_worktree_entry(repoDir, pathKey, data.get_object(oid, repoDir), mode)
       if err.len > 0:
         return ("", err)
+      record_stat(cache, pathKey, worktree_file(root, pathKey), oid, mode)
+    save_statcache(repoDir, cache)
     merge_forrest_histories(repoDir, theirCommit.commitContent)
     serialize_and_write_deleted(@[], repoDir)
     update_head_oid(theirOid, repoDir)

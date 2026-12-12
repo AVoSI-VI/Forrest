@@ -1,9 +1,12 @@
-import std/[algorithm, tables, times]
+import std/[algorithm, sets, tables, times]
+
+when defined(posix):
+    import std/posix
 
 import jsony
 
 import data, configcmd
-import ../lib/[clearing, filehasher, repopath, serializeinteractions]
+import ../lib/[clearing, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[indexObj, commitObj]
 
 type
@@ -17,14 +20,27 @@ proc require_repo(): string =
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 
-proc stage_add*(repo: string, index: var Table[string, IndexEntry], key: string): bool =
+proc stage_add_cached*(repo: string, index: var Table[string, IndexEntry],
+        cache: var StatCache, key: string): bool =
     let native = fs(repo, key)
+    let st = lstat_entry(native)
+    let hit = stat_matches(cache, key, st)
+    if hit.hit and data.has_object(hit.oid, repo):
+        index[key] = IndexEntry(action: actionAdd, oid: hit.oid, mode: hit.mode)
+        return true
     let res = data.hash_entry_object(native, repo)
     if res.error.len > 0:
         echo res.error
         return false
     index[key] = IndexEntry(action: actionAdd, oid: res.oid, mode: res.mode)
+    record_stat_from(cache, key, st, res.oid, res.mode)
     true
+
+proc stage_add*(repo: string, index: var Table[string, IndexEntry], key: string): bool =
+    var cache = load_statcache(repo)
+    result = stage_add_cached(repo, index, cache, key)
+    if cache.dirty:
+        save_statcache(repo, cache)
 
 proc stage_delete*(index: var Table[string, IndexEntry], key: string) =
     index[key] = IndexEntry(action: actionDelete, oid: "", mode: "")
@@ -47,7 +63,7 @@ proc head_baseline*(repo: string): Table[string, BaselineEntry] =
         except CatchableError:
             discard
     let objectMap = return_forrest_as_table(repo)
-    let deleted = return_deleted(repo)
+    let deleted = toHashSet(return_deleted(repo))
     for path, history in objectMap.pairs:
         if path in deleted or history.len == 0:
             continue
@@ -58,38 +74,55 @@ proc head_baseline_tips*(repo: string): Table[string, string] =
     for path, entry in head_baseline(repo).pairs:
         result[path] = entry.oid
 
+proc tracked_keys_for_clearing(baseline: Table[string, BaselineEntry],
+        index: Table[string, IndexEntry]): HashSet[string] =
+    result = initHashSet[string](max(16, baseline.len + index.len))
+    for path in baseline.keys():
+        if index.hasKey(path) and index[path].action == actionDelete:
+            continue
+        result.incl(path)
+    for path, entry in index.pairs:
+        if entry.action == actionAdd:
+            result.incl(path)
+
 proc stage_missing_tracked(repo: string, index: var Table[string, IndexEntry],
-        baseline: Table[string, BaselineEntry], dirKey: string) =
+        cache: var StatCache, baseline: Table[string, BaselineEntry], dirKey: string,
+        seenKeys: HashSet[string] = initHashSet[string](), useSeen: bool = false) =
     let root = worktree_root(repo)
     for path in baseline.keys():
         if not path_is_under(dirKey, path):
             continue
-        if worktree_entry_exists(root, path):
+        if (if useSeen: path in seenKeys else: worktree_entry_exists(root, path)):
             continue
         stage_delete(index, path)
+        remove_stat(cache, path)
 
 proc stage_directory(repo: string, matcher: ClearingMatcher,
-        index: var Table[string, IndexEntry],
+        index: var Table[string, IndexEntry], cache: var StatCache,
         baseline: Table[string, BaselineEntry], dirKey: string): bool =
     let root = worktree_root(repo)
     let start = fs(repo, dirKey)
     if start.len == 0 or not is_real_dir(start):
         return true
     result = true
-    let walked = walk_worktree_entries(root, dirKey)
+    let walked = walk_worktree_entries(root, dirKey,
+        proc(d: string): bool = should_prune_dir(matcher, d))
     for err in walked.errors:
         echo err
         result = false
+    var seenKeys = initHashSet[string](max(16, walked.entries.len))
     for item in walked.entries:
         let key = item.key
+        seenKeys.incl(key)
         if key.len == 0 or key == "." or is_ignored(matcher, key, false):
             continue
-        if not stage_add(repo, index, key):
+        if not stage_add_cached(repo, index, cache, key):
             result = false
-    stage_missing_tracked(repo, index, baseline, dirKey)
+    stage_missing_tracked(repo, index, cache, baseline, dirKey, seenKeys,
+        useSeen = (walked.errors.len == 0))
 
 proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry],
-        baseline: Table[string, BaselineEntry], raw: string): bool =
+        cache: var StatCache, baseline: Table[string, BaselineEntry], raw: string): bool =
     let root = worktree_root(repo)
     let classed = classify_repo_path(raw, root)
     if classed.kind == pathOutside:
@@ -107,14 +140,15 @@ proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, In
         echo "path is ignored: " & key
         return true
     if key == "." or is_real_dir(native):
-        return stage_directory(repo, matcher, index, baseline, key)
+        return stage_directory(repo, matcher, index, cache, baseline, key)
     if entry_exists(native):
-        return stage_add(repo, index, key)
+        return stage_add_cached(repo, index, cache, key)
     if baseline.hasKey(key):
         stage_delete(index, key)
+        remove_stat(cache, key)
         return true
     let before = index.len
-    stage_missing_tracked(repo, index, baseline, key)
+    stage_missing_tracked(repo, index, cache, baseline, key)
     if index.len == before:
         echo "path does not match a file: " & key
         return false
@@ -132,12 +166,15 @@ proc add_paths*(paths: seq[string]) =
         quit(QuitFailure)
     var index = return_index_as_table(repo)
     let baseline = head_baseline(repo)
-    let matcher = load_clearing(repo)
+    let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
+    var cache = load_statcache(repo)
     var failed = false
     for raw in paths:
-        if not add_one(repo, matcher, index, baseline, raw):
+        if not add_one(repo, matcher, index, cache, baseline, raw):
             failed = true
     serialize_and_write_index(index, repo)
+    if cache.dirty:
+        save_statcache(repo, cache)
     if failed:
         quit(QuitFailure)
 
@@ -206,8 +243,9 @@ proc show_status*() =
         quit(QuitFailure)
     let index = return_index_as_table(repo)
     let baseline = head_baseline(repo)
-    let matcher = load_clearing(repo)
+    let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
     let root = worktree_root(repo)
+    var cache = load_statcache(repo)
 
     var stagedNew: seq[string] = @[]
     var stagedModified: seq[string] = @[]
@@ -223,39 +261,45 @@ proc show_status*() =
     var unstagedModified: seq[string] = @[]
     var untracked: seq[string] = @[]
     var hadError = false
-    let walked = walk_worktree_entries(root)
+    let walked = walk_worktree_entries(root, ".",
+        proc(d: string): bool = should_prune_dir(matcher, d))
     for err in walked.errors:
         echo err
         hadError = true
+    var seenKeys = initHashSet[string](max(16, walked.entries.len))
     for item in walked.entries:
         let path = item.key
+        seenKeys.incl(path)
         if path.len == 0 or path == "." or is_ignored(matcher, path, false):
             continue
-        var workOid = ""
-        var workMode = modeRegular
-        try:
-            let h = hash_worktree_entry(item.native)
-            workOid = h.oid
-            workMode = h.mode
-        except CatchableError as e:
-            echo "cannot read " & path & ": " & e.msg
+        let inIndex = index.hasKey(path)
+        let isStagedDelete = inIndex and index[path].action == actionDelete
+        let isTracked = (inIndex and not isStagedDelete) or ((not inIndex) and baseline.hasKey(path))
+        if not isTracked:
+            when defined(posix):
+                if item.mode == modeRegular and access(item.native.cstring, R_OK) != 0:
+                    echo "cannot read " & path & ": permission denied"
+                    hadError = true
+                    continue
+            untracked.add(path)
+            continue
+        let resolved = resolve_worktree_oid(cache, path, item.native)
+        if resolved.error.len > 0:
+            echo resolved.error
             hadError = true
             continue
-        if index.hasKey(path):
+        if inIndex:
             let entry = index[path]
-            if entry.action == actionDelete:
-                untracked.add(path)
-            elif entry.oid != workOid or normalize_mode(entry.mode) != workMode:
-                unstagedModified.add(path)
-        elif baseline.hasKey(path):
-            if baseline[path].oid != workOid or baseline[path].mode != workMode:
+            if entry.oid != resolved.oid or normalize_mode(entry.mode) != resolved.mode:
                 unstagedModified.add(path)
         else:
-            untracked.add(path)
+            if baseline[path].oid != resolved.oid or baseline[path].mode != resolved.mode:
+                unstagedModified.add(path)
 
     var unstagedDeleted: seq[string] = @[]
+    let useSeen = walked.errors.len == 0
     for path in baseline.keys():
-        if worktree_entry_exists(root, path):
+        if (if useSeen: path in seenKeys else: worktree_entry_exists(root, path)):
             continue
         if index.hasKey(path) and index[path].action == actionDelete:
             continue
@@ -263,8 +307,11 @@ proc show_status*() =
     for path, entry in index.pairs:
         if entry.action != actionAdd or baseline.hasKey(path):
             continue
-        if not worktree_entry_exists(root, path):
+        if not (if useSeen: path in seenKeys else: worktree_entry_exists(root, path)):
             unstagedDeleted.add(path)
+
+    if cache.dirty:
+        save_statcache(repo, cache)
 
     echo "Staged:"
     echo_kind("new", stagedNew)
@@ -383,4 +430,11 @@ proc commit_staged*(message: string, parents: seq[string],
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
     update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
+    if not is_bare_repo(repo):
+        var cache = load_statcache(repo)
+        for path, entry in index.pairs:
+            if entry.action == actionDelete:
+                remove_stat(cache, path)
+        if cache.dirty:
+            save_statcache(repo, cache)
     oid

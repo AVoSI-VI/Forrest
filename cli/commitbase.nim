@@ -1,7 +1,7 @@
 import std/[algorithm, os, strutils, tables]
 
 import data, base, hooks, stage, reflog
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/commitObj
 
 proc read_tree_commit(repo: string, commit: COMMIT) =
@@ -10,18 +10,22 @@ proc read_tree_commit(repo: string, commit: COMMIT) =
         if history.len > 0:
             keys.add(key)
     keys.sort()
-    let checkErr = base.validate_tree_materialization(worktree_root(repo), keys, commit.modes)
+    let root = worktree_root(repo)
+    let checkErr = base.validate_tree_materialization(root, keys, commit.modes)
     if checkErr.len > 0:
         echo checkErr
         quit(QuitFailure)
     base.empty_current_directory(repo)
+    var cache = init_statcache()
     for key in keys:
-        let err = base.write_worktree_entry(repo, key,
-            data.get_object(commit.commitContent[key][^1], repo),
-            commit_mode_of(commit, key))
+        let oid = commit.commitContent[key][^1]
+        let mode = commit_mode_of(commit, key)
+        let err = base.write_worktree_entry(repo, key, data.get_object(oid, repo), mode)
         if err.len > 0:
             echo err
             quit(QuitFailure)
+        record_stat(cache, key, worktree_file(root, key), oid, mode)
+    save_statcache(repo, cache)
 
 proc is_hex_prefix(value: string): bool =
     if value.len < 8 or value.len >= 64:

@@ -1,7 +1,7 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 import data
-import ../lib/[clearing, repopath, serializeinteractions]
+import ../lib/[clearing, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc require_repo(): string =
@@ -144,10 +144,24 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
     result.objectMap = objectMap
     if start.len == 0 or not is_real_dir(start):
         return
-    let matcher = load_clearing(repo)
-    let walked = walk_worktree_entries(root, classed.key)
+    let deleted = toHashSet(return_deleted(repo))
+    let index = return_index_as_table(repo)
+    var trackedKeys = initHashSet[string](max(16, objectMap.len + index.len))
+    for key in objectMap.keys():
+        if key in deleted:
+            continue
+        if index.hasKey(key) and index[key].action == actionDelete:
+            continue
+        trackedKeys.incl(key)
+    for key, entry in index.pairs:
+        if entry.action == actionAdd:
+            trackedKeys.incl(key)
+    let matcher = load_clearing_from(repo, trackedKeys)
+    let walked = walk_worktree_entries(root, classed.key,
+        proc(d: string): bool = should_prune_dir(matcher, d))
     for err in walked.errors:
         echo err
+    var cache = load_statcache(repo)
     for item in walked.entries:
         let key = item.key
         if key.len == 0 or key == "." or is_ignored(matcher, key, false):
@@ -157,6 +171,7 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
             echo hashed.error
             continue
         let oid = hashed.oid
+        record_stat(cache, key, item.native, oid, hashed.mode)
         if not objectMap.hasKey(key):
             objectMap[key] = @[oid]
             result.changes[key] = @[oid]
@@ -168,6 +183,8 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
                 result.changes[key] = @[]
             result.changes[key].add(oid)
     serialize_and_write_forrest(objectMap, repo)
+    if cache.dirty:
+        save_statcache(repo, cache)
     result.objectMap = objectMap
 
 proc empty_current_directory*(repoDir: string = "") =
@@ -208,7 +225,7 @@ proc empty_current_directory*(repoDir: string = "") =
 proc read_tree*(repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
     let objectMap = return_forrest_as_table(repo)
-    let deleted = return_deleted(repo)
+    let deleted = toHashSet(return_deleted(repo))
     if objectMap.len == 0:
         return
     let modes = head_modes(repo)
@@ -223,30 +240,38 @@ proc read_tree*(repoDir: string = "") =
         echo checkErr
         quit(QuitFailure)
     empty_current_directory(repo)
+    var cache = init_statcache()
     for key in keys:
-        let err = write_worktree_entry(repo, key, data.get_object(objectMap[key][^1], repo),
-            mode_of(modes, key))
+        let oid = objectMap[key][^1]
+        let mode = mode_of(modes, key)
+        let err = write_worktree_entry(repo, key, data.get_object(oid, repo), mode)
         if err.len > 0:
             echo err
             quit(QuitFailure)
+        record_stat(cache, key, fs(repo, key), oid, mode)
+    save_statcache(repo, cache)
 
 proc write_clone_file*(fileAndPathToClone: string, repoDir: string = "",
         explicitMode: string = "") =
     let repo = resolve_repo_dir(repoDir)
     let objectMap = return_forrest_as_table(repo)
-    let deleted = return_deleted(repo)
+    let deleted = toHashSet(return_deleted(repo))
     var keys: seq[string] = @[]
     for key in objectMap.keys():
         keys.add(key)
     let key = resolve_repo_path(keys, fileAndPathToClone, worktree_root(repo))
     if key in deleted or not objectMap.hasKey(key) or objectMap[key].len == 0:
         return
+    let oid = objectMap[key][^1]
     let mode = if explicitMode.len > 0: normalize_mode(explicitMode)
                else: mode_of(head_modes(repo), key)
-    let err = write_worktree_entry(repo, key, data.get_object(objectMap[key][^1], repo), mode)
+    let err = write_worktree_entry(repo, key, data.get_object(oid, repo), mode)
     if err.len > 0:
         echo err
         quit(QuitFailure)
+    var cache = load_statcache(repo)
+    record_stat(cache, key, fs(repo, key), oid, mode)
+    save_statcache(repo, cache)
 
 proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
@@ -259,11 +284,15 @@ proc roll_back_file*(fileAndPath: string, oid: string, repoDir: string = "") =
         return
     let oidIndex = find(objectMap[key], oid)
     if oidIndex != -1:
-        let err = write_worktree_entry(repo, key, data.get_object(objectMap[key][oidIndex], repo),
-            mode_of(head_modes(repo), key))
+        let targetOid = objectMap[key][oidIndex]
+        let mode = mode_of(head_modes(repo), key)
+        let err = write_worktree_entry(repo, key, data.get_object(targetOid, repo), mode)
         if err.len > 0:
             echo err
             quit(QuitFailure)
+        var cache = load_statcache(repo)
+        record_stat(cache, key, fs(repo, key), targetOid, mode)
+        save_statcache(repo, cache)
 
 proc show_oid_history*(fileAndPath: string, repoDir: string = "") =
     let repo = resolve_repo_dir(repoDir)
