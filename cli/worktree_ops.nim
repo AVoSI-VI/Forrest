@@ -411,7 +411,7 @@ proc run_clean*(paths: seq[string], dryRun: bool = false, force: bool = false,
     for k in tracked:
         trackedSet.incl(k)
     let matcher = load_clearing_from(repo, trackedSet)
-    let trackedDirs = matcher.trackedDirs
+    let trackedDirs = if matcher.trackedDirs.len > 0: matcher.trackedDirs else: build_tracked_dirs(trackedSet)
 
     var targets: seq[CleanTarget] = @[]
     discard scan_clean_dir(root, ".", matcher, trackedSet, trackedDirs,

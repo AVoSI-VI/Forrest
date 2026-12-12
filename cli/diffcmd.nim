@@ -242,20 +242,20 @@ proc render_staged(repo: string, keys: seq[string]): tuple[body, stat: string] =
 proc render_worktree_against(repo: string, tips, modes: Table[string, string],
         extraPaths: seq[string], keys: seq[string]): tuple[body, stat: string] =
     let root = worktree_root(repo)
-    var cache = load_statcache(repo)
-    var dirCache = initTable[string, bool]()
     var paths = newSeqOfCap[string](tips.len + extraPaths.len)
     for path in tips.keys:
-        paths.add(path)
+        if path_selected(path, keys):
+            paths.add(path)
     for path in extraPaths:
-        if path notin tips:
+        if path notin tips and path_selected(path, keys):
             paths.add(path)
     paths.sort()
+    let useCache = keys.len == 0 or paths.len > 8
+    var cache = if useCache: load_statcache(repo) else: init_statcache()
+    var dirCache = initTable[string, bool]()
     var parts: seq[string] = @[]
     var rows: seq[StatRow] = @[]
     for path in paths:
-        if not path_selected(path, keys):
-            continue
         let oldPresent = tips.hasKey(path)
         let oldOid = if oldPresent: tips[path] else: ""
         let oldMode = if oldPresent: mode_of(modes, path) else: ""
@@ -264,23 +264,30 @@ proc render_worktree_against(repo: string, tips, modes: Table[string, string],
             let native = worktree_file(root, path)
             let st = lstat_entry(native)
             if st.ok and not st.isDir:
-                let hit = stat_matches(cache, path, st)
-                if hit.hit:
-                    if oldPresent and hit.oid == oldOid and hit.mode == oldMode:
-                        continue
-                    work = side_from_worktree(repo, path)
+                if useCache:
+                    let hit = stat_matches(cache, path, st)
+                    if hit.hit:
+                        if oldPresent and hit.oid == oldOid and hit.mode == oldMode:
+                            continue
+                        work = side_from_worktree(repo, path)
+                    else:
+                        work = side_from_worktree(repo, path)
+                        if work.present and not work.missing:
+                            let workOid = hash_contents_for_OID(work.data)
+                            record_stat_from(cache, path, st, workOid, work.mode)
+                            if oldPresent and work.mode == oldMode and workOid == oldOid:
+                                continue
                 else:
                     work = side_from_worktree(repo, path)
                     if work.present and not work.missing:
                         let workOid = hash_contents_for_OID(work.data)
-                        record_stat_from(cache, path, st, workOid, work.mode)
                         if oldPresent and work.mode == oldMode and workOid == oldOid:
                             continue
         let compared = emit_pair(path, side_from_oid(repo, oldOid, oldPresent, oldMode), work)
         if compared.changed:
             parts.add(compared.body)
             rows.add(compared.row)
-    if cache.dirty:
+    if useCache and cache.dirty:
         save_statcache(repo, cache)
     finish(parts, rows)
 

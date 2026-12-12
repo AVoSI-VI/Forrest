@@ -43,6 +43,24 @@ proc write_history_shard*(repoDir, pathKey: string, oids: seq[string],
 proc legacy_forrest_path(repoDir: string): string {.gcsafe.} =
     resolve_repo_dir(repoDir) / "serialized" / "Forrest.json"
 
+proc has_any_history_source*(repoDir: string): bool {.gcsafe.} =
+    ## True when either legacy `serialized/Forrest.json` or at least one file under
+    ## `.Forrest/histories/` exists, stopping on the first entry found.
+    let dir = resolve_repo_dir(repoDir)
+    if fileExists(legacy_forrest_path(dir)):
+        return true
+    let histDir = dir / "histories"
+    if not dirExists(histDir):
+        return false
+    for kind, path in walkDir(histDir):
+        if kind == pcFile:
+            return true
+        if kind == pcDir:
+            for subKind, _ in walkDir(path):
+                if subKind == pcFile:
+                    return true
+    false
+
 proc legacy_path_history(repoDir, pathKey: string): seq[string] {.gcsafe.} =
     let p = legacy_forrest_path(repoDir)
     if not fileExists(p):

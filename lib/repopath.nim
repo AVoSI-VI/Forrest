@@ -455,15 +455,26 @@ proc walk_worktree_entries*(root: string, startKey: string = ".",
                 if base == ".Forrest" or base == ".git":
                     continue
                 let entryKey = if cur.key == ".": "./" & base else: cur.key & "/" & base
-                if kind == pcDir and not symlinkExists(path):
-                    if pruneDir != nil and pruneDir(entryKey):
-                        continue
-                    result.dirs.add(WalkDirEntry(key: entryKey, native: path))
-                    pending.add((native: path, key: entryKey))
-                elif kind in {pcLinkToFile, pcLinkToDir} or symlinkExists(path):
-                    result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeSymlink))
+                when defined(posix):
+                    if kind == pcDir:
+                        if pruneDir != nil and pruneDir(entryKey):
+                            continue
+                        result.dirs.add(WalkDirEntry(key: entryKey, native: path))
+                        pending.add((native: path, key: entryKey))
+                    elif kind in {pcLinkToFile, pcLinkToDir}:
+                        result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeSymlink))
+                    else:
+                        result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeRegular))
                 else:
-                    result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeRegular))
+                    if kind == pcDir and not symlinkExists(path):
+                        if pruneDir != nil and pruneDir(entryKey):
+                            continue
+                        result.dirs.add(WalkDirEntry(key: entryKey, native: path))
+                        pending.add((native: path, key: entryKey))
+                    elif kind in {pcLinkToFile, pcLinkToDir} or symlinkExists(path):
+                        result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeSymlink))
+                    else:
+                        result.entries.add(WalkEntry(key: entryKey, native: path, mode: modeRegular))
         except CatchableError as e:
             result.errors.add("cannot read directory " & cur.key & ": " & e.msg)
 

@@ -139,20 +139,25 @@ proc build_tracked_dirs*(tracked: openArray[string]): HashSet[string] =
         s.incl(key)
     build_tracked_dirs(s)
 
+proc has_clearing_file*(repoDir: string): bool =
+    fileExists(parentDir(resolve_repo_dir(repoDir)) / ".clearing")
+
 proc load_clearing_from*(repoDir: string, trackedKeys: HashSet[string]): ClearingMatcher =
     ## Builds a `.clearing` matcher from a preloaded set of tracked `./...` keys
     ## without re-reading `index.bin`, `Forrest.json`, or `deleted.json`.
+    result.rules = load_rules(parentDir(resolve_repo_dir(repoDir)) / ".clearing")
+    result.hasNegation = false
+    if result.rules.len == 0:
+        return
+    for r in result.rules:
+        if r.negated:
+            result.hasNegation = true
+            break
     result.tracked = initHashSet[string](max(16, trackedKeys.len * 2))
     for key in trackedKeys:
         result.tracked.incl(key)
         result.tracked.incl(strip_dot_slash(key))
     result.trackedDirs = build_tracked_dirs(trackedKeys)
-    result.rules = load_rules(parentDir(resolve_repo_dir(repoDir)) / ".clearing")
-    result.hasNegation = false
-    for r in result.rules:
-        if r.negated:
-            result.hasNegation = true
-            break
 
 proc load_clearing*(repoDir: string): ClearingMatcher =
     ## One matcher for one repository. No process-wide cache, so callers stay thread-safe.

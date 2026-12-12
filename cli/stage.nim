@@ -186,7 +186,8 @@ proc add_paths*(paths: seq[string]) =
     var index = return_index_as_table(repo)
     let filters = baseline_filters_for_add(root, paths)
     let baseline = head_baseline(repo, filters)
-    let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
+    let matcher = if has_clearing_file(repo): load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
+                  else: ClearingMatcher()
     var cache = load_statcache(repo)
     var batch = init_object_write_batch(repo)
     var pending: seq[WalkEntry] = @[]
@@ -275,7 +276,8 @@ proc show_status*() =
         quit(QuitFailure)
     let index = return_index_as_table(repo)
     let baseline = head_baseline(repo)
-    let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
+    let matcher = if has_clearing_file(repo): load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
+                  else: ClearingMatcher()
     let root = worktree_root(repo)
     var cache = load_statcache(repo)
 
@@ -413,11 +415,14 @@ proc commit_staged*(message: string, parents: seq[string],
     var changedCount = 0
     var addedPaths: seq[string] = @[]
     var deletedPaths: seq[string] = @[]
+    var hasDeletes = false
+    let hasHistSrc = has_any_history_source(repo)
 
     for path, entry in index.pairs:
         let prev = if effectiveBaseTree.len > 0: lookup_tree_entry(repo, effectiveBaseTree, path)
                    else: (false, "", "")
         if entry.action == actionDelete:
+            hasDeletes = true
             if prev.found:
                 deletedPaths.add(path)
                 inc changedCount
@@ -437,7 +442,7 @@ proc commit_staged*(message: string, parents: seq[string],
                 inc changedCount
                 if changedCount <= MaxInlineCommitChanges:
                     changes[path] = @[entry.oid]
-            if isDiff:
+            if isDiff and (prev.oid.len > 0 or hasHistSrc):
                 append_path_history(repo, path, entry.oid, m, prev.oid, prev.mode)
 
     if useDiffBase:
@@ -477,7 +482,7 @@ proc commit_staged*(message: string, parents: seq[string],
     let oid = data.write_commit_objects(commitRecord.toJson(), repo)
     update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
-    if not is_bare_repo(repo):
+    if hasDeletes and not is_bare_repo(repo):
         var cache = load_statcache(repo)
         for path, entry in index.pairs:
             if entry.action == actionDelete:
