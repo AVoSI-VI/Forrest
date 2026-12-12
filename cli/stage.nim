@@ -5,7 +5,7 @@ when defined(posix):
 
 import jsony
 
-import data, configcmd
+import data, configcmd, stage_parallel
 import ../lib/[clearing, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[indexObj, commitObj]
 
@@ -97,11 +97,12 @@ proc stage_missing_tracked(repo: string, index: var Table[string, IndexEntry],
         stage_delete(index, path)
         remove_stat(cache, path)
 
-proc stage_directory(repo: string, matcher: ClearingMatcher,
+proc collect_directory(repo, root: string, matcher: ClearingMatcher,
         index: var Table[string, IndexEntry], cache: var StatCache,
-        baseline: Table[string, BaselineEntry], dirKey: string): bool =
-    let root = worktree_root(repo)
-    let start = fs(repo, dirKey)
+        baseline: Table[string, BaselineEntry], dirKey: string,
+        pending: var seq[WalkEntry], seenPending: var HashSet[string],
+        dedup: bool): bool =
+    let start = worktree_file(root, dirKey)
     if start.len == 0 or not is_real_dir(start):
         return true
     result = true
@@ -116,14 +117,19 @@ proc stage_directory(repo: string, matcher: ClearingMatcher,
         seenKeys.incl(key)
         if key.len == 0 or key == "." or is_ignored(matcher, key, false):
             continue
-        if not stage_add_cached(repo, index, cache, key):
-            result = false
+        if dedup:
+            if key in seenPending:
+                continue
+            seenPending.incl(key)
+        pending.add(item)
     stage_missing_tracked(repo, index, cache, baseline, dirKey, seenKeys,
         useSeen = (walked.errors.len == 0))
 
-proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, IndexEntry],
-        cache: var StatCache, baseline: Table[string, BaselineEntry], raw: string): bool =
-    let root = worktree_root(repo)
+proc collect_add_one(repo, root: string, matcher: ClearingMatcher,
+        index: var Table[string, IndexEntry], cache: var StatCache,
+        baseline: Table[string, BaselineEntry], raw: string,
+        pending: var seq[WalkEntry], seenPending: var HashSet[string],
+        dedup: bool): bool =
     let classed = classify_repo_path(raw, root)
     if classed.kind == pathOutside:
         echo "path is outside the repository: " & raw
@@ -132,7 +138,7 @@ proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, In
         echo "path is invalid: " & raw
         return false
     let key = classed.key
-    let native = fs(repo, key)
+    let native = worktree_file(root, key)
     if key != "." and is_real_dir(native) and is_ignored(matcher, key, true):
         echo "path is ignored: " & key
         return true
@@ -140,9 +146,14 @@ proc add_one(repo: string, matcher: ClearingMatcher, index: var Table[string, In
         echo "path is ignored: " & key
         return true
     if key == "." or is_real_dir(native):
-        return stage_directory(repo, matcher, index, cache, baseline, key)
+        return collect_directory(repo, root, matcher, index, cache, baseline,
+            key, pending, seenPending, dedup)
     if entry_exists(native):
-        return stage_add_cached(repo, index, cache, key)
+        if not dedup or key notin seenPending:
+            if dedup:
+                seenPending.incl(key)
+            pending.add(WalkEntry(key: key, native: native, mode: ""))
+        return true
     if baseline.hasKey(key):
         stage_delete(index, key)
         remove_stat(cache, key)
@@ -167,11 +178,24 @@ proc add_paths*(paths: seq[string]) =
     var index = return_index_as_table(repo)
     let baseline = head_baseline(repo)
     let matcher = load_clearing_from(repo, tracked_keys_for_clearing(baseline, index))
+    let root = worktree_root(repo)
     var cache = load_statcache(repo)
+    var batch = init_object_write_batch(repo)
+    var pending: seq[WalkEntry] = @[]
+    let dedup = paths.len > 1
+    var seenPending = initHashSet[string]()
     var failed = false
     for raw in paths:
-        if not add_one(repo, matcher, index, cache, baseline, raw):
+        if not collect_add_one(repo, root, matcher, index, cache, baseline, raw,
+                pending, seenPending, dedup):
             failed = true
+    let tasks = hash_worktree_batch(pending, cache, batch)
+    for t in tasks:
+        if t.error.len > 0:
+            echo t.error
+            failed = true
+            continue
+        index[t.key] = IndexEntry(action: actionAdd, oid: t.oid, mode: t.mode)
     serialize_and_write_index(index, repo)
     if cache.dirty:
         save_statcache(repo, cache)

@@ -1,6 +1,6 @@
 import std/[algorithm, os, sets, strutils, tables]
 
-import data
+import data, stage_parallel
 import ../lib/[clearing, filehasher, repopath, serializeinteractions, statcache]
 import ../TYPEDEFS/[commitObj, indexObj]
 
@@ -162,16 +162,20 @@ proc write_tree*(directory: string = "."): tuple[objectMap: Table[string, seq[st
     for err in walked.errors:
         echo err
     var cache = load_statcache(repo)
+    var batch = init_object_write_batch(repo)
+    var pending = newSeqOfCap[WalkEntry](walked.entries.len)
     for item in walked.entries:
         let key = item.key
         if key.len == 0 or key == "." or is_ignored(matcher, key, false):
             continue
-        let hashed = data.hash_entry_object(item.native, repo)
-        if hashed.error.len > 0:
-            echo hashed.error
+        pending.add(item)
+    let tasks = hash_worktree_batch(pending, cache, batch)
+    for t in tasks:
+        if t.error.len > 0:
+            echo t.error
             continue
-        let oid = hashed.oid
-        record_stat(cache, key, item.native, oid, hashed.mode)
+        let key = t.key
+        let oid = t.oid
         if not objectMap.hasKey(key):
             objectMap[key] = @[oid]
             result.changes[key] = @[oid]

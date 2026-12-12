@@ -6,8 +6,8 @@ Two binaries share this command list:
 
 | binary | build | `serve` |
 | --- | --- | --- |
-| `Forrest` | `nimble buildCli` (default, no `-d:forrestWeb`) | absent |
-| `Forrest-web` | `nimble buildWeb` (`-d:forrestWeb --threads:on`) | present |
+| `Forrest` | `nimble buildCli` (`-d:release --opt:speed --threads:on`, no `-d:forrestWeb`) | absent |
+| `Forrest-web` | `nimble buildWeb` (`-d:release --opt:speed -d:forrestWeb --threads:on`) | present |
 
 `Forrest --help` lists subcommands. `Forrest <subcommand> --help` lists that command's flags. Flag names are the proc parameter names. Paths on the command line are relative to the current directory; stored keys use `./relative/path` and forward slashes. Commands find `.Forrest` by walking upward from the current directory, so `add`, `status`, and `commit` work from nested directories. `\` is a separator on every OS and is stored as `/`.
 

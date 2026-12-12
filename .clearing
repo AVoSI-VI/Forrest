@@ -33,3 +33,4 @@ tests/test_web_admin
 tests/test_switches
 tests/test_symlinks
 tests/test_statcache
+tests/test_parallel_add

@@ -44,7 +44,7 @@ fi
 
 nimble install --depsOnly --accept
 
-nim c -d:release --opt:speed --hints:off \
+nim c -d:release --opt:speed --threads:on --hints:off \
   --nimcache:nimcache/pkg-cli \
   -o:"$cli" \
   Forrest.nim

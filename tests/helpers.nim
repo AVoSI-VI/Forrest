@@ -31,10 +31,12 @@ proc buildBinaries*() =
   useIsolatedGlobalConfig()
   let root = repoRoot()
   proc compile(output: string, web: bool) =
-    var argv = @["c", "--hints:off"]
+    var argv = @["c", "-d:release", "--opt:speed", "--threads:on", "--hints:off"]
     if web:
       argv.add("-d:forrestWeb")
-      argv.add("--threads:on")
+      argv.add("--nimcache:" & (root / "nimcache" / "web"))
+    else:
+      argv.add("--nimcache:" & (root / "nimcache" / "cli"))
     argv.add("-o:" & output)
     argv.add(root / "Forrest.nim")
     var p = startProcess("nim", workingDir = root, args = argv,

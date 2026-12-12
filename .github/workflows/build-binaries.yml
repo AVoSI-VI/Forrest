@@ -41,6 +41,11 @@ jobs:
           ./scripts/check-lines.sh
           ./scripts/check-git-guards.sh
 
+      - name: Compiler checks
+        run: |
+          nim check --warnings:on --hints:off --threads:on Forrest.nim
+          nim check --warnings:on --hints:off -d:forrestWeb --threads:on Forrest.nim
+
       - name: Test
         run: nimble test --accept
 

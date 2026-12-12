@@ -4,10 +4,10 @@
 
 | binary | command | contains |
 | --- | --- | --- |
-| `Forrest` | `nimble buildCli` | CLI only. `nim c -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
-| `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
+| `Forrest` | `nimble buildCli` | CLI only. `nim c -d:release --opt:speed --threads:on -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
+| `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:release --opt:speed -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
 
-Requires Nim `>= 2.2.4`. `nimble test` builds both binaries and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, `tests/test_diff_log.nim`, `tests/test_refs_worktree.nim`, `tests/test_undo_stash.nim`, `tests/test_inspect_rewrite_hooks.nim`, `tests/test_store_contract.nim`, `tests/test_web_auth_repos.nim`, `tests/test_web_repo_browser.nim`, `tests/test_http_sync.nim`, `tests/test_web_issues_pulls.nim`, and `tests/test_web_admin.nim`.
+Requires Nim `>= 2.2.4`. `nimble test` builds both binaries and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, `tests/test_diff_log.nim`, `tests/test_refs_worktree.nim`, `tests/test_undo_stash.nim`, `tests/test_inspect_rewrite_hooks.nim`, `tests/test_store_contract.nim`, `tests/test_web_auth_repos.nim`, `tests/test_web_repo_browser.nim`, `tests/test_http_sync.nim`, `tests/test_web_issues_pulls.nim`, `tests/test_web_admin.nim`, `tests/test_switches.nim`, `tests/test_symlinks.nim`, `tests/test_statcache.nim`, and `tests/test_parallel_add.nim`.
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
@@ -17,7 +17,7 @@ Requires Nim `>= 2.2.4`. `nimble test` builds both binaries and runs `tests/test
 
 | file | build |
 | --- | --- |
-| `dist/Forrest-cli-<slug>[.exe]` | `nim c -d:release --opt:speed`. No `serve`. |
+| `dist/Forrest-cli-<slug>[.exe]` | `nim c -d:release --opt:speed --threads:on`. No `serve`. |
 | `dist/Forrest-web-<slug>[.exe]` | `nim c -d:release --opt:speed -d:forrestWeb --threads:on`. Includes `serve`. |
 | `dist/SHA256SUMS.txt` | SHA-256 of those two files, GNU `sha256sum` format (`hash  filename`). |
 
