@@ -107,6 +107,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check c0Obj.changes.len == 0
     check get_commit_objects(c0Oid, repo).len < 1024
     check headtree_header_matches(repo, c0Obj.treeOid)
+    check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c0Obj.treeOid))
     check countFilesUnder(repo / "histories") == 0
     let treesAfterC0 = countFilesUnder(repo / "trees")
 
@@ -154,6 +155,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check c1Obj.changes.len == 0 # > MaxInlineCommitChanges (1024)
     check get_commit_objects(c1Oid, repo).len < 1024
     check headtree_header_matches(repo, c1Obj.treeOid)
+    check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c1Obj.treeOid))
     # Untouched `pkgs/*` (91 Merkle tree nodes) are reused completely:
     # only root + cluster + cluster/deep + 5 mod_XX = 8 new Merkle tree nodes!
     let treesAfterC1 = countFilesUnder(repo / "trees")
@@ -210,6 +212,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     let c2Obj = load_commit_obj(c2Oid, repo)
     check c2Obj.changedCount == scatteredDirty
     check headtree_header_matches(repo, c2Obj.treeOid)
+    check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c2Obj.treeOid))
     # Scattered across all 30 pkgs x 2 layers: root + pkgs + 30 pkg_XX + 60 layer_Y = 92 trees
     let treesAfterC2 = countFilesUnder(repo / "trees")
     check (treesAfterC2 - treesAfterC1) == 92

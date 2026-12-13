@@ -131,7 +131,7 @@ proc commit_staged*(message: string, parents: seq[string],
     update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     if not is_bare_repo(repo):
-        discard update_headtree_from_changes(repo, effectiveBaseTree, nextTree.oid,
+        stream_update_headtree_from_changes(repo, effectiveBaseTree, nextTree.oid,
             nextTree.changes, oldWasEmpty = (effectiveBaseTree.len == 0))
     if hasDeletes and not is_bare_repo(repo):
         let cache = load_statcache_sorted(repo)

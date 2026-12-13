@@ -252,7 +252,7 @@ proc run_reset*(args: seq[string], soft: bool = false, mixed: bool = false, hard
         serialize_and_write_index(initTable[string, IndexEntry](), repo)
         update_deleted_from_diffs(repo, diffs)
         discard refresh_headtree_from_diffs(repo, oldCommit.treeOid, loaded.commit.treeOid, diffs,
-            oldWasEmpty = (oldOid.len == 0))
+            oldWasEmpty = (oldOid.len == 0), materialize = false)
         clear_merge_state(repo)
 
     record_reflog(oldOid, loaded.oid, refLabel, "reset: moving to " & targetRef, repo)

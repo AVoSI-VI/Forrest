@@ -66,24 +66,6 @@ proc span_str(raw: string, off, n: int): string {.inline, gcsafe.} =
     result = newString(n)
     copyMem(addr result[0], unsafeAddr raw[off], n)
 
-proc cmp_span_to_mem(raw: string, off, n: int, other: pointer, m: int): int {.inline, gcsafe.} =
-    let k = min(n, m)
-    if k > 0:
-        let c = cmpMem(unsafeAddr raw[off], other, k)
-        if c != 0:
-            return c
-    if n < m: -1 elif n > m: 1 else: 0
-
-proc cmp_span_to_str(raw: string, off, n: int, name: string): int {.inline, gcsafe.} =
-    if name.len == 0:
-        return cmp_span_to_mem(raw, off, n, nil, 0)
-    cmp_span_to_mem(raw, off, n, unsafeAddr name[0], name.len)
-
-proc cmp_spans(raw: string, aOff, aLen, bOff, bLen: int): int {.inline, gcsafe.} =
-    if bLen <= 0:
-        return cmp_span_to_mem(raw, aOff, aLen, nil, 0)
-    cmp_span_to_mem(raw, aOff, aLen, unsafeAddr raw[bOff], bLen)
-
 proc span_reserved(raw: string, off, n: int): bool {.inline, gcsafe.} =
     if n == 4 and raw[off] == '.':
         return (raw[off + 1] in {'g', 'G'}) and (raw[off + 2] in {'i', 'I'}) and

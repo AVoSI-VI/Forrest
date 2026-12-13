@@ -13,6 +13,7 @@ proc assertHeadTreeParity(repo, treeOid: string) =
   let cached = try_load_headtree(repo, treeOid)
   check cached.hit
   let fresh = build_headtree_from_tree(repo, treeOid)
+  check readFile(headtree_path(repo)) == encode_headtree_bin(fresh)
   check cached.tree.rootOid == fresh.rootOid
   check cached.tree.entries.len == fresh.entries.len
   for i in 0 ..< fresh.entries.len:
@@ -373,3 +374,107 @@ suite "Phase 19 headtree.bin cache and compact 32-byte raw statcache OIDs":
     check go(dir, "checkout", "--tag=main").exitCode == 0
     assertHeadTreeParity(repo, v2Tree)
     check load_or_build_headtree(repo, v2Tree).entries.len == 2
+
+  test "streamed FRHT spans match a tree rebuild across inserts, edits, and corrupt fallback":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repo = dir / ".Forrest"
+    proc commitMsg(msg: string): string =
+      let res = go(dir, "commit", "-m", msg)
+      check res.exitCode == 0
+      res.output.strip()
+    proc replay(oldOid, newOid, oldRaw, expectRaw: string, deltas: seq[HeadTreeDelta],
+        oldWasEmpty: bool) =
+      let trees = repo / "trees"
+      let hidden = repo / "trees_span_hidden"
+      writeFile(headtree_path(repo), if oldWasEmpty: "not-a-headtree" else: oldRaw)
+      moveDir(trees, hidden)
+      var failed = ""
+      try:
+        stream_update_headtree_from_deltas(repo, oldOid, newOid, deltas, oldWasEmpty)
+      except CatchableError as e:
+        failed = e.msg
+      moveDir(hidden, trees)
+      check failed.len == 0
+      check readFile(headtree_path(repo)) == expectRaw
+
+    writeFile(dir / "b.txt", "b\n")
+    writeFile(dir / "m.txt", "m\n")
+    writeFile(dir / "z.txt", "z\n")
+    check go(dir, "add", ".").exitCode == 0
+    let baseOid = commitMsg("base")
+    let baseTree = data.load_commit_obj(baseOid, repo).treeOid
+    assertHeadTreeParity(repo, baseTree)
+    let baseRaw = readFile(headtree_path(repo))
+    let baseHt = decode_headtree_bin(baseRaw, build_headtree_from_tree(repo, baseTree).rootOid)
+    var born: seq[HeadTreeDelta] = @[]
+    for e in baseHt.entries:
+      born.add(HeadTreeDelta(path: e.path, present: true, oidRaw: e.oidRaw, modeByte: e.modeByte))
+    replay("", baseTree, baseRaw, baseRaw, born, true)
+
+    writeFile(dir / "a.txt", "leading\n")
+    writeFile(dir / "b.txt", "b-edit\n")
+    removeFile(dir / "m.txt")
+    create_symlink_entry("b.txt", dir / "m.txt")
+    writeFile(dir / "n.txt", "interior\n")
+    writeFile(dir / "zz.txt", "trailing\n")
+    check go(dir, "rm", "z.txt").exitCode == 0
+    check go(dir, "add", "a.txt", "b.txt", "m.txt", "n.txt", "zz.txt").exitCode == 0
+    let midOid = commitMsg("spans")
+    let midTree = data.load_commit_obj(midOid, repo).treeOid
+    assertHeadTreeParity(repo, midTree)
+    let midRaw = readFile(headtree_path(repo))
+    let midHt = load_or_build_headtree(repo, midTree)
+    var deltas: seq[HeadTreeDelta] = @[]
+    var i = 0
+    var j = 0
+    while i < baseHt.entries.len or j < midHt.entries.len:
+      let oldLeft = i < baseHt.entries.len
+      let newLeft = j < midHt.entries.len
+      if newLeft and (not oldLeft or midHt.entries[j].path < baseHt.entries[i].path):
+        let e = midHt.entries[j]
+        deltas.add(HeadTreeDelta(path: e.path, present: true, oidRaw: e.oidRaw, modeByte: e.modeByte))
+        inc j
+      elif oldLeft and (not newLeft or baseHt.entries[i].path < midHt.entries[j].path):
+        deltas.add(HeadTreeDelta(path: baseHt.entries[i].path, present: false))
+        inc i
+      else:
+        let o = baseHt.entries[i]
+        let n = midHt.entries[j]
+        if o.oidRaw != n.oidRaw or o.modeByte != n.modeByte:
+          deltas.add(HeadTreeDelta(path: n.path, present: true, oidRaw: n.oidRaw, modeByte: n.modeByte))
+        inc i
+        inc j
+    replay(baseTree, midTree, baseRaw, midRaw, deltas, false)
+    check midHt.entries[0].path == "./a.txt"
+    check midHt.entries[^1].path == "./zz.txt"
+    check midHt.entries[2].modeByte == ModeByteSymlink
+    check find_headtree_entry(midHt, "./z.txt") == -1
+
+    var corrupt = readFile(headtree_path(repo))
+    var off = FrhtHeaderLen
+    for e in midHt.entries:
+      let modeAt = off + 4 + e.path.len
+      if e.path == "./b.txt":
+        corrupt[modeAt] = '\x7f'
+        break
+      off = modeAt + 33
+    writeFile(headtree_path(repo), corrupt)
+    writeFile(dir / "c.txt", "after corrupt\n")
+    check go(dir, "add", "c.txt").exitCode == 0
+    let healedTree = data.load_commit_obj(commitMsg("heal corrupt body"), repo).treeOid
+    assertHeadTreeParity(repo, healedTree)
+
+    var stale = readFile(headtree_path(repo))
+    stale[8] = char(uint8(stale[8]) xor 1'u8)
+    writeFile(headtree_path(repo), stale)
+    writeFile(dir / "c.txt", "after stale header\n")
+    check go(dir, "add", "c.txt").exitCode == 0
+    let staleTree = data.load_commit_obj(commitMsg("heal stale header"), repo).treeOid
+    assertHeadTreeParity(repo, staleTree)
+
+    check go(dir, "rm", "a.txt", "b.txt", "c.txt", "m.txt", "n.txt", "zz.txt").exitCode == 0
+    let emptyTree = data.load_commit_obj(commitMsg("delete all"), repo).treeOid
+    assertHeadTreeParity(repo, emptyTree)
+    check readFile(headtree_path(repo)).len == FrhtHeaderLen

@@ -327,22 +327,20 @@ proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe
     flush_history_batch(histBatch)
 
 proc refresh_headtree_from_diffs*(repoDir, oldTreeOid, newTreeOid: string,
-        diffs: openArray[TreeDiffEntry], oldWasEmpty: bool = false): HeadTree {.discardable, gcsafe.} =
+        diffs: openArray[TreeDiffEntry], oldWasEmpty: bool = false,
+        materialize: bool = true): HeadTree {.discardable, gcsafe.} =
     ## Incrementally updates `.Forrest/serialized/headtree.bin` from `diff_commits`
-    ## output without re-walking Merkle trees, returning the updated `HeadTree`.
-    if newTreeOid.len == 0:
-        return HeadTree()
-    if is_bare_repo(repoDir):
+    ## output without re-walking Merkle trees. Entries are loaded only when
+    ## `materialize` is set; discard callers pass `false` to skip that decode.
+    if newTreeOid.len == 0 or is_bare_repo(repoDir):
         return HeadTree()
     var deltas = newSeqOfCap[HeadTreeDelta](diffs.len)
     for d in diffs:
-        if not d.newPresent:
-            deltas.add(HeadTreeDelta(path: d.path, present: false))
-        else:
-            var oidRaw: array[32, uint8]
-            if not hex_to_raw32(d.newOid, oidRaw):
+        if not append_headtree_delta(deltas, d.path, d.newPresent, d.newOid, d.newMode):
+            if materialize:
                 return load_or_build_headtree(repoDir, newTreeOid)
-            deltas.add(HeadTreeDelta(
-                path: d.path, present: true, oidRaw: oidRaw,
-                modeByte: mode_to_byte(d.newMode)))
-    update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)
+            discard load_or_build_headtree(repoDir, newTreeOid)
+            return HeadTree()
+    stream_update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)
+    if materialize:
+        result = load_or_build_headtree(repoDir, newTreeOid)

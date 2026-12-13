@@ -182,6 +182,25 @@ proc read_raw32*(raw: string, pos: var int, errMsg: string = "truncated raw OID"
     copyMem(addr result[0], unsafeAddr raw[pos], 32)
     pos += 32
 
+proc cmp_span_to_mem*(raw: string, off, n: int, other: pointer, m: int): int {.inline, gcsafe.} =
+    ## Byte-then-length compare, matching Nim `cmp` for strings.
+    let k = min(n, m)
+    if k > 0:
+        let c = cmpMem(unsafeAddr raw[off], other, k)
+        if c != 0:
+            return c
+    if n < m: -1 elif n > m: 1 else: 0
+
+proc cmp_span_to_str*(raw: string, off, n: int, name: string): int {.inline, gcsafe.} =
+    if name.len == 0:
+        return cmp_span_to_mem(raw, off, n, nil, 0)
+    cmp_span_to_mem(raw, off, n, unsafeAddr name[0], name.len)
+
+proc cmp_spans*(raw: string, aOff, aLen, bOff, bLen: int): int {.inline, gcsafe.} =
+    if bLen <= 0:
+        return cmp_span_to_mem(raw, aOff, aLen, nil, 0)
+    cmp_span_to_mem(raw, aOff, aLen, unsafeAddr raw[bOff], bLen)
+
 proc make_tmp_path*(dest: string, pid: int = getCurrentProcessId(),
         workerId: int = 0, seqNo: int = next_tmp_seq()): string {.inline, gcsafe.} =
     if workerId != 0:

@@ -78,6 +78,27 @@ proc read_frht_header(f: File, wantRoot: array[32, uint8],
     outCount = int(read_u32_bytes(hdr, 40))
     true
 
+proc write_frht_header(dst: var string, pos: var int, root: array[32, uint8],
+        count: int) {.inline, gcsafe.} =
+    for i, ch in FrhtMagic:
+        dst[pos + i] = ch
+    pos += 4
+    write_u32_at(dst, pos, FrhtVersion)
+    copyMem(addr dst[pos], unsafeAddr root[0], 32)
+    pos += 32
+    write_u32_at(dst, pos, uint32(count))
+
+proc write_frht_record(dst: var string, pos: var int, path: string, modeByte: uint8,
+        oidRaw: array[32, uint8]) {.inline, gcsafe.} =
+    write_u32_at(dst, pos, uint32(path.len))
+    if path.len > 0:
+        copyMem(addr dst[pos], unsafeAddr path[0], path.len)
+        pos += path.len
+    dst[pos] = chr(modeByte)
+    inc pos
+    copyMem(addr dst[pos], unsafeAddr oidRaw[0], 32)
+    pos += 32
+
 proc encode_headtree_bin*(ht: HeadTree): string {.gcsafe.} =
     if not ht.hasRoot:
         raise newException(ValueError, "cannot encode headtree without rootTreeOid")
@@ -89,24 +110,12 @@ proc encode_headtree_bin*(ht: HeadTree): string {.gcsafe.} =
             raise newException(ValueError, "invalid modeByte in headtree")
         if i > 0 and cmp(ht.entries[i - 1].path, e.path) >= 0:
             raise newException(ValueError, "unsorted or duplicate path in headtree: " & e.path)
-        total += 4 + e.path.len + 1 + 32
+        total += 4 + e.path.len + 33
     result = newString(total)
     var pos = 0
-    for ch in FrhtMagic:
-        result[pos] = ch
-        inc pos
-    write_u32_at(result, pos, FrhtVersion)
-    copyMem(addr result[pos], unsafeAddr ht.rootOid[0], 32)
-    pos += 32
-    write_u32_at(result, pos, uint32(ht.entries.len))
+    write_frht_header(result, pos, ht.rootOid, ht.entries.len)
     for e in ht.entries:
-        write_u32_at(result, pos, uint32(e.path.len))
-        copyMem(addr result[pos], unsafeAddr e.path[0], e.path.len)
-        pos += e.path.len
-        result[pos] = chr(e.modeByte)
-        inc pos
-        copyMem(addr result[pos], unsafeAddr e.oidRaw[0], 32)
-        pos += 32
+        write_frht_record(result, pos, e.path, e.modeByte, e.oidRaw)
 
 proc decode_headtree_body(body: string, startPos, count: int): seq[HeadTreeEntry] {.gcsafe.} =
     let rem = body.len - startPos
@@ -165,32 +174,44 @@ proc headtree_header_matches*(repoDir, treeOid: string): bool {.gcsafe.} =
     except CatchableError:
         false
 
-proc try_load_headtree*(repoDir, treeOid: string): tuple[hit: bool, tree: HeadTree] {.gcsafe.} =
-    var wantRoot: array[32, uint8]
-    if not hex_to_raw32(treeOid, wantRoot):
-        return (false, HeadTree())
+proc read_matching_frht_body(repoDir, treeOid: string): tuple[
+        ok: bool, root: array[32, uint8], body: string, count: int] {.gcsafe.} =
+    ## Reads the raw `FRHT` body when the 44-byte header matches `treeOid`.
+    ## Does not decode path strings.
+    if not hex_to_raw32(treeOid, result.root):
+        return
     let path = headtree_path(repoDir)
     if not fileExists(path):
-        return (false, HeadTree())
+        return
     try:
         var f: File
         if not open(f, path, fmRead):
-            return (false, HeadTree())
+            return
         defer: close(f)
-        var count = 0
-        if not read_frht_header(f, wantRoot, count):
-            return (false, HeadTree())
+        if not read_frht_header(f, result.root, result.count):
+            return
         let fsize = getFileSize(f)
         if fsize < int64(FrhtHeaderLen):
-            return (false, HeadTree())
-        let rem = int(fsize - int64(FrhtHeaderLen))
-        if count < 0 or uint64(count) * uint64(FrhtMinRecordLen) > uint64(rem):
-            return (false, HeadTree())
-        var body = newString(rem)
-        if rem > 0 and not read_exact(f, addr body[0], rem):
-            return (false, HeadTree())
-        let entries = decode_headtree_body(body, 0, count)
-        return (true, HeadTree(rootOid: wantRoot, hasRoot: true, entries: entries))
+            return
+        let rem64 = fsize - int64(FrhtHeaderLen)
+        if result.count < 0 or rem64 < 0 or rem64 > int64(high(int)) or
+                uint64(result.count) * uint64(FrhtMinRecordLen) > uint64(rem64):
+            return
+        let rem = int(rem64)
+        result.body = newString(rem)
+        if rem > 0 and not read_exact(f, addr result.body[0], rem):
+            return
+        result.ok = true
+    except CatchableError:
+        result = (false, default(array[32, uint8]), "", 0)
+
+proc try_load_headtree*(repoDir, treeOid: string): tuple[hit: bool, tree: HeadTree] {.gcsafe.} =
+    let got = read_matching_frht_body(repoDir, treeOid)
+    if not got.ok:
+        return (false, HeadTree())
+    try:
+        let entries = decode_headtree_body(got.body, 0, got.count)
+        return (true, HeadTree(rootOid: got.root, hasRoot: true, entries: entries))
     except CatchableError:
         return (false, HeadTree())
 
@@ -222,70 +243,205 @@ proc load_or_build_headtree*(repoDir, treeOid: string): HeadTree {.gcsafe.} =
     if result.hasRoot:
         save_headtree(repoDir, result)
 
-proc update_headtree_from_deltas*(repoDir, oldTreeOid, newTreeOid: string,
-        deltas: openArray[HeadTreeDelta], oldWasEmpty: bool = false): HeadTree {.discardable, gcsafe.} =
-    ## Updates `headtree.bin` from `oldTreeOid` -> `newTreeOid` via an O(M + |Δ| log |Δ|)
-    ## two-pointer sorted merge, returning the updated `HeadTree` in memory.
+const
+    FrhtOpCopy = 0'u8
+    FrhtOpDelta = 1'u8
+
+type
+    FrhtOp = object
+        kind: uint8
+        a, b: int
+
+proc append_headtree_delta*(deltas: var seq[HeadTreeDelta], path: string, present: bool,
+        oidHex, mode: string): bool {.gcsafe.} =
+    ## Appends one delta. Returns false when a present OID is not 64 hex chars.
+    if not present:
+        deltas.add(HeadTreeDelta(path: path, present: false))
+        return true
+    var oidRaw: array[32, uint8]
+    if not hex_to_raw32(oidHex, oidRaw):
+        return false
+    deltas.add(HeadTreeDelta(
+        path: path, present: true, oidRaw: oidRaw, modeByte: mode_to_byte(mode)))
+    true
+
+proc frht_delta_ok(d: HeadTreeDelta): bool {.inline, gcsafe.} =
+    d.path.len > 0 and d.modeByte in {ModeByteRegular, ModeByteSymlink}
+
+proc parse_frht_rec(body: string, pos, prevOff, prevLen: int): tuple[
+        recStart, pathOff, pathLen, recEnd, nextPrevOff, nextPrevLen: int] {.gcsafe.} =
+    if int64(pos) + 4 > int64(body.len):
+        raise newException(ValueError, "truncated headtree record")
+    result.recStart = pos
+    var p = pos
+    let pathLen64 = int64(read_u32(body, p))
+    if pathLen64 <= 0 or int64(p) + pathLen64 + 33 > int64(body.len):
+        raise newException(ValueError, "truncated headtree record")
+    result.pathOff = p
+    result.pathLen = int(pathLen64)
+    let modeByte = uint8(body[p + result.pathLen])
+    if modeByte notin {ModeByteRegular, ModeByteSymlink}:
+        raise newException(ValueError, "invalid headtree modeByte")
+    if prevOff >= 0 and cmp_spans(body, prevOff, prevLen, result.pathOff, result.pathLen) >= 0:
+        raise newException(ValueError, "unsorted or duplicate headtree path")
+    result.recEnd = p + result.pathLen + 33
+    result.nextPrevOff = result.pathOff
+    result.nextPrevLen = result.pathLen
+
+proc plan_frht_merge(body: string, count: int, deltas: seq[HeadTreeDelta]): tuple[
+        ops: seq[FrhtOp], outCount, outBytes: int] {.gcsafe.} =
+    ## One in-place walk. Untouched runs become a single copy span. Raises on a corrupt body.
+    var ops = newSeqOfCap[FrhtOp](deltas.len * 2 + 1)
+    var outCount = 0
+    var outBytes = FrhtHeaderLen
+    var pos = 0
+    var rec = 0
+    var di = 0
+    var spanStart = 0
+    var prevOff = -1
+    var prevLen = 0
+    var seenRec = -1
+    var recStart, pathOff, pathLen, recEnd: int
+    proc closeSpan(endPos: int) =
+        if endPos > spanStart:
+            ops.add(FrhtOp(kind: FrhtOpCopy, a: spanStart, b: endPos))
+            outBytes += endPos - spanStart
+        if endPos >= spanStart:
+            spanStart = endPos
+    proc emitDelta(idx: int) =
+        let d = deltas[idx]
+        if not d.present:
+            return
+        if not frht_delta_ok(d):
+            raise newException(ValueError, "invalid headtree delta")
+        ops.add(FrhtOp(kind: FrhtOpDelta, a: idx, b: 0))
+        outBytes += 4 + d.path.len + 33
+        inc outCount
+    while rec < count and di < deltas.len:
+        if seenRec != rec:
+            let parsed = parse_frht_rec(body, pos, prevOff, prevLen)
+            recStart = parsed.recStart
+            pathOff = parsed.pathOff
+            pathLen = parsed.pathLen
+            recEnd = parsed.recEnd
+            prevOff = parsed.nextPrevOff
+            prevLen = parsed.nextPrevLen
+            seenRec = rec
+        let c = cmp_span_to_str(body, pathOff, pathLen, deltas[di].path)
+        if c < 0:
+            inc rec
+            inc outCount
+            pos = recEnd
+        else:
+            closeSpan(recStart)
+            emitDelta(di)
+            if c == 0:
+                inc rec
+                pos = recEnd
+                spanStart = recEnd
+            else:
+                spanStart = recStart
+            inc di
+    while rec < count:
+        if seenRec != rec:
+            let parsed = parse_frht_rec(body, pos, prevOff, prevLen)
+            recEnd = parsed.recEnd
+            prevOff = parsed.nextPrevOff
+            prevLen = parsed.nextPrevLen
+            seenRec = rec
+        pos = recEnd
+        inc rec
+        inc outCount
+    if pos != body.len or rec != count:
+        raise newException(ValueError, "trailing bytes in headtree.bin")
+    closeSpan(pos)
+    while di < deltas.len:
+        emitDelta(di)
+        inc di
+    (ops: ops, outCount: outCount, outBytes: outBytes)
+
+proc emit_frht(root: array[32, uint8], body: string, ops: seq[FrhtOp],
+        deltas: seq[HeadTreeDelta], outCount, outBytes: int): string {.gcsafe.} =
+    result = newString(outBytes)
+    var pos = 0
+    write_frht_header(result, pos, root, outCount)
+    for op in ops:
+        if op.kind == FrhtOpCopy:
+            let n = op.b - op.a
+            if n > 0:
+                copyMem(addr result[pos], unsafeAddr body[op.a], n)
+                pos += n
+        else:
+            let d = deltas[op.a]
+            write_frht_record(result, pos, d.path, d.modeByte, d.oidRaw)
+    if pos != outBytes:
+        raise newException(ValueError, "headtree span size mismatch")
+
+proc save_headtree_raw(repoDir, raw: string) {.gcsafe.} =
+    try:
+        write_file_atomic(headtree_path(repoDir), raw)
+    except CatchableError:
+        discard
+
+proc stream_update_headtree_from_deltas*(repoDir, oldTreeOid, newTreeOid: string,
+        deltas: openArray[HeadTreeDelta], oldWasEmpty: bool = false) {.gcsafe.} =
+    ## Writes `headtree.bin` by copying untouched `FRHT` byte spans. Does not
+    ## decode path strings. On a miss or a corrupt body, rebuilds from the Merkle tree.
     var newRoot: array[32, uint8]
     if not hex_to_raw32(newTreeOid, newRoot):
-        return HeadTree()
-    if oldTreeOid.len > 0 and oldTreeOid == newTreeOid:
-        return load_or_build_headtree(repoDir, newTreeOid)
-    let sortedDeltas = sort_dedup_by_path(deltas)
-    if oldWasEmpty:
-        var entries = newSeqOfCap[HeadTreeEntry](sortedDeltas.len)
-        for d in sortedDeltas:
-            if d.present:
-                entries.add(HeadTreeEntry(path: d.path, oidRaw: d.oidRaw, modeByte: d.modeByte))
-        result = HeadTree(rootOid: newRoot, hasRoot: true, entries: entries)
-        save_headtree(repoDir, result)
         return
-    if oldTreeOid.len > 0:
-        let prev = try_load_headtree(repoDir, oldTreeOid)
-        if prev.hit:
-            let oldEntries = prev.tree.entries
-            var merged = newSeqOfCap[HeadTreeEntry](oldEntries.len + sortedDeltas.len)
-            var oi = 0
-            var di = 0
-            while oi < oldEntries.len and di < sortedDeltas.len:
-                let c = cmp(oldEntries[oi].path, sortedDeltas[di].path)
-                if c < 0:
-                    merged.add(oldEntries[oi])
-                    inc oi
-                else:
-                    let d = sortedDeltas[di]
-                    if d.present:
-                        merged.add(HeadTreeEntry(path: d.path, oidRaw: d.oidRaw, modeByte: d.modeByte))
-                    if c == 0:
-                        inc oi
-                    inc di
-            while oi < oldEntries.len:
-                merged.add(oldEntries[oi])
-                inc oi
-            while di < sortedDeltas.len:
-                let d = sortedDeltas[di]
-                if d.present:
-                    merged.add(HeadTreeEntry(path: d.path, oidRaw: d.oidRaw, modeByte: d.modeByte))
-                inc di
-            result = HeadTree(rootOid: newRoot, hasRoot: true, entries: merged)
-            save_headtree(repoDir, result)
+    if oldTreeOid.len > 0 and oldTreeOid == newTreeOid:
+        discard load_or_build_headtree(repoDir, newTreeOid)
+        return
+    let sortedDeltas = sort_dedup_by_path(deltas)
+    try:
+        var body = ""
+        var count = 0
+        if oldWasEmpty:
+            discard
+        elif oldTreeOid.len == 0:
+            discard load_or_build_headtree(repoDir, newTreeOid)
             return
-    load_or_build_headtree(repoDir, newTreeOid)
+        else:
+            let got = read_matching_frht_body(repoDir, oldTreeOid)
+            if not got.ok:
+                discard load_or_build_headtree(repoDir, newTreeOid)
+                return
+            body = got.body
+            count = got.count
+        let planned = plan_frht_merge(body, count, sortedDeltas)
+        save_headtree_raw(repoDir, emit_frht(newRoot, body, planned.ops, sortedDeltas,
+            planned.outCount, planned.outBytes))
+    except CatchableError:
+        discard load_or_build_headtree(repoDir, newTreeOid)
 
-proc update_headtree_from_changes*(repoDir, oldTreeOid, newTreeOid: string,
-        changes: openArray[AppliedTreeLeaf], oldWasEmpty: bool = false): HeadTree {.discardable, gcsafe.} =
+proc update_headtree_from_deltas*(repoDir, oldTreeOid, newTreeOid: string,
+        deltas: openArray[HeadTreeDelta], oldWasEmpty: bool = false,
+        materialize: bool = true): HeadTree {.discardable, gcsafe.} =
+    ## Updates `headtree.bin`. Loads entries only when `materialize` is set.
+    stream_update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)
+    if materialize and newTreeOid.len > 0:
+        result = load_or_build_headtree(repoDir, newTreeOid)
+
+proc stream_update_headtree_from_changes*(repoDir, oldTreeOid, newTreeOid: string,
+        changes: openArray[AppliedTreeLeaf], oldWasEmpty: bool = false) {.gcsafe.} =
     var deltas = newSeqOfCap[HeadTreeDelta](changes.len)
     for ch in changes:
-        if ch.action == actionDelete:
-            deltas.add(HeadTreeDelta(path: ch.path, present: false))
-        elif ch.action == actionAdd:
-            var oidRaw: array[32, uint8]
-            if not hex_to_raw32(ch.newOid, oidRaw):
-                return load_or_build_headtree(repoDir, newTreeOid)
-            deltas.add(HeadTreeDelta(
-                path: ch.path, present: true, oidRaw: oidRaw,
-                modeByte: mode_to_byte(ch.newMode)))
-    update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)
+        if ch.action != actionDelete and ch.action != actionAdd:
+            continue
+        let present = ch.action == actionAdd
+        if not append_headtree_delta(deltas, ch.path, present,
+                if present: ch.newOid else: "", if present: ch.newMode else: ""):
+            discard load_or_build_headtree(repoDir, newTreeOid)
+            return
+    stream_update_headtree_from_deltas(repoDir, oldTreeOid, newTreeOid, deltas, oldWasEmpty)
+
+proc update_headtree_from_changes*(repoDir, oldTreeOid, newTreeOid: string,
+        changes: openArray[AppliedTreeLeaf], oldWasEmpty: bool = false,
+        materialize: bool = true): HeadTree {.discardable, gcsafe.} =
+    stream_update_headtree_from_changes(repoDir, oldTreeOid, newTreeOid, changes, oldWasEmpty)
+    if materialize and newTreeOid.len > 0:
+        result = load_or_build_headtree(repoDir, newTreeOid)
 
 proc headtree_to_tips_and_modes*(ht: HeadTree): tuple[tips, modes: Table[string, string]] {.gcsafe.} =
     result.tips = initTable[string, string](max(16, ht.entries.len))

@@ -147,7 +147,8 @@ proc switch_to_commit*(oid, previousOid: string, repoDir: string = "",
                 d.path, lstat_entry(native), d.newOid, d.newMode)
         apply_statcache_deltas_and_save(repo, cache, statDeltas, forceWrite = forceSave)
         update_deleted_incremental(repo, addedPaths, deletedPaths)
-        discard refresh_headtree_from_diffs(repo, prevCommit.treeOid, targetCommit.treeOid, diffs)
+        discard refresh_headtree_from_diffs(repo, prevCommit.treeOid, targetCommit.treeOid, diffs,
+            materialize = false)
         return
 
     var removing = initHashSet[string]()
