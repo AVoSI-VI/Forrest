@@ -309,8 +309,8 @@ proc collect_tree_diff_oids*(repoDir, baseTreeOid, targetTreeOid: string,
 
 proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe.} =
     ## Replays newly fetched/pushed commits in parent-before-child order into
-    ## `.Forrest/histories/` using subtree-skipping `diff_commits` and parallel
-    ## `HistoryWriteBatch` (avoiding uncached per-path tree lookups and sequential mkdirs).
+    ## the LMDB `histories` database using subtree-skipping `diff_commits` and
+    ## `HistoryWriteBatch` (avoiding uncached per-path tree lookups).
     if commitOids.len == 0:
         return
     let dir = resolve_repo_dir(repoDir)

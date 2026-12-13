@@ -13,10 +13,7 @@ proc head_entry_mode(repo, key: string): string =
         let found = lookup_commit_entry(repo, head.commit, key)
         if found.found:
             return found.mode
-    let sh = read_history_shard(repo, key)
-    if sh.found and sh.shard.modes.len > 0:
-        return normalize_mode(sh.shard.modes[^1])
-    modeRegular
+    history_tip_mode(repo, key)
 
 proc is_fast_canonical_key(raw: string): bool {.inline.} =
     if raw.len < 3 or raw[0] != '.' or raw[1] != '/' or raw[^1] == '/':

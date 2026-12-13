@@ -3,7 +3,7 @@ import std/[httpclient, json, os, strutils, tables, unittest]
 import scale_helpers
 import ../TYPEDEFS/[commitObj, indexObj]
 import ../cli/data
-import ../lib/[diffengine, filehasher, headcache, indexcodec, repopath, serializeinteractions, treestore]
+import ../lib/[diffengine, filehasher, headcache, historystore, indexcodec, repopath, serializeinteractions, treestore]
 
 ensureBinariesBuilt(needWeb = true)
 
@@ -108,7 +108,8 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check get_commit_objects(c0Oid, repo).len < 1024
     check headtree_header_matches(repo, c0Obj.treeOid)
     check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c0Obj.treeOid))
-    check countFilesUnder(repo / "histories") == 0
+    check history_path_count(repo) == 0
+    check not dirExists(repo / "histories")
     let treesAfterC0 = count_tree_records(repo)
 
     # 2. Clustered 1,250-change batch inside `cluster/deep/*`:
@@ -161,9 +162,9 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     let treesAfterC1 = count_tree_records(repo)
     check (treesAfterC1 - treesAfterC0) == 8
     # 1,100 modified + 100 preserved deletes = 1,200 shards; 50 brand-new files stay lazy!
-    let histsAfterC1 = countFilesUnder(repo / "histories")
+    let histsAfterC1 = history_path_count(repo)
     check histsAfterC1 == 1200
-    check countTmpFiles(repo / "histories") == 0
+    check not dirExists(repo / "histories")
 
     let dfClusterCommit = go(dir, "diff", "--from=HEAD~1", "--to=HEAD")
     check dfClusterCommit.exitCode == 0
@@ -217,8 +218,8 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     let treesAfterC2 = count_tree_records(repo)
     check (treesAfterC2 - treesAfterC1) == 92
     # + (1,201 edits + 180 deletes) = +1,381 new distinct history shards (total 2,581)
-    check countFilesUnder(repo / "histories") == 1200 + 1381
-    check countTmpFiles(repo / "histories") == 0
+    check history_path_count(repo) == 1200 + 1381
+    check not dirExists(repo / "histories")
 
     let dfScatCommit = go(dir, "diff", "--from=HEAD~1", "--to=HEAD")
     check dfScatCommit.exitCode == 0

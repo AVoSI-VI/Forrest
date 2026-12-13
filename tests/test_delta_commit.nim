@@ -175,21 +175,24 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     writeFile(dir / "revive.txt", "revive v1\n")
     check go(dir, "add", ".").exitCode == 0
     check go(dir, "commit", "-m", "c1").exitCode == 0
-    check countFilesUnder(repo / "histories") == 0
+    check history_path_count(repo) == 0
+    check not dirExists(repo / "histories")
 
     writeFile(dir / "keep.txt", "keep v2\n")
     removeFile(dir / "revive.txt")
     check go(dir, "add", ".").exitCode == 0
     check go(dir, "commit", "-m", "c2").exitCode == 0
-    check countFilesUnder(repo / "histories") == 2
+    check history_path_count(repo) == 2
+    check not dirExists(repo / "histories")
 
     writeFile(dir / "fresh.txt", "brand new file\n")
     writeFile(dir / "revive.txt", "revive v2\n")
     check go(dir, "add", ".").exitCode == 0
     check go(dir, "commit", "-m", "c3").exitCode == 0
 
-    check countFilesUnder(repo / "histories") == 2
-    check not read_history_shard(repo, "./fresh.txt").found
+    check history_path_count(repo) == 2
+    check not dirExists(repo / "histories")
+    check not history_stored(repo, "./fresh.txt")
     let revivedHist = get_path_history(repo, "./revive.txt")
     check revivedHist == @[
       hash_contents_for_OID("revive v1\n"),
@@ -234,7 +237,8 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     let c1Res = go(dir, "commit", "-m", "initial 2100")
     check c1Res.exitCode == 0
     let c1 = c1Res.output.strip()
-    check countFilesUnder(repo / "histories") == 0
+    check history_path_count(repo) == 0
+    check not dirExists(repo / "histories")
     let treesAfterC1 = count_tree_records(repo)
     check treesAfterC1 == 103
 
@@ -247,8 +251,8 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     let c2 = c2Res.output.strip()
     check load_commit_obj(c2, repo).changedCount == 1000
     check (count_tree_records(repo) - treesAfterC1) == 3
-    check countFilesUnder(repo / "histories") == 1000
-    check countTmpFiles(repo / "histories") == 0
+    check history_path_count(repo) == 1000
+    check not dirExists(repo / "histories")
     let treesAfterC2 = count_tree_records(repo)
 
     for d in 0 ..< 100:
@@ -262,8 +266,8 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     let c3 = c3Res.output.strip()
     check load_commit_obj(c3, repo).changedCount == 1000
     check (count_tree_records(repo) - treesAfterC2) == 101
-    check countFilesUnder(repo / "histories") == 2000
-    check countTmpFiles(repo / "histories") == 0
+    check history_path_count(repo) == 2000
+    check not dirExists(repo / "histories")
 
     let st = go(dir, "status")
     check st.exitCode == 0
@@ -277,26 +281,26 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check get_path_history(repo, "./s_42/f_05.txt") == @[
       hash_contents_for_OID("scat v1 42-5\n"),
       hash_contents_for_OID("scat v2 42-5\n")]
-    check not read_history_shard(repo, "./s_42/f_10.txt").found
+    check not history_stored(repo, "./s_42/f_10.txt")
     let dRes = go(dir, "diff", "--from=" & c2, "--to=" & c3, "s_42/f_05.txt")
     check dRes.exitCode == 0
     check "-scat v1 42-5" in dRes.output
     check "+scat v2 42-5" in dRes.output
     discard c1
 
-  test "HistoryWriteBatch handles duplicate paths and legacy Forrest.json cleanly":
+  test "HistoryWriteBatch ignores Forrest.json and keeps duplicate paths ordered":
     let dir = makeSandbox()
     defer: remove_dir_safe(dir)
     check go(dir, "init").exitCode == 0
     let repo = dir / ".Forrest"
 
     var legacy = initTable[string, seq[string]]()
+    let o0 = hash_contents_for_OID("leg0\n")
     let o1 = hash_contents_for_OID("leg1\n")
     let o2 = hash_contents_for_OID("leg2\n")
-    legacy["./leg.txt"] = @[o1]
+    legacy["./leg.txt"] = @[o0, o1]
     serialize_and_write_forrest(legacy, repo)
     var legBatch = init_history_write_batch(repo)
-    check legBatch.legacyExists
     queue_history_append(legBatch, "./leg.txt", o2, modeRegular, o1, modeRegular)
     flush_history_batch(legBatch)
     check get_path_history(repo, "./leg.txt") == @[o1, o2]

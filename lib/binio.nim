@@ -99,6 +99,13 @@ proc put_u32*(buf: var string, v: uint32) {.inline, gcsafe.} =
     buf.add(chr((v shr 16) and 0xff'u32))
     buf.add(chr((v shr 24) and 0xff'u32))
 
+proc put_u32_be*(buf: var string, v: uint32) {.inline, gcsafe.} =
+    ## Big-endian. Revision key suffixes use this so LMDB memcmp order is numeric.
+    buf.add(chr((v shr 24) and 0xff'u32))
+    buf.add(chr((v shr 16) and 0xff'u32))
+    buf.add(chr((v shr 8) and 0xff'u32))
+    buf.add(chr(v and 0xff'u32))
+
 proc put_u64*(buf: var string, v: uint64) {.inline, gcsafe.} =
     for i in 0 ..< 8:
         buf.add(chr((v shr (i * 8)) and 0xff'u64))
@@ -150,6 +157,15 @@ proc read_u32*(raw: string, pos: var int): uint32 {.inline, gcsafe.} =
         (uint32(uint8(raw[pos + 1])) shl 8) or
         (uint32(uint8(raw[pos + 2])) shl 16) or
         (uint32(uint8(raw[pos + 3])) shl 24)
+    pos += 4
+
+proc read_u32_be*(raw: string, pos: var int): uint32 {.inline, gcsafe.} =
+    if pos + 4 > raw.len:
+        raise newException(ValueError, "truncated binary stream")
+    result = (uint32(uint8(raw[pos])) shl 24) or
+        (uint32(uint8(raw[pos + 1])) shl 16) or
+        (uint32(uint8(raw[pos + 2])) shl 8) or
+        uint32(uint8(raw[pos + 3]))
     pos += 4
 
 proc read_u64*(raw: string, pos: var int): uint64 {.inline, gcsafe.} =

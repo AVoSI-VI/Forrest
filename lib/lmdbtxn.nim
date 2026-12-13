@@ -368,41 +368,6 @@ proc repo_support_error*(repoDir: string): string {.gcsafe.} =
     of rfIncomplete: MsgIncomplete
     of rfUnknownRev: MsgUnknownRev
     of rfV2: open_existing(dir)
-proc lmdb_get*(repoDir: string, db: DbKind, key: string): tuple[found: bool, val, err: string] {.gcsafe.} =
-    let env = lookup_env(repoDir)
-    if env == nil:
-        return (false, "", "repository storage is not open")
-    var attempts = 0
-    while attempts < 8:
-        inc attempts
-        acquire_reader(env)
-        var txn: pointer
-        let rc = mdb_txn_begin(env.handle, nil, MDB_RDONLY, addr txn)
-        if map_full_or_resized(rc):
-            release_reader(env)
-            let recovered = recover_map(env, rc, DefaultPage)
-            if recovered.len > 0:
-                return (false, "", recovered)
-            continue
-        if rc != MDB_SUCCESS:
-            release_reader(env)
-            return (false, "", lmdb_error(rc))
-        if not env.dbReady[db]:
-            mdb_txn_abort(txn)
-            release_reader(env)
-            return (false, "", MsgIncomplete)
-        var k = set_val(key)
-        var d: MdbVal
-        let gr = mdb_get(txn, env.dbis[db], addr k, addr d)
-        if gr == MDB_SUCCESS:
-            result.found = true
-            result.val = take_val(d)
-        elif gr != MDB_NOTFOUND:
-            result.err = lmdb_error(gr)
-        mdb_txn_abort(txn)
-        release_reader(env)
-        return
-    (false, "", "map growth made no progress")
 proc lmdb_stats*(repoDir: string): LmdbStats {.gcsafe.} =
     let env = lookup_env(repoDir)
     if env != nil:
@@ -425,35 +390,6 @@ proc lmdb_writer_busy*(repoDir: string): bool {.gcsafe.} =
     let env = lookup_env(repoDir)
     env != nil and env.writerBusy
 
-type LmdbView* = object
-    env*: LmdbEnv
-    txn*: pointer
-proc lmdb_with_read*(repoDir: string, body: proc(view: LmdbView): string {.gcsafe.}): string {.gcsafe.} =
-    let env = lookup_env(repoDir)
-    if env == nil:
-        return "repository storage is not open"
-    acquire_reader(env)
-    var txn: pointer
-    let rc = mdb_txn_begin(env.handle, nil, MDB_RDONLY, addr txn)
-    if rc != MDB_SUCCESS:
-        release_reader(env)
-        return lmdb_error(rc)
-    let view = LmdbView(env: env, txn: txn)
-    try:
-        result = body(view)
-    finally:
-        mdb_txn_abort(txn)
-        release_reader(env)
-proc view_get*(view: LmdbView, db: DbKind, key: string): tuple[found: bool, val: string] {.gcsafe.} =
-    if view.txn.isNil or not view.env.dbReady[db]:
-        return
-    var k = set_val(key)
-    var d: MdbVal
-    let rc = mdb_get(view.txn, view.env.dbis[db], addr k, addr d)
-    if rc == MDB_SUCCESS:
-        (true, take_val(d))
-    else:
-        (false, "")
 proc snapshot_repo*(srcDir, dstDir: string): string {.gcsafe.} =
     let src = repo_canon(srcDir)
     let dst = repo_canon(dstDir)
@@ -478,3 +414,6 @@ proc snapshot_repo*(srcDir, dstDir: string): string {.gcsafe.} =
         result = e.msg
     release_resize_lock(held)
     end_quiesce(env)
+
+include lmdbread
+include lmdbapply

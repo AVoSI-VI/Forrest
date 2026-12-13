@@ -159,28 +159,37 @@ proc getRepoTree*(repoDir, rawRef, rawPath, defaultBranch: string): TreeView {.g
   let dirPrefix = if cleanPath.len > 0: cleanPath & "/" else: ""
   var dirs: seq[TreeEntryDto] = @[]
   var files: seq[TreeEntryDto] = @[]
+  var fileKeys: seq[string] = @[]
+  var fileTips: seq[string] = @[]
+  var fileEntries: seq[TreeEntry] = @[]
 
   for e in listed.entries:
     let rel = dirPrefix & e.name
     if e.kind == TreeKindDir:
       dirs.add(TreeEntryDto(name: e.name, path: rel, kind: "dir"))
     else:
-      let isLink = (e.kind == TreeKindLink)
-      let fullKey = "./" & rel
-      var rawBytes = ""
-      try:
-        rawBytes = get_object(e.oid, repoDir)
-      except CatchableError:
-        rawBytes = ""
-      files.add(TreeEntryDto(
-        name: e.name,
-        path: rel,
-        kind: if isLink: "symlink" else: "file",
-        oid: e.oid,
-        size: rawBytes.len,
-        oid_count: get_path_history_at_commit(repoDir, resolved.commit, fullKey, e.oid).len,
-        symlink_target: if isLink: rawBytes else: ""
-      ))
+      fileEntries.add(e)
+      fileKeys.add("./" & rel)
+      fileTips.add(e.oid)
+
+  let counts = history_lengths_at_commit(repoDir, resolved.commit, fileKeys, fileTips)
+  for i, e in fileEntries:
+    let rel = dirPrefix & e.name
+    let isLink = (e.kind == TreeKindLink)
+    var rawBytes = ""
+    try:
+      rawBytes = get_object(e.oid, repoDir)
+    except CatchableError:
+      rawBytes = ""
+    files.add(TreeEntryDto(
+      name: e.name,
+      path: rel,
+      kind: if isLink: "symlink" else: "file",
+      oid: e.oid,
+      size: rawBytes.len,
+      oid_count: counts[i],
+      symlink_target: if isLink: rawBytes else: ""
+    ))
 
   if cleanPath.len > 0 and dirs.len == 0 and files.len == 0:
     raise errNotFound("blob.not_found", "directory not found: " & cleanPath)

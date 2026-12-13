@@ -5,7 +5,7 @@ import jsony
 import scale_helpers
 import ../cli/data
 import ../cli/commit_write
-import ../lib/[filehasher, lmdbstore, lmdbtxn, objectcodec, repopath, serializeinteractions, treestore]
+import ../lib/[filehasher, historystore, lmdbstore, lmdbtxn, objectcodec, repopath, serializeinteractions, treestore]
 import ../lib/oidstore except get_tree_raw, get_commit_raw, get_wire_tree, get_wire_commit, has_tree, has_commit
 import ../TYPEDEFS/[commitObj, indexObj]
 
@@ -33,7 +33,8 @@ suite "Phase 16 Merkle trees & sharded histories":
     check c1Obj.commitContent.len == 0
     check c1Obj.modes.len == 0
     check not fileExists(repo / "serialized" / "Forrest.json")
-    check countFilesUnder(repo / "histories") == 0 # lazy: 1-rev files resolved from HEAD tree
+    check history_path_count(repo) == 0 # lazy: 1-rev files resolved from HEAD tree
+    check not dirExists(repo / "histories")
     check not dirExists(repo / "trees")
     let treesBefore = count_tree_records(repo)
     check treesBefore == 21 # root + 10 pkg_d + 10 pkg_d/sub
@@ -48,7 +49,7 @@ suite "Phase 16 Merkle trees & sharded histories":
     check c2Raw.len < 1024 # compact <1 KB commit header
     let treesAfter = count_tree_records(repo)
     check (treesAfter - treesBefore) == 3 # root, pkg_3, pkg_3/sub only
-    check countFilesUnder(repo / "histories") == 1 # only edited file materialized
+    check history_path_count(repo) == 1 # only edited file materialized
 
     # Verify history and rollback across sharded histories
     let hRes = go(dir, "show_oid_history", "--fileandpath=pkg_3/sub/file_5.txt")

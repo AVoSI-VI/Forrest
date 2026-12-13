@@ -2,7 +2,7 @@ import std/[httpclient, json, os, strutils, tables, times, unittest]
 
 import scale_helpers
 import ../cli/data
-import ../lib/[filehasher, indexcodec, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[filehasher, historystore, indexcodec, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 ensureBinariesBuilt(needWeb = true)
@@ -90,7 +90,8 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check c1Obj.changes.len == 0
     check c1Obj.changedCount == totalEntries
     check not fileExists(repo / "serialized" / "Forrest.json")
-    check countFilesUnder(repo / "histories") == 0
+    check history_path_count(repo) == 0
+    check not dirExists(repo / "histories")
     let treesAfterC1 = count_tree_records(repo)
     check treesAfterC1 >= 276
     let treeLeaf = lookup_tree_entry(repo, c1Obj.treeOid, "./pkg_07/sub_4/file_2.txt")
@@ -178,7 +179,7 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     let c2Oid = c2Res.output.strip()
     check get_commit_objects(c2Oid, repo).len < 1024
     let newTrees = count_tree_records(repo) - treesAfterC1
-    let newHists = countFilesUnder(repo / "histories")
+    let newHists = history_path_count(repo)
     check newTrees == 3
     check newHists == 1
     check (newTrees + newHists) < 10

@@ -47,7 +47,7 @@ type
         alive*: bool
 
 const
-    SchemaRevision* = 2'u32
+    SchemaRevision* = 3'u32
     InjectedWriteFail* = -1.cint
     SchemaKey* = "schema"
     FormatMagic = "FRFM"

@@ -89,7 +89,7 @@ proc commit_staged*(message: string, parents: seq[string],
                 inc changedCount
                 if changedCount <= MaxInlineCommitChanges:
                     changes[ch.path] = @[ch.newOid]
-            if isDiff and (ch.prevFound or histBatch.legacyExists or ch.path in delSet):
+            if isDiff and (ch.prevFound or ch.path in delSet):
                 queue_history_append(histBatch, ch.path, ch.newOid, m, ch.prevOid, ch.prevMode)
 
     if useDiffBase:

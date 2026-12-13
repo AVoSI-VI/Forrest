@@ -17,6 +17,9 @@ var readDepth {.threadvar.}: int
 proc record_read_active*(): bool {.inline, gcsafe.} =
     readDepth > 0
 
+proc current_record_view*(): LmdbView {.inline, gcsafe.} =
+    readView
+
 proc raw_oid_key*(oid: string): tuple[ok: bool, key: string] {.gcsafe.} =
     var raw: array[32, uint8]
     if not hex_to_raw32(oid, raw):
