@@ -110,6 +110,19 @@ mkdir -p "$work_b"
   grep -q 'e2e ok' src/main.nim
 )
 
+hosted="$data_dir/repos/admin/e2e-repo.Forrest"
+for repo in "$work_a/.Forrest" "$work_b/.Forrest" "$hosted"; do
+  test -f "$repo/FORMAT"
+  test -f "$repo/storage/data.mdb"
+  test ! -d "$repo/objects"
+  test ! -d "$repo/trees"
+  test ! -d "$repo/histories"
+done
+oid_a="$(cd "$work_a" && "$cli_bin" log --oneline --limit=1 | awk '{print $1}')"
+oid_b="$(cd "$work_b" && "$cli_bin" log --oneline --limit=1 | awk '{print $1}')"
+test -n "$oid_a"
+test "$oid_a" = "$oid_b"
+
 work_sparse="$tmp_dir/work_sparse"
 mkdir -p "$work_sparse"
 (

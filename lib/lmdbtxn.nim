@@ -1,6 +1,6 @@
 import std/[locks, monotimes, os, times]
 
-import binio, lmdbabi, lmdbstore
+import binio, lmdbabi, lmdbcrash, lmdbstore
 
 proc acquire_reader*(env: LmdbEnv) {.gcsafe.} =
     {.cast(gcsafe).}:
@@ -176,6 +176,7 @@ proc recover_map*(env: LmdbEnv, reason: cint, pending: uint64): string =
     let nxt = next_map_size(base, pending, env.pageSize)
     if nxt.err.len > 0:
         return nxt.err
+    pause_crash(caDuringGrowth)
     result = apply_map_size(env, nxt.size)
     if result.len == 0 and env.mapSize <= before:
         result = "map size cannot grow"
@@ -229,9 +230,24 @@ proc attempt_write(env: LmdbEnv, ops: openArray[LmdbOp], commit: bool): cint =
         if openedHere:
             clear_dbis(env)
         return InjectedWriteFail
+    if commit:
+        pause_crash(caBeforeCommit)
     result = mdb_txn_commit(txn)
     if result != MDB_SUCCESS:
         clear_dbis(env)
+
+proc account_batch(env: LmdbEnv, records: int, nbytes: int64) {.gcsafe.} =
+    env.stats.batches += 1
+    env.stats.records += records
+    env.stats.bytes += nbytes
+    pause_crash(caAfterBatch)
+
+proc account_ops(env: LmdbEnv, ops: openArray[LmdbOp]) {.gcsafe.} =
+    var nbytes = 0'i64
+    for op in ops:
+        nbytes += int64(op.key.len + op.val.len)
+    account_batch(env, ops.len, nbytes)
+
 proc lmdb_write*(repoDir: string, ops: openArray[LmdbOp], commit = true): string {.gcsafe.} =
     let env = lookup_env(repoDir)
     if env == nil or not env.alive:
@@ -269,12 +285,7 @@ proc lmdb_write*(repoDir: string, ops: openArray[LmdbOp], commit = true): string
             stalled = false
         acquire_reader(env)
     if committed:
-        env.stats.batches += 1
-        env.stats.records += ops.len
-        var nbytes = 0'i64
-        for op in ops:
-            nbytes += int64(op.key.len + op.val.len)
-        env.stats.bytes += nbytes
+        account_ops(env, ops)
     release_writer(env)
     ""
 proc drop_unformatted(dir: string, env: LmdbEnv) =

@@ -12,7 +12,7 @@ Git is great at what it does, but working with single files inside massive repos
 
 ## Benchmarks
 
-Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, comparing **Forrest 1.0.3** vs **Git 2.43.0** with default configuration for both tools (median of 3 runs).
+Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, comparing **Forrest 1.0.3** (v2 LMDB storage, schema revision 5) vs **Git 2.43.0** with default configuration for both tools (median of 3 runs, 2026-12-13). Forrest stores trees, commits, histories, the HEAD cache, and blobs as inline LMDB rows. There is no pack file. A repository is created fresh; v1 layouts are refused.
 
 ### Linux Kernel (`torvalds/linux` — 97,401 entries, 1.68 GB)
 
@@ -20,19 +20,19 @@ Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, compar
 
 | Task | Git 2.43.0 (s) | Forrest 1.0.3 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `init` | 0.000 | 0.000 | — | 3.90 | 3.93 |
-| `add .` (97,401 entries) | 18.330 | **8.770** | **0.48x** | 40.29 | 394.34 |
-| `status` (everything staged) | 0.160 | 0.340 | 2.12x | 39.84 | 125.90 |
-| `commit` (initial, 97,401 entries) | 5.580 | **0.530** | **0.09x** | 106.72 | 295.51 |
-| `status` (clean) | 0.120 | 0.190 | 1.58x | 29.82 | 79.35 |
-| `diff` (1 dirty file, `init/main.c`) | 0.010 | **0.000** | **<0.5x** | 29.70 | **4.34** |
-| `add` (1 file, `init/main.c`) | 0.080 | **0.040** | **0.50x** | 29.36 | 43.78 |
-| `status` (1 file staged) | 0.180 | 0.190 | 1.06x | 29.67 | 79.67 |
-| `commit` (1 file) | 0.090 | **0.010** | **0.11x** | 30.18 | **19.27** |
-| `log --oneline -5` | 0.000 | 0.000 | — | 4.50 | **3.94** |
-| `diff HEAD~1 HEAD -- init/main.c` | 0.000 | 0.000 | — | 5.07 | **4.61** |
+| `init` | 0.010 | **0.000** | **0.00x** | 4.01 | **3.53** |
+| `add .` (97,401 entries) | **19.950** | 27.200 | 1.36x | 40.10 | 3,022.59 |
+| `status` (everything staged) | **0.150** | 0.340 | 2.27x | 39.95 | 126.04 |
+| `commit` (initial, 97,401 entries) | 5.290 | **0.600** | **0.11x** | 106.73 | 371.84 |
+| `status` (clean) | **0.160** | 0.210 | 1.31x | 29.66 | 202.95 |
+| `diff` (1 dirty file, `init/main.c`) | 0.010 | **0.000** | **0.00x** | 29.61 | **6.81** |
+| `add` (1 file, `init/main.c`) | 0.090 | **0.040** | **0.44x** | 29.46 | 45.47 |
+| `status` (1 file staged) | 0.230 | **0.210** | **0.91x** | 29.78 | 203.41 |
+| `commit` (1 file) | 0.060 | **0.000** | **0.00x** | 30.09 | **6.78** |
+| `log --oneline -5` | 0.000 | 0.000 | — | 4.50 | 5.16 |
+| `diff HEAD~1 HEAD -- init/main.c` | 0.000 | 0.000 | — | 4.97 | 6.75 |
 
-- **Metadata directory size** (2 commits, loose objects): **Forrest `.Forrest`** `335.2 MiB` vs **Git `.git`** `369.8 MiB` (**9.4% smaller**).
+- **Metadata directory** (2 commits): **Forrest `.Forrest`** `441.6 MiB` on disk (`du`), map `512 MiB`, used pages `430.9 MiB`, `0` packs, vs **Git `.git`** `369.8 MiB`. Six map-growth stalls while `add` filled the database. `commit` of one file stays under the map and does not grow it.
 
 ### Chromium (`chromium/src` — 524,604 entries, 4.57 GB)
 
@@ -40,16 +40,18 @@ Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, compar
 
 | Task | Git 2.43.0 (s) | Forrest 1.0.3 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `add .` (524,604 entries) | 173.150 | **76.260** | **0.44x** | 182.42 | 1,846.68 |
-| `commit` (initial, + Git `128s` auto-gc) | 29.310 | **3.860** | **0.13x** | 462.75 | 1,561.34 |
-| `status` (clean, 524,604 entries) | 1.160 | 1.350 | 1.16x | 183.95 | 516.73 |
-| `add .` (`c100` / `s100`, 100 dirty) | 1.330 / 2.420 | 1.430 / **1.420** | 1.08x / **0.59x** | 183.63 / 183.61 | 441.64 / 440.38 |
-| `commit` (`c100`, 100 clustered files) | 0.940 | **0.170** | **0.18x** | 185.05 | **121.86** |
-| `diff HEAD~1 HEAD` (`c1000`, 1,000 files) | 0.030 | **0.030** | **1.00x** | 18.29 | **7.48** |
-| `add .` (`c10000` / `s10000`, 10,000 dirty) | 2.160 / 3.480 | **1.590 / 1.770** | **0.74x / 0.51x** | 183.81 / 183.61 | 457.62 / 456.33 |
-| `commit` (`c10000`, 10,000 clustered files) | 0.960 | 1.930 | 2.01x | 184.34 | **169.04** |
-| `commit` (`s10000`, 10,000 scattered files) | 3.340 (+2.70s gc) | **1.700** | **0.51x** (**0.28x** w/ gc) | 637.61 | **525.77** |
-| `diff HEAD~1 HEAD` (`s10000`, 10,000 files) | 0.820 | 1.490 | 1.82x | 554.20 | **40.36** |
+| `add .` (524,604 entries) | **97.460** | 109.600 | 1.12x | 182.47 | 10,993.59 |
+| `commit` (initial; Git auto-gc is extra) | 40.800 | **4.300** | **0.11x** | 462.85 | 2,049.63 |
+| `status` (clean, 524,604 entries) | **1.050** | 1.440 | 1.37x | 183.87 | 914.18 |
+| `add .` (`c100` / `s100`, 100 dirty) | 1.450 / 1.550 | 1.540 / **1.530** | 1.06x / **0.99x** | 183.75 / 183.63 | 1,613.00 / 1,613.83 |
+| `commit` (`c100`, 100 clustered files) | 0.420 | **0.010** | **0.02x** | 185.10 | **8.35** |
+| `diff HEAD~1 HEAD` (`c1000`, 1,000 files) | **0.030** | 0.060 | 2.00x | 18.33 | 159.61 |
+| `add .` (`c10000` / `s10000`, 10,000 dirty) | 2.120 / 2.620 | **1.930 / 2.240** | **0.91x / 0.85x** | 183.25 / 183.62 | 1,729.22 / 1,781.98 |
+| `commit` (`c10000`, 10,000 clustered files) | 0.940 | **0.710** | **0.76x** | 184.42 | 478.90 |
+| `commit` (`s10000`, 10,000 scattered files) | 2.320 | **1.450** | **0.62x** | 685.03 | 1,103.66 |
+| `diff HEAD~1 HEAD` (`s10000`, 10,000 files) | **0.810** | 1.360 | 1.68x | 601.42 | 1,019.61 |
+
+After the initial commit the map is `2,048 MiB` with `2,030 MiB` used (`8` growth stalls, `0` packs). After the six edit batches the map is `4,096 MiB` with `2,151 MiB` used. `headtree` holds `524,604` rows. History rows stay lazy until a path changes (`66,600` rows for the `22,200` edited paths).
 
 ## Quick Start (CLI)
 

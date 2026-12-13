@@ -7,7 +7,7 @@
 | `Forrest` | `nimble buildCli` | CLI only. `nim c -d:release --opt:speed --threads:on -o:Forrest Forrest.nim`. No `server/`, no `serve`. |
 | `Forrest-web` | `nimble buildWeb` | CLI plus `serve`. `nim c -d:release --opt:speed -d:forrestWeb --threads:on -o:Forrest-web Forrest.nim`. |
 
-Requires Nim `>= 2.2.4`. LMDB 0.9.36 (OpenLDAP Public License) is compiled into both binaries from `vendor/lmdb` (`mdb.c`, `midl.c`, `midl.h`, `lmdb.h`). Releases do not ship `liblmdb.so`, `liblmdb.dylib`, or `liblmdb.dll`, and neither binary loads a system LMDB library. `nimble test` builds both binaries and runs `tests/test_all.nim`, `tests/test_storage_config.nim`, `tests/test_lmdb_store.nim`, `tests/test_diff_log.nim`, `tests/test_refs_worktree.nim`, `tests/test_undo_stash.nim`, `tests/test_inspect_rewrite_hooks.nim`, `tests/test_store_contract.nim`, `tests/test_web_auth_repos.nim`, `tests/test_web_repo_browser.nim`, `tests/test_http_sync.nim`, `tests/test_web_issues_pulls.nim`, `tests/test_web_admin.nim`, `tests/test_switches.nim`, `tests/test_symlinks.nim`, `tests/test_statcache.nim`, and `tests/test_parallel_add.nim`.
+Requires Nim `>= 2.2.4`. LMDB 0.9.36 (OpenLDAP Public License) is compiled into both binaries from `vendor/lmdb` (`mdb.c`, `midl.c`, `midl.h`, `lmdb.h`). Releases do not ship `liblmdb.so`, `liblmdb.dylib`, or `liblmdb.dll`, and neither binary loads a system LMDB library. `nimble test` builds both binaries and runs every suite named in `Forrest.nimble`, including `tests/test_v2_recovery.nim`.
 
 `Forrest` is the workstation and CI client, including later HTTP `clone`, `fetch`, `pull`, and `push` via `std/httpclient`. `Forrest-web` is the process that also listens for browsers and that client.
 
@@ -44,6 +44,12 @@ Packaging, bundling, and release publishing run only on `push` to `main` (never 
 - `publish-binaries` deletes and recreates the rolling `latest-main` GitHub Release (marked Latest) pointing at that commit, attaching the six binaries plus `SHA256SUMS.txt`.
 
 After downloading a release, `sha256sum -c SHA256SUMS.txt` checks every file.
+
+## Repository storage
+
+`Forrest init` and `POST /api/v1/repos` create a fresh v2 repository: `FORMAT` (schema revision 5) and `<repo>/.Forrest/storage/data.mdb` (or `<data>/repos/<owner>/<repo>.Forrest/` for a hosted bare repo). They do not upgrade a v1 layout. A missing, unknown, or incomplete format is refused and left unchanged.
+
+The map starts at 8 MiB and grows geometrically when a write returns `MDB_MAP_FULL`. The in-flight transaction is aborted and replayed after the map grows. There is no fixed repository size and no pack file. One large blob increases the map by that stored value. If the disk is full, or the map cannot grow, the command fails and the previous committed batch remains. Copying a live `data.mdb` or `lock.mdb` is not a backup. Take `FORMAT` together with an `mdb_env_copy` snapshot (local clone does this and omits `lock.mdb`). Restore by opening that pair. Compare commit and blob OIDs, not the database bytes. Details of publication and crash recovery are in `docs/cli.md`.
 
 ## `Forrest serve`
 

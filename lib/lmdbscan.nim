@@ -154,3 +154,46 @@ proc lmdb_prefix_hex*(repoDir: string, db: DbKind, prefix: string): tuple[hexes:
     close_scan(opened.env, opened.txn, opened.cursor)
     if step != MDB_NOTFOUND and step != MDB_SUCCESS:
         return (@[], lmdb_error(step))
+
+type
+    NamedCount* = object
+        name*: string
+        entries*: int
+
+    LmdbCapacity* = object
+        mapBytes*: uint64
+        usedBytes*: uint64
+        counts*: seq[NamedCount]
+        err*: string
+
+proc lmdb_capacity*(repoDir: string): LmdbCapacity {.gcsafe.} =
+    ## Map capacity and per-database entry counts from LMDB headers. Does not walk keys.
+    let env = lookup_env(repoDir)
+    if env == nil or not env.alive or env.handle.isNil:
+        return LmdbCapacity(err: "repository storage is not open")
+    var info: MdbEnvInfo
+    if mdb_env_info(env.handle, addr info) != MDB_SUCCESS:
+        return LmdbCapacity(err: "mdb_env_info failed")
+    result.mapBytes = uint64(info.me_mapsize)
+    let page = if env.pageSize > 0: env.pageSize else: DefaultPage
+    result.usedBytes = (uint64(info.me_last_pgno) + 1) * page
+    acquire_reader(env)
+    var txn: pointer
+    let rc = mdb_txn_begin(env.handle, nil, MDB_RDONLY, addr txn)
+    if rc != MDB_SUCCESS:
+        release_reader(env)
+        result.err = lmdb_error(rc)
+        return
+    for kind in DbKind:
+        if not env.dbReady[kind]:
+            continue
+        var stat: MdbStat
+        let sc = mdb_stat(txn, env.dbis[kind], addr stat)
+        if sc != MDB_SUCCESS:
+            mdb_txn_abort(txn)
+            release_reader(env)
+            result.err = lmdb_error(sc)
+            return
+        result.counts.add(NamedCount(name: $db_name(kind), entries: int(stat.ms_entries)))
+    mdb_txn_abort(txn)
+    release_reader(env)

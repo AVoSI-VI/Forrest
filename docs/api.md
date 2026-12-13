@@ -169,6 +169,8 @@ All code browsing endpoints accept `ref` (branch name, tag name, full commit OID
 
 HTTP sync endpoints enforce repository visibility (`404 repo.not_found` for unauthorized private repositories), PAT scopes (`repo:read` for private reads, `repo:write` for pushes), quarantined repository locks (`423 repo.quarantined` for non-admins), and archived repository guards (`403 repo.archived` on push). Every uploaded blob and commit is verified against its SHA3-256 salted OID (`400 input.invalid` on mismatch) and commit paths are validated against path traversal (`400 path.invalid`). Concurrent pushes to the same repository are serialized by a striped per-repository write lock.
 
+Hosted repositories are fresh v2 stores (`FORMAT` schema revision 5 and one LMDB environment). Sync bodies identify commits, trees, and blobs by those OIDs. Clients check the OIDs and the logical file bytes. The on-disk LMDB map is not part of this contract and is not byte-identical across clone or backup.
+
 `GET /api/v1/repos/:owner/:repo/sync/refs` (optional `?paths=a,b&ref=main` for sparse single/multi-file clone)
 
 ```json

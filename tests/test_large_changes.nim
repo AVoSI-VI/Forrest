@@ -327,8 +327,19 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     let pullMain = runCliEnv(cloneDir, [("FORREST_TOKEN", pat)], "pull", "origin", "main")
     check pullMain.exitCode == 0
     check headtree_header_matches(cloneDir / ".Forrest", c2Obj.treeOid)
-    check "s1501-edit-4-0-3" in readFile(cloneDir / sharedRel)
-    check "feature-branch-edit" notin readFile(cloneDir / sharedRel)
+    let pulled = readFile(cloneDir / sharedRel)
+    check "s1501-edit-4-0-3" in pulled
+    check "feature-branch-edit" notin pulled
+    let pulledOid = hash_contents_for_OID(pulled)
+    let hosted = dataDir / "repos" / "bench" / "chromium_sim.Forrest"
+    check has_object(pulledOid, cloneDir / ".Forrest")
+    check has_object(pulledOid, hosted)
+    for repo in [cloneDir / ".Forrest", dir / ".Forrest", hosted]:
+      check fileExists(repo / "FORMAT")
+      check fileExists(repo / "storage" / "data.mdb")
+      check not dirExists(repo / "objects")
+      check not dirExists(repo / "trees")
+      check not dirExists(repo / "histories")
     if symOk:
       check symlinkExists(cloneDir / "links" / "dir_aliases" / "pkg02_l1")
     let stPulled = go(cloneDir, "status")

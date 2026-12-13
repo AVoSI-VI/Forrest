@@ -3,7 +3,7 @@ import std/[sets, tables, times]
 import jsony
 
 import data, configcmd, treediff
-import ../lib/[headcache, historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[headcache, historystore, lmdbcrash, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[indexObj, commitObj]
 
 proc rfc3339_utc_now*(): string =
@@ -133,6 +133,7 @@ proc commit_staged*(message: string, parents: seq[string],
     flush_history_batch(histBatch)
     update_deleted_incremental(repo, addedPaths, deletedPaths)
     update_head_oid(oid, repo)
+    pause_crash(caAfterRef)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     if not is_bare_repo(repo):
         stream_update_headtree_from_changes(repo, effectiveBaseTree, nextTree.oid,

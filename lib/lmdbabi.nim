@@ -64,6 +64,7 @@ proc mdb_env_open*(env: pointer, path: cstring, flags: cuint, mode: cuint): cint
 proc mdb_env_close*(env: pointer) {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_copy*(env: pointer, path: cstring): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_stat*(env: pointer, stat: ptr MdbStat): cint {.importc, cdecl, header: "lmdb.h".}
+proc mdb_stat*(txn: pointer, dbi: cuint, stat: ptr MdbStat): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_info*(env: pointer, info: ptr MdbEnvInfo): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_get_maxkeysize*(env: pointer): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_txn_begin*(env, parent: pointer, flags: cuint, txn: ptr pointer): cint {.importc, cdecl, header: "lmdb.h".}

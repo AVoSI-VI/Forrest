@@ -76,6 +76,7 @@ proc lmdb_apply*(repoDir: string, build: proc(view: LmdbView): tuple[ops: seq[Lm
             mdb_txn_abort(txn)
             if openedHere: clear_dbis(env)
             return ("injected write failure", false)
+        pause_crash(caBeforeCommit)
         rc = mdb_txn_commit(txn)
         if rc != MDB_SUCCESS:
             clear_dbis(env)
@@ -85,12 +86,7 @@ proc lmdb_apply*(repoDir: string, build: proc(view: LmdbView): tuple[ops: seq[Lm
             if grew.len > 0:
                 return (grew, false)
             continue
-        env.stats.batches += 1
-        env.stats.records += built.ops.len
-        var nbytes = 0'i64
-        for op in built.ops:
-            nbytes += int64(op.key.len + op.val.len)
-        env.stats.bytes += nbytes
+        account_ops(env, built.ops)
         return ("", true)
 
 proc view_put*(view: LmdbView, db: DbKind, key, val: string, flags: cuint = 0): cint {.gcsafe.} =
@@ -189,6 +185,7 @@ proc lmdb_fill*(repoDir: string, pending: uint64,
             mdb_txn_abort(txn)
             if openedHere: clear_dbis(env)
             return ("injected write failure", false, 0)
+        pause_crash(caBeforeCommit)
         rc = mdb_txn_commit(txn)
         if rc != MDB_SUCCESS:
             clear_dbis(env)
@@ -198,7 +195,5 @@ proc lmdb_fill*(repoDir: string, pending: uint64,
             if grew.len > 0:
                 return (grew, false, 0)
             continue
-        env.stats.batches += 1
-        env.stats.records += state.touched
-        env.stats.bytes += state.bytes
+        account_batch(env, state.touched, state.bytes)
         return ("", true, state.touched)

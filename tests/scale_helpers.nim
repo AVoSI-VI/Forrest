@@ -90,6 +90,7 @@ when defined(forrestWeb):
       hdrs["Authorization"] = "Bearer " & bearer
     let hm = case meth
       of "POST": HttpPost
+      of "PUT": HttpPut
       of "PATCH": HttpPatch
       of "DELETE": HttpDelete
       else: HttpGet

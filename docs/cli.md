@@ -104,6 +104,16 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 
 `add` refuses a path that resolves outside the worktree, and a path that contains a NUL, a `..` segment, or a `.git` or `.Forrest` segment. Those commands exit 1.
 
+## Storage recovery
+
+Forrest v2 repositories are created only by a fresh `init`. A v1 tree, a schema revision other than `5`, or a `FORMAT` file without `storage/data.mdb` (or the reverse) is refused with `unsupported repository format` or `incomplete repository format`. Those files are not modified.
+
+The LMDB map starts at 8 MiB. When a write hits `MDB_MAP_FULL`, that transaction is aborted, local readers drain, and the map grows to the next page-aligned size that fits the pending batch (at least double the current map). The batch is then written again from the owned inputs. Ref files, hooks, and pack appends are not part of that replay. There is no pack file: blobs are inline `objects` rows, so one large blob grows the map by its stored size. If the map cannot grow, or the host returns a disk or address-space error, the command fails and the last committed batch stays as it was. An I/O error is reported as that error. It is not treated as a missing key. Branch files and the index are replaced by writing a temporary file and renaming it, so a failed rename leaves the previous ref in place.
+
+A backup is `FORMAT` plus an `mdb_env_copy` snapshot of the environment. Copying a live `data.mdb` or `lock.mdb` is not a backup. Restoring means opening a directory that contains that `FORMAT` and the copied `data.mdb`. Two snapshots of the same commits can differ in map bytes. Compare commit OIDs and blob bytes, not the database file.
+
+Commit publication stores trees, the commit object, and history rows before it moves the branch. A crash before that move leaves the old branch OID in place, and committing the same staged files again appends each path once. A crash after the branch moves leaves an OID that resolves to the stored commit. If `headroot` is still the previous tree, the next read rebuilds the HEAD cache from `trees`.
+
 ## Hooks
 
 `.Forrest/hooks/` may contain `pre-commit`, `commit-msg`, `pre-push`, and `post-receive`. A missing hook, or a hook without the executable bit, is skipped. Each hook is started as a process with the hook path as the program and any extra values as argv. The command string is not passed through a shell. The worktree is the working directory. `FORREST_DIR` is the `.Forrest` directory and `FORREST_WORK_TREE` is the worktree.

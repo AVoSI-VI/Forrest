@@ -1,4 +1,4 @@
-import std/[locks, os, tables]
+import std/[exitprocs, locks, os, tables]
 
 import binio, lmdbabi, repopath
 
@@ -64,6 +64,59 @@ const
 var regLock: Lock
 var reg = initTable[string, LmdbEnv]()
 initLock(regLock)
+
+var
+    statsLoaded = false
+    statsArmed = false
+    statsPath = ""
+
+proc storage_stats_file(): string {.gcsafe.} =
+    {.cast(gcsafe).}:
+        if not statsLoaded:
+            statsLoaded = true
+            statsPath = getEnv("FORREST_STORAGE_STATS")
+        statsPath
+
+proc copy_live_envs(): seq[LmdbEnv] {.gcsafe.} =
+    {.cast(gcsafe).}:
+        withLock regLock:
+            for env in reg.values:
+                if env.alive:
+                    result.add(env)
+
+proc dump_storage_stats() {.noconv, raises: [].} =
+    ## One line per open environment. Counters only; no key scan.
+    let path = storage_stats_file()
+    if path.len == 0:
+        return
+    var text = ""
+    for env in copy_live_envs():
+        var info: MdbEnvInfo
+        var mapBytes = env.mapSize
+        var used = 0'u64
+        if not env.handle.isNil and mdb_env_info(env.handle, addr info) == MDB_SUCCESS:
+            mapBytes = uint64(info.me_mapsize)
+            let page = if env.pageSize > 0: env.pageSize else: DefaultPage
+            used = (uint64(info.me_last_pgno) + 1) * page
+        text.add("batches=" & $env.stats.batches)
+        text.add(" records=" & $env.stats.records)
+        text.add(" bytes=" & $env.stats.bytes)
+        text.add(" resize_retries=" & $env.stats.resizeRetries)
+        text.add(" map_bytes=" & $mapBytes)
+        text.add(" used_bytes=" & $used & "\n")
+    try:
+        let f = open(path, fmAppend)
+        f.write(text)
+        f.close()
+    except CatchableError:
+        discard
+
+proc arm_storage_stats() {.gcsafe.} =
+    {.cast(gcsafe).}:
+        if statsArmed or storage_stats_file().len == 0:
+            return
+        statsArmed = true
+        addExitProc(dump_storage_stats)
 
 proc repo_canon*(repoDir: string): string {.gcsafe.} =
     canonical_path(repoDir)
@@ -154,6 +207,7 @@ proc register_env*(env: LmdbEnv): LmdbEnv {.gcsafe.} =
             if env.canon in reg and reg[env.canon].alive and reg[env.canon] != env:
                 return reg[env.canon]
             reg[env.canon] = env
+    arm_storage_stats()
     env
 
 proc unregister_env*(env: LmdbEnv) {.gcsafe.} =
