@@ -38,3 +38,4 @@ tests/test_delta_commit
 tests/test_headcache
 tests/test_large_changes
 tests/test_lmdb_store
+tests/test_history_lmdb
