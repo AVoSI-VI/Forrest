@@ -1,7 +1,7 @@
 import std/[algorithm, sets, tables]
 
 import ../TYPEDEFS/[commitObj, indexObj]
-import ../lib/[headcache, historystore, indexcodec, repopath, treestore]
+import ../lib/[headcache, historystore, indexcodec, oidstore, repopath, treestore]
 
 type
     TreeDiffEntry* = object
@@ -92,8 +92,16 @@ proc diff_trees_rec(repoDir, oldTreeOid, newTreeOid, prefix: string,
                 if unscoped or filter_may_descend(filters, key):
                     diff_trees_rec(repoDir, "", ne.oid, key, filters, outDiffs)
 
+type DiffBag = ref object
+    rows: seq[TreeDiffEntry]
+
 proc diff_trees*(repoDir, oldTreeOid, newTreeOid: string,
         filters: seq[string] = @[]): seq[TreeDiffEntry] {.gcsafe.} =
+    if not record_read_active():
+        let bag = DiffBag()
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            bag.rows = diff_trees(repoDir, oldTreeOid, newTreeOid, filters))
+        return bag.rows
     result = @[]
     diff_trees_rec(resolve_repo_dir(repoDir), oldTreeOid, newTreeOid, "", filters, result)
 
@@ -224,8 +232,16 @@ proc three_way_rec(repoDir, baseTree, ourTree, theirTree, prefix: string,
                 let tLeaf = if t.present and t.kind != TreeKindDir: t.oid else: ""
                 res.conflicts.add(ConflictEntry(path: key, oursOid: oLeaf, theirsOid: tLeaf))
 
+type MergeBag = ref object
+    res: ThreeWayResult
+
 proc three_way_merge_trees*(repoDir, baseTreeOid, ourTreeOid,
         theirTreeOid: string): ThreeWayResult {.gcsafe.} =
+    if not record_read_active():
+        let bag = MergeBag()
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            bag.res = three_way_merge_trees(repoDir, baseTreeOid, ourTreeOid, theirTreeOid))
+        return bag.res
     result.adds = initTable[string, string]()
     result.addModes = initTable[string, string]()
     result.deletes = @[]
@@ -255,13 +271,16 @@ proc tree_touches_path*(repoDir: string, commit: COMMIT, pathKey: string): bool 
         return false
     diff_trees(repoDir, parentTree, commit.treeOid, @[pathKey]).len > 0
 
-proc collect_tree_diff_oids*(repoDir, baseTreeOid, targetTreeOid: string,
-        knownTrees: var HashSet[string], outTrees: var seq[string],
-        outBlobs: var HashSet[string]) {.gcsafe.} =
-    if targetTreeOid.len == 0 or targetTreeOid == baseTreeOid or targetTreeOid in knownTrees:
+type TreeCollectBag = ref object
+    known: HashSet[string]
+    trees: seq[string]
+    blobs: HashSet[string]
+
+proc collect_tree_diff_walk(repoDir, baseTreeOid, targetTreeOid: string, bag: TreeCollectBag) {.gcsafe.} =
+    if targetTreeOid.len == 0 or targetTreeOid == baseTreeOid or targetTreeOid in bag.known:
         return
-    knownTrees.incl(targetTreeOid)
-    outTrees.add(targetTreeOid)
+    bag.known.incl(targetTreeOid)
+    bag.trees.add(targetTreeOid)
     let targetEntries = load_tree_node(repoDir, targetTreeOid)
     let baseEntries = if baseTreeOid.len > 0: load_tree_node(repoDir, baseTreeOid) else: @[]
     for te in targetEntries:
@@ -271,9 +290,22 @@ proc collect_tree_diff_oids*(repoDir, baseTreeOid, targetTreeOid: string,
         if te.kind == TreeKindDir:
             let baseSub = if bIdx >= 0 and baseEntries[bIdx].kind == TreeKindDir:
                 baseEntries[bIdx].oid else: ""
-            collect_tree_diff_oids(repoDir, baseSub, te.oid, knownTrees, outTrees, outBlobs)
+            collect_tree_diff_walk(repoDir, baseSub, te.oid, bag)
         else:
-            outBlobs.incl(te.oid)
+            bag.blobs.incl(te.oid)
+
+proc collect_tree_diff_oids*(repoDir, baseTreeOid, targetTreeOid: string,
+        knownTrees: var HashSet[string], outTrees: var seq[string],
+        outBlobs: var HashSet[string]) {.gcsafe.} =
+    let bag = TreeCollectBag(known: knownTrees, trees: outTrees, blobs: outBlobs)
+    if record_read_active():
+        collect_tree_diff_walk(repoDir, baseTreeOid, targetTreeOid, bag)
+    else:
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            collect_tree_diff_walk(repoDir, baseTreeOid, targetTreeOid, bag))
+    knownTrees = bag.known
+    outTrees = bag.trees
+    outBlobs = bag.blobs
 
 proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe.} =
     ## Replays newly fetched/pushed commits in parent-before-child order into

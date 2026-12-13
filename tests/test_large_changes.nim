@@ -109,7 +109,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check headtree_header_matches(repo, c0Obj.treeOid)
     check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c0Obj.treeOid))
     check countFilesUnder(repo / "histories") == 0
-    let treesAfterC0 = countFilesUnder(repo / "trees")
+    let treesAfterC0 = count_tree_records(repo)
 
     # 2. Clustered 1,250-change batch inside `cluster/deep/*`:
     #    1,100 edits + 100 deletes + 50 brand-new files => exact 1,250 delta index entries
@@ -158,7 +158,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c1Obj.treeOid))
     # Untouched `pkgs/*` (91 Merkle tree nodes) are reused completely:
     # only root + cluster + cluster/deep + 5 mod_XX = 8 new Merkle tree nodes!
-    let treesAfterC1 = countFilesUnder(repo / "trees")
+    let treesAfterC1 = count_tree_records(repo)
     check (treesAfterC1 - treesAfterC0) == 8
     # 1,100 modified + 100 preserved deletes = 1,200 shards; 50 brand-new files stay lazy!
     let histsAfterC1 = countFilesUnder(repo / "histories")
@@ -214,7 +214,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check headtree_header_matches(repo, c2Obj.treeOid)
     check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c2Obj.treeOid))
     # Scattered across all 30 pkgs x 2 layers: root + pkgs + 30 pkg_XX + 60 layer_Y = 92 trees
-    let treesAfterC2 = countFilesUnder(repo / "trees")
+    let treesAfterC2 = count_tree_records(repo)
     check (treesAfterC2 - treesAfterC1) == 92
     # + (1,201 edits + 180 deletes) = +1,381 new distinct history shards (total 2,581)
     check countFilesUnder(repo / "histories") == 1200 + 1381
@@ -344,8 +344,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check one.oid == many.oid
     check one.changes == many.changes
     check one.changes.len == 2000
-    for path in walkDirRec(repo / "trees"):
-      check ".tmp." notin extractFilename(path)
+    check not dirExists(repo / "trees")
 
     var drop = initTable[string, IndexEntry]()
     for path in idx.keys:

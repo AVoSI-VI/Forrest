@@ -1,7 +1,7 @@
-import std/[algorithm, os, tables]
+import std/[algorithm, tables]
 
 import ../TYPEDEFS/[commitObj, indexObj]
-import binio, objectcodec, repopath, treemerge, treestore, treelevel
+import binio, lmdbstore, oidstore, repopath, treemerge, treestore, treelevel
 
 type
     AppliedTreeLeaf* = object
@@ -10,11 +10,9 @@ type
         prevOid*, prevMode*, newOid*, newMode*: string
 
     TreeWriteBatch* = object
-        repoDir*, treesDir*: string
+        repoDir*: string
         compressOn*: bool
-        ensuredShards*: set[uint8]
-        allShardsEnsured*, hasLegacyFlat*: bool
-        pid*: int
+        records*: RecordBatch
 
     TreeDeltaNode = ref object
         leaves: Table[string, IndexEntry]
@@ -36,38 +34,24 @@ type
         name: string
         nodeIdx: int32
 
-proc probe_legacy_flat(treesDir: string): bool {.gcsafe.} =
-    if not dirExists(treesDir):
-        return false
-    for kind, path in walkDir(treesDir, relative = true, checkDir = false):
-        if kind == pcDir or kind == pcLinkToDir:
-            continue
-        if is_oid_hex(extractFilename(path)):
-            return true
-    false
-
 proc init_tree_write_batch*(repoDir: string, compressOn: bool = true): TreeWriteBatch {.gcsafe.} =
     let dir = resolve_repo_dir(repoDir)
-    let treesDir = dir / "trees"
-    TreeWriteBatch(
-        repoDir: dir, treesDir: treesDir, compressOn: compressOn, ensuredShards: {},
-        allShardsEnsured: false, hasLegacyFlat: probe_legacy_flat(treesDir),
-        pid: getCurrentProcessId())
+    TreeWriteBatch(repoDir: dir, compressOn: compressOn, records: init_record_batch(dir))
 
-proc ensure_all_tree_shards*(batch: var TreeWriteBatch) {.gcsafe.} =
-    if batch.allShardsEnsured:
-        return
-    ensure_all_shard_dirs(batch.treesDir, batch.ensuredShards)
-    batch.allShardsEnsured = true
+proc queue_sealed(batch: var TreeWriteBatch, sealed: tuple[oid: string, oidRaw: array[32, uint8], encoded: string]) =
+    remember_encoded(batch.records, dbTrees, sealed.oidRaw, sealed.encoded)
 
 proc write_tree_node*(batch: var TreeWriteBatch, entries: openArray[TreeEntry]): string {.gcsafe.} =
-    ensure_all_tree_shards(batch)
     var ordered = newSeqOfCap[TreeEntry](entries.len)
     for e in entries:
         ordered.add(e)
     ordered.sort(proc(a, b: TreeEntry): int = cmp(a.name, b.name))
-    store_raw_tree(batch.treesDir, encode_sorted_tree(ordered), batch.compressOn,
-        batch.hasLegacyFlat, batch.pid, 0, next_tmp_seq()).oid
+    let sealed = seal_tree(encode_sorted_tree(ordered), batch.compressOn)
+    queue_sealed(batch, sealed)
+    let err = flush_record_batch(batch.records)
+    if err.len > 0:
+        raise newException(IOError, err)
+    sealed.oid
 
 proc sorted_names[T](t: Table[string, T]): seq[string] {.gcsafe.} =
     result = newSeqOfCap[string](t.len)
@@ -135,7 +119,7 @@ proc resolve_one(repoDir: string, arena: var string, bump: var int, nodes: seq[F
             states[di].hasBase = true
             states[di].baseOidRaw = found.oidRaw
 
-proc materialize_one(arena: string, batch: TreeWriteBatch, nodes: seq[FlatNode],
+proc materialize_one(arena: string, batch: var TreeWriteBatch, nodes: seq[FlatNode],
         leaves: seq[LeafWork], childPods: seq[ChildPod], children: seq[ChildRec],
         states: var seq[NodeState], changes: var seq[ChangePod], errMsgs: var seq[string],
         collectChanges: bool, i: int) =
@@ -163,8 +147,7 @@ proc materialize_one(arena: string, batch: TreeWriteBatch, nodes: seq[FlatNode],
     let chPtr = if collectChanges and changes.len > 0:
             cast[ptr UncheckedArray[ChangePod]](addr changes[0]) else: nil
     let res = materialize_node(
-        baseRaw, leafSlice, kids, chPtr, n.prefix.cstring, n.prefix.len,
-        batch.treesDir, batch.compressOn, batch.hasLegacyFlat, batch.pid, 0, next_tmp_seq())
+        baseRaw, leafSlice, kids, chPtr, n.prefix.cstring, n.prefix.len, batch.compressOn)
     if res.error.len > 0:
         states[i].errIdx = take_err(errMsgs, res.error)
         states[i].errBeforeChildren = false
@@ -172,6 +155,8 @@ proc materialize_one(arena: string, batch: TreeWriteBatch, nodes: seq[FlatNode],
         states[i].hasOid = res.hasOid
         states[i].isEmpty = res.isEmpty
         states[i].outOidRaw = res.oidRaw
+        if res.hasOid and res.encoded.len > 0:
+            remember_encoded(batch.records, dbTrees, res.oidRaw, res.encoded)
 
 proc first_err(nodes: seq[FlatNode], children: seq[ChildRec], states: seq[NodeState], i: int): int =
     if states[i].errIdx >= 0 and states[i].errBeforeChildren:
@@ -262,10 +247,12 @@ proc apply_index_to_tree*(repoDir: string, batch: var TreeWriteBatch,
     if index.len == 0:
         if baseTreeOid.len > 0:
             return (baseTreeOid, "", changes)
-        ensure_all_tree_shards(batch)
-        let written = store_raw_tree(batch.treesDir, empty_tree_raw(), batch.compressOn,
-            batch.hasLegacyFlat, batch.pid, 0, next_tmp_seq())
-        return (written.oid, "", changes)
+        let sealed = seal_tree(empty_tree_raw(), batch.compressOn)
+        queue_sealed(batch, sealed)
+        let err = flush_record_batch(batch.records)
+        if err.len > 0:
+            return ("", err, changes)
+        return (sealed.oid, "", changes)
     let dir = resolve_repo_dir(repoDir)
     let root = TreeDeltaNode(
         leaves: initTable[string, IndexEntry](),
@@ -346,18 +333,22 @@ proc apply_index_to_tree*(repoDir: string, batch: var TreeWriteBatch,
         else:
             for ni in targets:
                 resolve_one(dir, arena, bump, flat.nodes, flat.children, states, errMsgs, int(ni))
-    ensure_all_tree_shards(batch)
     var changePods = if collectChanges: newSeq[ChangePod](flat.leaves.len) else: @[]
     var ownRaw = newSeq[string](0)
+    var outArena = ""
     for d in countdown(maxDepth, 0):
         let targets = byDepth[d]
         let workers = tree_level_workers(targets.len, maxWorkers)
         when compileOption("threads"):
             if workers > 1:
                 materialize_level_parallel(arena, states, ownRaw, leaves, childPods, changePods,
-                    prefixes, errMsgs, batch.treesDir, batch.compressOn, batch.hasLegacyFlat,
-                    collectChanges, batch.pid, leafBegin, leafEnd, childBegin, childEnd,
-                    targets, workers)
+                    prefixes, errMsgs, batch.records, outArena, batch.compressOn,
+                    collectChanges, leafBegin, leafEnd, childBegin, childEnd, targets, workers)
+                for ni in targets:
+                    let i = int(ni)
+                    if states[i].overflow:
+                        materialize_one(arena, batch, flat.nodes, leaves, childPods, flat.children,
+                            states, changePods, errMsgs, collectChanges, i)
             else:
                 for ni in targets:
                     materialize_one(arena, batch, flat.nodes, leaves, childPods, flat.children,
@@ -373,9 +364,15 @@ proc apply_index_to_tree*(repoDir: string, batch: var TreeWriteBatch,
         changes = newSeqOfCap[AppliedTreeLeaf](flat.leaves.len)
         emit_changes(flat.nodes, flat.leaves, flat.children, changePods, 0, changes)
     if not states[0].hasOid:
-        let written = store_raw_tree(batch.treesDir, empty_tree_raw(), batch.compressOn,
-            batch.hasLegacyFlat, batch.pid, 0, next_tmp_seq())
-        return (written.oid, "", changes)
+        let sealed = seal_tree(empty_tree_raw(), batch.compressOn)
+        queue_sealed(batch, sealed)
+        let emptyErr = flush_record_batch(batch.records)
+        if emptyErr.len > 0:
+            return ("", emptyErr, changes)
+        return (sealed.oid, "", changes)
+    let flushed = flush_record_batch(batch.records)
+    if flushed.len > 0:
+        return ("", flushed, @[])
     (raw32_to_hex(states[0].outOidRaw), "", changes)
 
 proc build_tree_from_v1_commit*(repoDir: string, batch: var TreeWriteBatch,

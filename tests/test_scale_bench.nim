@@ -91,7 +91,7 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check c1Obj.changedCount == totalEntries
     check not fileExists(repo / "serialized" / "Forrest.json")
     check countFilesUnder(repo / "histories") == 0
-    let treesAfterC1 = countFilesUnder(repo / "trees")
+    let treesAfterC1 = count_tree_records(repo)
     check treesAfterC1 >= 276
     let treeLeaf = lookup_tree_entry(repo, c1Obj.treeOid, "./pkg_07/sub_4/file_2.txt")
     check treeLeaf.found and treeLeaf.mode == modeRegular
@@ -177,7 +177,7 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check c2Res.exitCode == 0
     let c2Oid = c2Res.output.strip()
     check get_commit_objects(c2Oid, repo).len < 1024
-    let newTrees = countFilesUnder(repo / "trees") - treesAfterC1
+    let newTrees = count_tree_records(repo) - treesAfterC1
     let newHists = countFilesUnder(repo / "histories")
     check newTrees == 3
     check newHists == 1

@@ -66,15 +66,9 @@ suite "Phase 19 headtree.bin cache and compact 32-byte raw statcache OIDs":
     check ht.entries[3].path == "./foo/sub/deep.txt"
     check ht.entries[4].path == "./foo/z.txt"
 
-    # Warm-hit proof: move .Forrest/trees aside and verify full-tree commands
-    # never touch .Forrest/trees/ when headtree.bin matches HEAD's rootTreeOid.
-    let treesDir = repo / "trees"
-    let hiddenTrees = repo / "trees_hidden"
-    moveDir(treesDir, hiddenTrees)
-    var restored = false
-    defer:
-      if not restored and dirExists(hiddenTrees):
-        moveDir(hiddenTrees, treesDir)
+    # Warm-hit proof: tree rows live in LMDB, and there is no trees directory.
+    # headtree.bin still serves full-tree commands when it matches HEAD.
+    check not dirExists(repo / "trees")
 
     let hitLoad = load_or_build_headtree(repo, c1.treeOid)
     check hitLoad.entries.len == 5
@@ -94,9 +88,7 @@ suite "Phase 19 headtree.bin cache and compact 32-byte raw statcache OIDs":
     let dfDot = go(dir, "diff", ".")
     check dfDot.exitCode == 0
     check "+dot sibling edited" in dfDot.output
-
-    moveDir(hiddenTrees, treesDir)
-    restored = true
+    check not dirExists(repo / "trees")
 
   test "self-healing rebuild on missing, truncated, corrupt, huge-count, unsorted, and stale headtree.bin":
     let dir = makeSandbox()
@@ -386,16 +378,13 @@ suite "Phase 19 headtree.bin cache and compact 32-byte raw statcache OIDs":
       res.output.strip()
     proc replay(oldOid, newOid, oldRaw, expectRaw: string, deltas: seq[HeadTreeDelta],
         oldWasEmpty: bool) =
-      let trees = repo / "trees"
-      let hidden = repo / "trees_span_hidden"
+      check not dirExists(repo / "trees")
       writeFile(headtree_path(repo), if oldWasEmpty: "not-a-headtree" else: oldRaw)
-      moveDir(trees, hidden)
       var failed = ""
       try:
         stream_update_headtree_from_deltas(repo, oldOid, newOid, deltas, oldWasEmpty)
       except CatchableError as e:
         failed = e.msg
-      moveDir(hidden, trees)
       check failed.len == 0
       check readFile(headtree_path(repo)) == expectRaw
 

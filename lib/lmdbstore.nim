@@ -21,6 +21,7 @@ type
         key*: string
         val*: string
         delete*: bool
+        noOverwrite*: bool
 
     ResizeLock* = object
         ok*: bool
@@ -41,11 +42,13 @@ type
         pageSize*: uint64
         stats*: LmdbStats
         failGrows*: int
+        failWrites*: int
         pauseMs*: int
         alive*: bool
 
 const
-    SchemaRevision* = 1'u32
+    SchemaRevision* = 2'u32
+    InjectedWriteFail* = -1.cint
     SchemaKey* = "schema"
     FormatMagic = "FRFM"
     DefaultMapSize* = 8'u64 * 1024 * 1024

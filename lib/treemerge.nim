@@ -1,6 +1,6 @@
 import std/[algorithm, typetraits]
 
-import binio, filehasher, objectcodec, treestore
+import binio, oidstore, treestore
 
 const
     FrtMinRecordLen = 38
@@ -136,7 +136,7 @@ proc load_tree_raw*(repoDir, treeOid: string): tuple[raw: string, entries: seq[S
     if treeOid.len == 0:
         return
     try:
-        result.raw = read_sharded_kind(repoDir, "trees", treeOid)
+        result.raw = get_tree_raw(repoDir, treeOid)
     except CatchableError as e:
         return ("", @[], "failed to load tree " & treeOid & ": " & e.msg)
     let parsed = parse_tree_spans(result.raw)
@@ -159,18 +159,6 @@ proc lookup_dir_oid*(raw: string, entries: seq[SpanEnt], name: string): tuple[fo
     let bi = find_span(raw, entries, name)
     if bi >= 0 and entries[bi].kind == TreeKindDir:
         result = (true, entries[bi].oidRaw)
-
-proc store_raw_tree*(treesDir, raw: string, compressOn, hasLegacyFlat: bool,
-        pid, workerId, seqNo: int): tuple[oid: string, oidRaw: array[32, uint8]] {.gcsafe.} =
-    ## Writes one tree object. Shard directories must already exist.
-    result.oid = hash_contents_for_OID(raw)
-    if not hex_to_raw32(result.oid, result.oidRaw):
-        raise newException(ValueError, "invalid tree oid")
-    if has_sharded_in(treesDir, result.oid, hasLegacyFlat):
-        return
-    let sharded = kind_sharded_path(treesDir, result.oid)
-    let dest = if sharded.len > 0: sharded else: kind_legacy_path(treesDir, result.oid)
-    write_object_atomic(dest, encode_object(raw, compressOn), pid, workerId, seqNo)
 
 proc outcome_idx(outcomes: seq[DirOutcome], name: string): int {.inline, gcsafe.} =
     for i, o in outcomes:
@@ -255,12 +243,11 @@ proc joined_path(prefix: cstring, prefixLen: int, name: string): string {.inline
 
 proc materialize_node*(baseRaw: string, leaves: openArray[LeafWork], children: openArray[ChildIn],
         changes: ptr UncheckedArray[ChangePod], prefix: cstring, prefixLen: int,
-        treesDir: string, compressOn, hasLegacyFlat: bool,
-        pid, workerId, seqNo: int): tuple[oidRaw: array[32, uint8], hasOid, isEmpty: bool, error: string] {.gcsafe.} =
+        compressOn: bool): tuple[oidRaw: array[32, uint8], encoded: string, hasOid, isEmpty: bool, error: string] {.gcsafe.} =
     ## Merges one directory. Caller orders leaves and children by name.
     let parsed = parse_tree_spans(baseRaw)
     if parsed.error.len > 0:
-        return (default(array[32, uint8]), false, false, parsed.error)
+        return (default(array[32, uint8]), "", false, false, parsed.error)
     var outcomes: seq[DirOutcome] = @[]
     let zeroRaw = default(array[32, uint8])
     for leaf in leaves:
@@ -287,9 +274,9 @@ proc materialize_node*(baseRaw: string, leaves: openArray[LeafWork], children: o
                 put_outcome(outcomes, name, ocRemove, '\0', zeroRaw)
             continue
         if leaf_is_add(leaves, name):
-            return (zeroRaw, false, false, "path conflicts with directory: " & joined_path(prefix, prefixLen, name))
+            return (zeroRaw, "", false, false, "path conflicts with directory: " & joined_path(prefix, prefixLen, name))
         if cur.present and cur.kind != TreeKindDir:
-            return (zeroRaw, false, false, "path conflicts with file ancestor: " & joined_path(prefix, prefixLen, name))
+            return (zeroRaw, "", false, false, "path conflicts with file ancestor: " & joined_path(prefix, prefixLen, name))
         put_outcome(outcomes, name, ocUpsert, TreeKindDir, child.oidRaw)
     for leaf in leaves:
         if leaf.isDelete:
@@ -298,7 +285,7 @@ proc materialize_node*(baseRaw: string, leaves: openArray[LeafWork], children: o
         let path = joined_path(prefix, prefixLen, name)
         let cur = current_entry(baseRaw, parsed.entries, outcomes, name)
         if cur.present and cur.kind == TreeKindDir:
-            return (zeroRaw, false, false, "path conflicts with directory: " & path)
+            return (zeroRaw, "", false, false, "path conflicts with directory: " & path)
         var ch: ChangePod
         ch.used = true
         ch.isDelete = false
@@ -313,8 +300,8 @@ proc materialize_node*(baseRaw: string, leaves: openArray[LeafWork], children: o
     try:
         let raw = merge_spans(baseRaw, parsed.entries, outcomes)
         if raw.len == 0:
-            return (zeroRaw, false, true, "")
-        let written = store_raw_tree(treesDir, raw, compressOn, hasLegacyFlat, pid, workerId, seqNo)
-        (written.oidRaw, true, false, "")
+            return (zeroRaw, "", false, true, "")
+        let sealed = seal_tree(raw, compressOn)
+        (sealed.oidRaw, sealed.encoded, true, false, "")
     except CatchableError as e:
-        (zeroRaw, false, false, e.msg)
+        (zeroRaw, "", false, false, e.msg)

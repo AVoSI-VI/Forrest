@@ -29,7 +29,10 @@ suite "staging and commit":
     check init.exitCode == 0
     check "Initalized empty Forrest repository" in init.output
     check dirExists(dir / ".Forrest" / "objects")
-    check dirExists(dir / ".Forrest" / "commits")
+    check not dirExists(dir / ".Forrest" / "commits")
+    check not dirExists(dir / ".Forrest" / "trees")
+    check fileExists(dir / ".Forrest" / "FORMAT")
+    check fileExists(dir / ".Forrest" / "storage" / "data.mdb")
     check fileExists(dir / ".Forrest" / "HEAD")
 
     writeFile(dir / "a.txt", "hello\n")
@@ -102,7 +105,8 @@ suite "local clone":
     writeFile(src / "a.txt", "hello\n")
     check go(src, "add", "a.txt").exitCode == 0
     check isOid(go(src, "commit", "-m", "first").output)
-    check dirExists(src / ".Forrest" / "trees")
+    check not dirExists(src / ".Forrest" / "trees")
+    check fileExists(src / ".Forrest" / "storage" / "data.mdb")
     check "./a.txt" in go(src, "show_oid_history", "--fileandpath=a.txt").output or
       go(src, "show_oid_history", "--fileandpath=a.txt").output.startsWith("@[\"")
 
@@ -113,6 +117,7 @@ suite "local clone":
     check go(dst, "set_remote", "-r", "origin", "--remoteorigin=" & origin).exitCode == 0
     check go(dst, "clone_repo", "-r", "origin").exitCode == 0
     check dirExists(dst / ".Forrest" / "objects")
-    check dirExists(dst / ".Forrest" / "trees")
-    check dirExists(dst / ".Forrest" / "commits")
+    check not dirExists(dst / ".Forrest" / "trees")
+    check not dirExists(dst / ".Forrest" / "commits")
+    check fileExists(dst / ".Forrest" / "storage" / "data.mdb")
     check readFile(dst / "a.txt") == "hello\n"

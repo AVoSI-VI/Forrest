@@ -169,7 +169,11 @@ proc fetch_missing_objects*(baseUrl, token, repoDir: string,
   let client = newHttpClient(timeout = SyncTimeoutMs)
   defer: client.close()
   var wb = init_sync_write_batch(repoDir)
-  fetch_missing_objects_batched(client, wb, baseUrl, token, wantCommits, wantBlobs, wantTrees)
+  result = fetch_missing_objects_batched(client, wb, baseUrl, token, wantCommits, wantBlobs, wantTrees)
+  if result.error.len == 0:
+    let flushed = flush_sync_batch(wb)
+    if flushed.len > 0:
+      result.error = flushed
 
 proc fetch_missing_trees_and_blobs*(baseUrl, token, repoDir: string,
     rootTrees: seq[string], initialBlobs: HashSet[string]): tuple[trees, blobs: int, error: string] =
@@ -178,7 +182,7 @@ proc fetch_missing_trees_and_blobs*(baseUrl, token, repoDir: string,
   var wb = init_sync_write_batch(repoDir)
   var treeFrontier = initHashSet[string]()
   for tOid in rootTrees:
-    if tOid.len > 0 and not has_sharded_in(wb.treesDir, tOid):
+    if tOid.len > 0 and not batch_has_tree(wb, tOid):
       treeFrontier.incl(tOid)
   var visitedTrees = initHashSet[string]()
   var neededBlobs = initialBlobs
@@ -200,7 +204,7 @@ proc fetch_missing_trees_and_blobs*(baseUrl, token, repoDir: string,
     for item in fetched.trees:
       for e in item.entries:
         if e.kind == TreeKindDir:
-          if e.oid notin visitedTrees and not has_sharded_in(wb.treesDir, e.oid):
+          if e.oid notin visitedTrees and not batch_has_tree(wb, e.oid):
             treeFrontier.incl(e.oid)
         else:
           if e.oid notin neededBlobs and not has_sharded_in(wb.objectsDir, e.oid):
@@ -217,6 +221,10 @@ proc fetch_missing_trees_and_blobs*(baseUrl, token, repoDir: string,
       if fetchedBlobs.error.len > 0:
         return (result.trees, result.blobs, fetchedBlobs.error)
       result.blobs = fetchedBlobs.blobs
+  if result.error.len == 0:
+    let flushedTrees = flush_sync_batch(wb)
+    if flushedTrees.len > 0:
+      result.error = flushedTrees
 
 proc collect_known_ancestors(repoDir: string, seeds: openArray[string]): HashSet[string] =
   result = initHashSet[string]()

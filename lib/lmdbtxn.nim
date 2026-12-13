@@ -2,14 +2,14 @@ import std/[locks, monotimes, os, times]
 
 import binio, lmdbabi, lmdbstore
 
-proc acquire_reader(env: LmdbEnv) {.gcsafe.} =
+proc acquire_reader*(env: LmdbEnv) {.gcsafe.} =
     {.cast(gcsafe).}:
         withLock env.gate:
             while env.resizing:
                 wait(env.cond, env.gate)
             inc env.active
 
-proc release_reader(env: LmdbEnv) {.gcsafe.} =
+proc release_reader*(env: LmdbEnv) {.gcsafe.} =
     {.cast(gcsafe).}:
         withLock env.gate:
             dec env.active
@@ -56,30 +56,33 @@ proc end_quiesce(env: LmdbEnv) {.gcsafe.} =
             env.resizing = false
             broadcast(env.cond)
 
-proc set_val(s: string): MdbVal {.inline.} =
+proc set_val*(s: string): MdbVal {.inline.} =
     result.mv_size = csize_t(s.len)
     if s.len > 0:
         result.mv_data = unsafeAddr s[0]
 
-proc take_val(v: MdbVal): string =
+proc take_val*(v: MdbVal): string =
     let n = int(v.mv_size)
     if n <= 0:
         return ""
     result = newString(n)
     copyMem(addr result[0], v.mv_data, n)
 
-proc put_filled(txn: pointer, dbi: cuint, key, val: string): cint =
+proc put_filled(txn: pointer, dbi: cuint, key, val: string, noOverwrite: bool): cint =
     var k = set_val(key)
+    let extra = if noOverwrite: MDB_NOOVERWRITE else: 0.cuint
     if val.len == 0:
         var d = set_val(val)
-        return mdb_put(txn, dbi, addr k, addr d, 0)
-    var d: MdbVal
-    d.mv_size = csize_t(val.len)
-    result = mdb_put(txn, dbi, addr k, addr d, MDB_RESERVE)
-    if result != MDB_SUCCESS:
-        return result
-    copyMem(d.mv_data, unsafeAddr val[0], val.len)
-    return MDB_SUCCESS
+        result = mdb_put(txn, dbi, addr k, addr d, extra)
+    else:
+        var d: MdbVal
+        d.mv_size = csize_t(val.len)
+        result = mdb_put(txn, dbi, addr k, addr d, extra or MDB_RESERVE)
+        if result == MDB_SUCCESS:
+            copyMem(d.mv_data, unsafeAddr val[0], val.len)
+    if noOverwrite and result == MDB_KEYEXIST:
+        return MDB_SUCCESS
+    return result
 
 proc apply_op(txn: pointer, env: LmdbEnv, op: LmdbOp): cint =
     if not env.dbReady[op.db]:
@@ -89,7 +92,7 @@ proc apply_op(txn: pointer, env: LmdbEnv, op: LmdbOp): cint =
         let rc = mdb_del(txn, env.dbis[op.db], addr k, nil)
         return if rc == MDB_NOTFOUND: MDB_SUCCESS else: rc
     else:
-        put_filled(txn, env.dbis[op.db], op.key, op.val)
+        return put_filled(txn, env.dbis[op.db], op.key, op.val, op.noOverwrite)
 
 proc clear_dbis(env: LmdbEnv) =
     for kind in DbKind:
@@ -126,7 +129,7 @@ proc read_schema(env: LmdbEnv, txn: pointer): tuple[found: bool, rev: uint32, er
     except CatchableError:
         (false, 0, MsgIncomplete)
 
-proc map_full_or_resized(rc: cint): bool {.inline.} =
+proc map_full_or_resized*(rc: cint): bool {.inline.} =
     rc == MDB_MAP_FULL or rc == MDB_MAP_RESIZED
 
 proc next_map_size(current, pending, page: uint64): tuple[size: uint64, err: string] =
@@ -150,7 +153,7 @@ proc next_map_size(current, pending, page: uint64): tuple[size: uint64, err: str
         return (0'u64, "map size cannot grow")
     (target, "")
 
-proc recover_map(env: LmdbEnv, reason: cint, pending: uint64): string =
+proc recover_map*(env: LmdbEnv, reason: cint, pending: uint64): string =
     begin_quiesce(env)
     let held = acquire_resize_lock(env.canon)
     if not held.ok:
@@ -220,6 +223,12 @@ proc attempt_write(env: LmdbEnv, ops: openArray[LmdbOp], commit: bool): cint =
         if openedHere:
             clear_dbis(env)
         return MDB_SUCCESS
+    if env.failWrites > 0:
+        dec env.failWrites
+        mdb_txn_abort(txn)
+        if openedHere:
+            clear_dbis(env)
+        return InjectedWriteFail
     result = mdb_txn_commit(txn)
     if result != MDB_SUCCESS:
         clear_dbis(env)
@@ -236,6 +245,9 @@ proc lmdb_write*(repoDir: string, ops: openArray[LmdbOp], commit = true): string
     var committed = false
     while true:
         let rc = attempt_write(env, ops, commit)
+        if rc == InjectedWriteFail:
+            release_writer(env)
+            return "injected write failure"
         if rc == MDB_SUCCESS:
             committed = commit
             break
@@ -391,43 +403,6 @@ proc lmdb_get*(repoDir: string, db: DbKind, key: string): tuple[found: bool, val
         release_reader(env)
         return
     (false, "", "map growth made no progress")
-proc lmdb_pairs*(repoDir: string, db: DbKind): tuple[rows: seq[tuple[key, val: string]], err: string] {.gcsafe.} =
-    let env = lookup_env(repoDir)
-    if env == nil:
-        return (@[], "repository storage is not open")
-    acquire_reader(env)
-    var txn: pointer
-    let rc = mdb_txn_begin(env.handle, nil, MDB_RDONLY, addr txn)
-    if rc != MDB_SUCCESS:
-        release_reader(env)
-        if map_full_or_resized(rc):
-            let recovered = recover_map(env, rc, DefaultPage)
-            if recovered.len > 0:
-                return (@[], recovered)
-            return lmdb_pairs(repoDir, db)
-        return (@[], lmdb_error(rc))
-    if not env.dbReady[db]:
-        mdb_txn_abort(txn)
-        release_reader(env)
-        return (@[], MsgIncomplete)
-    var cursor: pointer
-    let oc = mdb_cursor_open(txn, env.dbis[db], addr cursor)
-    if oc != MDB_SUCCESS:
-        mdb_txn_abort(txn)
-        release_reader(env)
-        return (@[], lmdb_error(oc))
-    var k, d: MdbVal
-    var rows: seq[tuple[key, val: string]] = @[]
-    var step = mdb_cursor_get(cursor, addr k, addr d, MDB_FIRST)
-    while step == MDB_SUCCESS:
-        rows.add((take_val(k), take_val(d)))
-        step = mdb_cursor_get(cursor, addr k, addr d, MDB_NEXT)
-    mdb_cursor_close(cursor)
-    mdb_txn_abort(txn)
-    release_reader(env)
-    if step != MDB_NOTFOUND and step != MDB_SUCCESS:
-        return (@[], lmdb_error(step))
-    return (rows: rows, err: "")
 proc lmdb_stats*(repoDir: string): LmdbStats {.gcsafe.} =
     let env = lookup_env(repoDir)
     if env != nil:
@@ -436,6 +411,12 @@ proc lmdb_fail_next_resize*(repoDir: string, n: int) {.gcsafe.} =
     let env = lookup_env(repoDir)
     if env != nil:
         env.failGrows = n
+
+proc lmdb_fail_next_write*(repoDir: string, n: int) {.gcsafe.} =
+    ## The next `n` committing writes abort after applying ops and report an error.
+    let env = lookup_env(repoDir)
+    if env != nil:
+        env.failWrites = n
 proc lmdb_pause_writer*(repoDir: string, ms: int) {.gcsafe.} =
     let env = lookup_env(repoDir)
     if env != nil:

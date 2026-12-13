@@ -3,7 +3,7 @@ import std/[algorithm, strutils, tables]
 import jsony
 
 import ../TYPEDEFS/[commitObj, indexObj]
-import filehasher, indexcodec, objectcodec, repopath, serializeinteractions
+import filehasher, indexcodec, oidstore, repopath, serializeinteractions
 
 const
     FrtMagic* = "FRT1"
@@ -116,18 +116,30 @@ proc empty_tree_raw*(): string {.gcsafe.} =
 proc empty_tree_oid*(): string {.gcsafe.} =
     hash_contents_for_OID(empty_tree_raw())
 
-proc has_tree_obj*(repoDir, treeOid: string): bool {.gcsafe.} =
-    has_sharded_kind(resolve_repo_dir(repoDir), "trees", treeOid)
+proc has_tree_obj*(repoDir, treeOid: string): bool {.inline, gcsafe.} =
+    has_tree(repoDir, treeOid)
 
 proc load_tree_node*(repoDir, treeOid: string): seq[TreeEntry] {.gcsafe.} =
     if treeOid.len == 0:
         return @[]
-    decode_tree_node(read_sharded_kind(resolve_repo_dir(repoDir), "trees", treeOid))
+    decode_tree_node(get_tree_raw(repoDir, treeOid))
 
 proc find_entry_idx(entries: seq[TreeEntry], name: string): int {.inline, gcsafe.} =
     find_sorted_index(entries, name, it.name)
 
+type LookupBag = ref object
+    found: bool
+    oid, mode: string
+
 proc lookup_tree_entry*(repoDir, treeOid, key: string): tuple[found: bool, oid, mode: string] {.gcsafe.} =
+    if not record_read_active():
+        let bag = LookupBag()
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            let got = lookup_tree_entry(repoDir, treeOid, key)
+            bag.found = got.found
+            bag.oid = got.oid
+            bag.mode = got.mode)
+        return (bag.found, bag.oid, bag.mode)
     if treeOid.len == 0:
         return (false, "", "")
     let segs = split_repo_key(key)
@@ -161,7 +173,18 @@ proc lookup_commit_entry*(repoDir: string, c: COMMIT, key: string): tuple[found:
         return (true, c.commitContent[key][^1], commit_mode_of(c, key))
     (false, "", "")
 
+type DirBag = ref object
+    found: bool
+    entries: seq[TreeEntry]
+
 proc list_tree_dir*(repoDir, treeOid, dirKey: string): tuple[found: bool, entries: seq[TreeEntry]] {.gcsafe.} =
+    if not record_read_active():
+        let bag = DirBag()
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            let got = list_tree_dir(repoDir, treeOid, dirKey)
+            bag.found = got.found
+            bag.entries = got.entries)
+        return (bag.found, bag.entries)
     if treeOid.len == 0:
         return (false, @[])
     let dir = resolve_repo_dir(repoDir)
@@ -244,7 +267,15 @@ proc walk_tree_rec(repoDir, treeOid, prefix: string, filters: seq[string],
             if unscoped or filter_matches(filters, childKey):
                 outLeaves.add(TreeLeaf(path: childKey, oid: e.oid, mode: entry_mode(e.kind)))
 
+type LeafBag = ref object
+    leaves: seq[TreeLeaf]
+
 proc walk_tree_entries*(repoDir, treeOid: string, filters: seq[string] = @[]): seq[TreeLeaf] {.gcsafe.} =
+    if not record_read_active():
+        let bag = LeafBag()
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            bag.leaves = walk_tree_entries(repoDir, treeOid, filters))
+        return bag.leaves
     result = @[]
     if treeOid.len == 0:
         return
@@ -253,7 +284,7 @@ proc walk_tree_entries*(repoDir, treeOid: string, filters: seq[string] = @[]): s
 proc walk_tree_raw_rec(repoDir, treeOid, prefix: string, outEntries: var seq[HeadTreeEntry]) {.gcsafe.} =
     if treeOid.len == 0:
         return
-    let raw = read_sharded_kind(repoDir, "trees", treeOid)
+    let raw = get_tree_raw(repoDir, treeOid)
     var count = 0
     for rec in iter_tree_raw(raw, count):
         let childKey = join_repo_key(prefix, rec.name)
@@ -263,7 +294,15 @@ proc walk_tree_raw_rec(repoDir, treeOid, prefix: string, outEntries: var seq[Hea
             outEntries.add(HeadTreeEntry(
                 path: childKey, oidRaw: rec.oidRaw, modeByte: entry_mode_byte(rec.kind)))
 
+type RawLeafBag = ref object
+    entries: seq[HeadTreeEntry]
+
 proc walk_tree_entries_raw*(repoDir, treeOid: string): seq[HeadTreeEntry] {.gcsafe.} =
+    if not record_read_active():
+        let bag = RawLeafBag()
+        discard with_record_read(repoDir, proc() {.gcsafe.} =
+            bag.entries = walk_tree_entries_raw(repoDir, treeOid))
+        return bag.entries
     result = @[]
     if treeOid.len == 0:
         return
@@ -291,19 +330,25 @@ proc commit_tips_and_modes*(repoDir: string, c: COMMIT,
         if is_symlink_mode(leaf.mode):
             result.modes[leaf.path] = modeSymlink
 
+proc parse_commit_text*(raw: string): tuple[ok: bool, commit: COMMIT] {.gcsafe.} =
+    let text = raw.strip()
+    if text.len == 0:
+        return (false, COMMIT())
+    try:
+        if text[0] == '[':
+            let old = text.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
+            return (true, COMMIT(
+                commitMessage: old.commitMessage, commitContent: old.commitContent,
+                changes: old.changes, modes: initTable[string, string](), parents: @[]))
+        (true, text.fromJson(COMMIT))
+    except CatchableError:
+        (false, COMMIT())
+
 proc load_commit_raw*(repoDir, oid: string): tuple[ok: bool, commit: COMMIT] {.gcsafe.} =
     if oid.len == 0:
         return (false, COMMIT())
     try:
-        let raw = read_sharded_kind(resolve_repo_dir(repoDir), "commits", oid).strip()
-        if raw.len == 0:
-            return (false, COMMIT())
-        if raw[0] == '[':
-            let old = raw.fromJson(tuple[commitMessage: string, commitContent: Table[string, seq[string]], changes: Table[string, seq[string]]])
-            return (true, COMMIT(
-                commitMessage: old.commitMessage, commitContent: old.commitContent,
-                changes: old.changes, modes: initTable[string, string](), parents: @[]))
-        (true, raw.fromJson(COMMIT))
+        parse_commit_text(get_commit_raw(repoDir, oid))
     except CatchableError:
         (false, COMMIT())
 

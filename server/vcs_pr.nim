@@ -247,9 +247,11 @@ proc execute_pr_merge*(repoDir: string, prNumber: int64,
     modes: initTable[string, string](),
     parents: @[targetOid, sourceOid]
   )
-  let mergeOid = data.write_commit_objects(commitRec.toJson(), repoDir)
-  if not data.has_commit(mergeOid, repoDir):
-    raise errUnavailable("failed to write merge commit")
+  let mergeOid =
+    try:
+      data.write_commit_objects(commitRec.toJson(), repoDir)
+    except CatchableError as e:
+      raise errUnavailable(e.msg)
 
   replay_commit_histories(repoDir, @[mergeOid])
   branches[targetBranch] = mergeOid

@@ -1,7 +1,7 @@
-import std/[algorithm, os, strutils, tables]
+import std/[os, strutils, tables]
 
 import data, base, hooks, stage, reflog
-import ../lib/[headcache, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[headcache, oidstore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 proc read_tree_commit(repo: string, commit: COMMIT) =
@@ -42,26 +42,10 @@ proc is_hex_prefix(value: string): bool =
     true
 
 proc find_commits_by_prefix(prefix, repoDir: string): seq[string] =
-    result = @[]
-    let commitsDir = resolve_repo_dir(repoDir) / "commits"
-    if not dirExists(commitsDir):
-        return
-    let bucket = prefix[0 .. 1]
-    let shardDir = commitsDir / bucket
-    if dirExists(shardDir):
-        for kind, path in walkDir(shardDir):
-            if kind != pcFile:
-                continue
-            let oid = bucket & extractFilename(path)
-            if is_oid_hex(oid) and oid.startsWith(prefix) and oid notin result:
-                result.add(oid)
-    for kind, path in walkDir(commitsDir):
-        if kind != pcFile:
-            continue
-        let oid = extractFilename(path)
-        if is_oid_hex(oid) and oid.startsWith(prefix) and oid notin result:
-            result.add(oid)
-    result.sort()
+    let found = commits_by_prefix(repoDir, prefix)
+    if found.err.len > 0:
+        return @[]
+    found.oids
 
 proc unresolved_conflicts(repo: string): bool =
     let index = return_index_as_table(repo)

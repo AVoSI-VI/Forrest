@@ -2,7 +2,7 @@ import std/[atomics, monotimes, os, osproc, strutils, times, unittest]
 
 import helpers
 import ../cli/data
-import ../lib/[binio, lmdbstore, lmdbtxn]
+import ../lib/[binio, lmdbscan, lmdbstore, lmdbtxn]
 
 proc child_main() =
     let dir = paramStr(2)
@@ -80,6 +80,9 @@ suite "lmdb store":
         let aborted = lmdb_write(repo, [LmdbOp(db: dbObjects, key: "gone", val: "no")], commit = false)
         check aborted.len == 0
         check not lmdb_get(repo, dbObjects, "gone").found
+        lmdb_fail_next_write(repo, 1)
+        check lmdb_write(repo, [LmdbOp(db: dbObjects, key: "nope", val: "x")]) == "injected write failure"
+        check not lmdb_get(repo, dbObjects, "nope").found
         check lmdb_write(repo, [LmdbOp(db: dbObjects, key: "kept", val: "yes")]).len == 0
         initialize_repo(repo)
         let got = lmdb_get(repo, dbObjects, "kept")
@@ -112,6 +115,18 @@ suite "lmdb store":
         check getLastModificationTime(unknown / "HEAD") == unknownMt
         check "unsupported repository format" in repo_support_error(unknown)
 
+        let rev1 = repoPath()
+        defer: removeDir(rev1.parentDir)
+        initialize_repo(rev1)
+        let rev1Data = readFile(rev1 / "storage" / "data.mdb")
+        var oldFmt = "FRFM"
+        put_u32(oldFmt, 1'u32)
+        writeFile(rev1 / "FORMAT", oldFmt)
+        let rev1Mt = getLastModificationTime(rev1 / "storage" / "data.mdb")
+        check "unsupported repository format" in repo_support_error(rev1)
+        check readFile(rev1 / "storage" / "data.mdb") == rev1Data
+        check getLastModificationTime(rev1 / "storage" / "data.mdb") == rev1Mt
+
         let partial = repoPath()
         defer: removeDir(partial.parentDir)
         createDir(partial)
@@ -127,7 +142,7 @@ suite "lmdb store":
         defer: removeDir(mismatch.parentDir)
         initialize_repo(mismatch)
         var badRev = ""
-        put_u32(badRev, 2'u32)
+        put_u32(badRev, 99'u32)
         check lmdb_write(mismatch, [LmdbOp(db: dbMeta, key: "schema", val: badRev)]).len == 0
         close_lmdb(mismatch)
         let marker = mismatch / "HEAD"

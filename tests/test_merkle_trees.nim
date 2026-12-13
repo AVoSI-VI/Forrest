@@ -4,7 +4,9 @@ import jsony
 
 import scale_helpers
 import ../cli/data
-import ../lib/[filehasher, repopath, serializeinteractions, treestore]
+import ../cli/commit_write
+import ../lib/[filehasher, lmdbstore, lmdbtxn, objectcodec, repopath, serializeinteractions, treestore]
+import ../lib/oidstore except get_tree_raw, get_commit_raw, get_wire_tree, get_wire_commit, has_tree, has_commit
 import ../TYPEDEFS/[commitObj, indexObj]
 
 ensureBinariesBuilt(needWeb = true)
@@ -32,7 +34,8 @@ suite "Phase 16 Merkle trees & sharded histories":
     check c1Obj.modes.len == 0
     check not fileExists(repo / "serialized" / "Forrest.json")
     check countFilesUnder(repo / "histories") == 0 # lazy: 1-rev files resolved from HEAD tree
-    let treesBefore = countFilesUnder(repo / "trees")
+    check not dirExists(repo / "trees")
+    let treesBefore = count_tree_records(repo)
     check treesBefore == 21 # root + 10 pkg_d + 10 pkg_d/sub
 
     # Edit 1 nested file at depth 3 (./pkg_3/sub/file_5.txt)
@@ -43,7 +46,7 @@ suite "Phase 16 Merkle trees & sharded histories":
     let c2Oid = c2Res.output.strip()
     let c2Raw = get_commit_objects(c2Oid, repo)
     check c2Raw.len < 1024 # compact <1 KB commit header
-    let treesAfter = countFilesUnder(repo / "trees")
+    let treesAfter = count_tree_records(repo)
     check (treesAfter - treesBefore) == 3 # root, pkg_3, pkg_3/sub only
     check countFilesUnder(repo / "histories") == 1 # only edited file materialized
 
@@ -320,9 +323,7 @@ suite "Phase 16 Merkle trees & sharded histories":
     let keepOid = hash_contents_for_OID("keep\n")
     let childOid = hash_contents_for_OID("child\n")
     var batch = init_tree_write_batch(repo)
-    check not batch.hasLegacyFlat
-    createDir(repo / "trees" / "ab")
-    check not init_tree_write_batch(repo).hasLegacyFlat
+    check not dirExists(repo / "trees")
 
     var baseIdx = initTable[string, IndexEntry]()
     baseIdx["./item"] = IndexEntry(action: actionAdd, oid: fileOid, mode: modeRegular)
@@ -393,9 +394,13 @@ suite "Phase 16 Merkle trees & sharded histories":
     check emptied.changes[0].prevFound
     check emptied.changes[0].prevOid == childOid
 
-    let planted = "ab".repeat(32)
-    writeFile(repo / "trees" / planted, "not-a-tree")
-    check init_tree_write_batch(repo).hasLegacyFlat
+    check not dirExists(repo / "trees")
+    let beforeDup = count_tree_records(repo)
+    var again = init_tree_write_batch(repo)
+    let replay = apply_index_to_tree(repo, again, "", baseIdx, collectChanges = false)
+    check replay.error.len == 0
+    check replay.oid == base.oid
+    check count_tree_records(repo) == beforeDup
 
   test "one worker and eight workers build the same wide tree":
     let dir = makeSandbox()
@@ -415,3 +420,71 @@ suite "Phase 16 Merkle trees & sharded histories":
     check one.oid == many.oid
     check one.changes == many.changes
     check one.changes.len == 20
+    # Twenty identical directories share one tree row, plus the root.
+    check count_tree_records(repo) == 2
+
+  test "compression, fixed wire bytes, failed commit, and sync resize":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repo = dir / ".Forrest"
+    let blob = hash_contents_for_OID("fixture-body\n")
+    write_object_raw(blob, "fixture-body\n", repo)
+    let logical = encode_sorted_tree([
+      TreeEntry(kind: TreeKindFile, name: "fixture.txt", oid: blob)])
+    const FixtureTreeOid = "cc73b47b8e668ce113494412b7b980430846d158367db3a05468952528fb5aed"
+    let sealedOn = seal_tree(logical, true)
+    let sealedOff = seal_tree(logical, false)
+    check sealedOn.oid == sealedOff.oid
+    check sealedOn.oid == hash_contents_for_OID(logical)
+    check sealedOn.encoded == encode_object(logical, true)
+    check sealedOn.encoded[0 .. 3] == "FRZ1"
+    check sealedOn.oid == FixtureTreeOid
+    check sealedOff.encoded == logical
+    var onBatch = init_tree_write_batch(repo, true)
+    check write_tree_node(onBatch, [
+      TreeEntry(kind: TreeKindFile, name: "fixture.txt", oid: blob)]) == sealedOn.oid
+    check get_tree_raw(sealedOn.oid, repo) == logical
+    check get_wire_tree(sealedOn.oid, repo) == sealedOn.encoded
+    let offDir = makeSandbox()
+    defer: remove_dir_safe(offDir)
+    check go(offDir, "init").exitCode == 0
+    let offRepo = offDir / ".Forrest"
+    var offBatch = init_tree_write_batch(offRepo, false)
+    check write_tree_node(offBatch, [
+      TreeEntry(kind: TreeKindFile, name: "fixture.txt", oid: blob)]) == sealedOn.oid
+    check get_wire_tree(sealedOn.oid, offRepo) == sealedOn.encoded
+    let offKey = raw_oid_key(sealedOn.oid)
+    check offKey.ok
+    check lmdb_get(offRepo, dbTrees, offKey.key).val == logical
+
+    writeFile(dir / "fixture.txt", "fixture-body\n")
+    check go(dir, "add", "fixture.txt").exitCode == 0
+    let first = go(dir, "commit", "-m", "fixture")
+    check first.exitCode == 0
+    let head = current_commit_oid(repo)
+    check head == first.output.strip()
+    writeFile(dir / "fixture.txt", "fixture-body-edited\n")
+    check go(dir, "add", "fixture.txt").exitCode == 0
+    check repo_support_error(repo).len == 0
+    lmdb_fail_next_write(repo, 1)
+    let failed = commit_staged("should not publish", @[head], repoDir = repo)
+    check "injected write failure" in failed
+    check current_commit_oid(repo) == head
+
+    let tinyParent = makeSandbox()
+    defer: remove_dir_safe(tinyParent)
+    let tiny = tinyParent / ".Forrest"
+    createDir(tiny)
+    check prepare_v2_repo(tiny, 32 * 1024).len == 0
+    var raw = newString(48 * 1024)
+    for i in 0 ..< raw.len:
+      raw[i] = chr((i * 13) and 0xff)
+    let bigOid = hash_contents_for_OID(raw)
+    var wb = init_sync_write_batch(tiny)
+    wb.compressOn = false
+    write_sync_tree(wb, bigOid, raw, raw)
+    check flush_sync_batch(wb).len == 0
+    check get_tree_raw(bigOid, tiny) == raw
+    check lmdb_stats(tiny).resizeRetries >= 1
+    check not dirExists(tiny / "trees")

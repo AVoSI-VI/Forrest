@@ -1,7 +1,7 @@
 import std/[os, strutils, tables, unittest]
 
 import helpers
-import ../cli/commitbase
+import ../cli/[commitbase, data]
 import ../lib/[filehasher, serializeinteractions]
 
 let globalDir = makeSandbox()
@@ -73,9 +73,8 @@ suite "tags and ref resolution":
     # Synthetic ambiguous prefix check
     let ambig1 = "abcdef12" & repeat('0', 56)
     let ambig2 = "abcdef12" & repeat('1', 56)
-    createDir(repo / "commits" / "ab")
-    writeFile(repo / "commits" / "ab" / ambig1[2 .. ^1], "{}\n")
-    writeFile(repo / "commits" / "ab" / ambig2[2 .. ^1], "{}\n")
+    write_commit_raw(ambig1, "{}\n", repo)
+    write_commit_raw(ambig2, "{}\n", repo)
     let ambig = resolve_ref_or_oid("abcdef12", repo)
     check ambig.oid.len == 0
     check "ambiguous" in ambig.error

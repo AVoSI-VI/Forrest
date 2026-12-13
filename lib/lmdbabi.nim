@@ -40,14 +40,17 @@ type
 const
     # Values from vendored lmdb.h 0.9.36. Macros do not import cleanly.
     MDB_SUCCESS* = 0.cint
+    MDB_KEYEXIST* = -30799.cint
     MDB_NOTFOUND* = -30798.cint
     MDB_MAP_FULL* = -30792.cint
     MDB_MAP_RESIZED* = -30785.cint
     MDB_RDONLY* = 0x20000.cuint
     MDB_CREATE* = 0x40000.cuint
     MDB_RESERVE* = 0x10000.cuint
+    MDB_NOOVERWRITE* = 0x10.cuint
     MDB_FIRST* = 0.cint
     MDB_NEXT* = 8.cint
+    MDB_SET_RANGE* = 17.cint
 
 proc mdb_version*(major, minor, patch: ptr cint): cstring {.importc, cdecl, header: "lmdb.h".}
 proc mdb_strerror*(err: cint): cstring {.importc, cdecl, header: "lmdb.h".}

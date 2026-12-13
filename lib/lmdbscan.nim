@@ -1,0 +1,123 @@
+## Cursor scans for LMDB named databases. Keys are copied out before the txn ends.
+
+import lmdbabi, lmdbstore, lmdbtxn, binio
+
+proc open_scan(repoDir: string, db: DbKind): tuple[env: LmdbEnv, txn, cursor: pointer, err: string] =
+    result.env = lookup_env(repoDir)
+    if result.env == nil:
+        return (nil, nil, nil, "repository storage is not open")
+    acquire_reader(result.env)
+    let rc = mdb_txn_begin(result.env.handle, nil, MDB_RDONLY, addr result.txn)
+    if rc != MDB_SUCCESS:
+        release_reader(result.env)
+        if map_full_or_resized(rc):
+            let recovered = recover_map(result.env, rc, DefaultPage)
+            if recovered.len > 0:
+                return (nil, nil, nil, recovered)
+            return open_scan(repoDir, db)
+        return (nil, nil, nil, lmdb_error(rc))
+    if not result.env.dbReady[db]:
+        mdb_txn_abort(result.txn)
+        release_reader(result.env)
+        return (nil, nil, nil, MsgIncomplete)
+    let oc = mdb_cursor_open(result.txn, result.env.dbis[db], addr result.cursor)
+    if oc != MDB_SUCCESS:
+        mdb_txn_abort(result.txn)
+        release_reader(result.env)
+        return (nil, nil, nil, lmdb_error(oc))
+
+proc close_scan(env: LmdbEnv, txn, cursor: pointer) =
+    if not cursor.isNil:
+        mdb_cursor_close(cursor)
+    if not txn.isNil:
+        mdb_txn_abort(txn)
+    if not env.isNil:
+        release_reader(env)
+
+proc lmdb_pairs*(repoDir: string, db: DbKind): tuple[rows: seq[tuple[key, val: string]], err: string] {.gcsafe.} =
+    let opened = open_scan(repoDir, db)
+    if opened.err.len > 0:
+        return (@[], opened.err)
+    var k, d: MdbVal
+    var rows: seq[tuple[key, val: string]] = @[]
+    var step = mdb_cursor_get(opened.cursor, addr k, addr d, MDB_FIRST)
+    while step == MDB_SUCCESS:
+        rows.add((take_val(k), take_val(d)))
+        step = mdb_cursor_get(opened.cursor, addr k, addr d, MDB_NEXT)
+    close_scan(opened.env, opened.txn, opened.cursor)
+    if step != MDB_NOTFOUND and step != MDB_SUCCESS:
+        return (@[], lmdb_error(step))
+    (rows: rows, err: "")
+
+proc lmdb_count*(repoDir: string, db: DbKind): tuple[n: int, err: string] {.gcsafe.} =
+    let opened = open_scan(repoDir, db)
+    if opened.err.len > 0:
+        return (0, opened.err)
+    var k, d: MdbVal
+    var step = mdb_cursor_get(opened.cursor, addr k, addr d, MDB_FIRST)
+    while step == MDB_SUCCESS:
+        inc result.n
+        step = mdb_cursor_get(opened.cursor, addr k, addr d, MDB_NEXT)
+    close_scan(opened.env, opened.txn, opened.cursor)
+    if step != MDB_NOTFOUND and step != MDB_SUCCESS:
+        return (0, lmdb_error(step))
+
+proc raw_has_hex_prefix(key, prefix: string): bool =
+    let need = (prefix.len + 1) div 2
+    if key.len < need:
+        return false
+    let fullBytes = prefix.len div 2
+    for i in 0 ..< fullBytes:
+        let hi = hex_nibble(prefix[i * 2])
+        let lo = hex_nibble(prefix[i * 2 + 1])
+        if hi < 0 or lo < 0 or uint8(key[i]) != uint8((hi shl 4) or lo):
+            return false
+    if prefix.len mod 2 == 1:
+        let hi = hex_nibble(prefix[^1])
+        if hi < 0 or int(uint8(key[fullBytes]) shr 4) != hi:
+            return false
+    true
+
+proc prefix_start_key(prefix: string): string =
+    result = newString(32)
+    var i = 0
+    var o = 0
+    while i + 1 < prefix.len and o < 32:
+        let hi = hex_nibble(prefix[i])
+        let lo = hex_nibble(prefix[i + 1])
+        if hi < 0 or lo < 0:
+            return ""
+        result[o] = chr((hi shl 4) or lo)
+        i += 2
+        inc o
+    if i < prefix.len and o < 32:
+        let hi = hex_nibble(prefix[i])
+        if hi < 0:
+            return ""
+        result[o] = chr(hi shl 4)
+
+proc lmdb_prefix_hex*(repoDir: string, db: DbKind, prefix: string): tuple[hexes: seq[string], err: string] {.gcsafe.} =
+    ## Keys are raw bytes. `prefix` is a hex digit string. Scan stops past the range.
+    if prefix.len == 0:
+        return
+    let start = prefix_start_key(prefix)
+    if start.len != 32:
+        return (@[], "invalid oid prefix")
+    let opened = open_scan(repoDir, db)
+    if opened.err.len > 0:
+        return (@[], opened.err)
+    var k = set_val(start)
+    var d: MdbVal
+    var step = mdb_cursor_get(opened.cursor, addr k, addr d, MDB_SET_RANGE)
+    while step == MDB_SUCCESS:
+        let key = take_val(k)
+        if not raw_has_hex_prefix(key, prefix):
+            break
+        if key.len == 32:
+            var raw: array[32, uint8]
+            copyMem(addr raw[0], unsafeAddr key[0], 32)
+            result.hexes.add(raw32_to_hex(raw))
+        step = mdb_cursor_get(opened.cursor, addr k, addr d, MDB_NEXT)
+    close_scan(opened.env, opened.txn, opened.cursor)
+    if step != MDB_NOTFOUND and step != MDB_SUCCESS:
+        return (@[], lmdb_error(step))

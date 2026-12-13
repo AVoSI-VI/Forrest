@@ -22,7 +22,7 @@ proc resolve_local_remote_dir*(target: string): string =
 
 proc copy_missing_tree_local(srcRepo: string, dstBatch: var SyncWriteBatch, treeOid: string,
     copiedTrees: var HashSet[string], copiedBlobs: var int) =
-  if treeOid.len == 0 or treeOid in copiedTrees or has_sharded_in(dstBatch.treesDir, treeOid):
+  if treeOid.len == 0 or treeOid in copiedTrees or batch_has_tree(dstBatch, treeOid):
     return
   copiedTrees.incl(treeOid)
   let wire = data.get_wire_tree(treeOid, srcRepo)
@@ -86,7 +86,7 @@ proc sync_fetch_local*(repoDir, remoteName, target, branchFilter: string): SyncF
   var fetchedOids: seq[string] = @[]
   while pending.len > 0:
     let oid = pending.pop()
-    if oid.len == 0 or oid in seen or has_sharded_in(wb.commitsDir, oid):
+    if oid.len == 0 or oid in seen or batch_has_commit(wb, oid):
       continue
     seen.incl(oid)
     let cWire = data.get_wire_commit(oid, srcRepo)
@@ -94,7 +94,10 @@ proc sync_fetch_local*(repoDir, remoteName, target, branchFilter: string): SyncF
     write_sync_commit(wb, oid, cWire, cRaw)
     inc result.fetchedCommits
     fetchedOids.add(oid)
-    let cObj = data.load_commit_obj(oid, repoDir)
+    let parsed = parse_commit_text(cRaw)
+    if not parsed.ok:
+      return SyncFetchResult(error: "malformed commit " & oid)
+    let cObj = parsed.commit
     if cObj.treeOid.len > 0:
       copy_missing_tree_local(srcRepo, wb, cObj.treeOid, copiedTrees, result.fetchedBlobs)
     else:
@@ -108,6 +111,9 @@ proc sync_fetch_local*(repoDir, remoteName, target, branchFilter: string): SyncF
       if p.len > 0 and p notin seen:
         pending.add(p)
 
+  let flushed = flush_sync_batch(wb)
+  if flushed.len > 0:
+    return SyncFetchResult(error: flushed)
   replay_commit_histories(repoDir, fetchedOids)
   save_fetched_refs_and_tags(repoDir, remoteName, branchFilter, rBranches, rTags)
 
@@ -372,11 +378,15 @@ proc sync_push*(repoDir, remoteName, branchArg, explicitToken: string,
     var pushedOids: seq[string] = @[]
     var dummyBlobs = 0
     for oid in commitbase.ancestors(repoDir, localOid):
-      if not has_sharded_in(wb.commitsDir, oid):
+      if not batch_has_commit(wb, oid):
         let cWire = data.get_wire_commit(oid, repoDir)
-        write_sync_commit(wb, oid, cWire, decode_object(cWire))
+        let cRaw = decode_object(cWire)
+        write_sync_commit(wb, oid, cWire, cRaw)
         pushedOids.add(oid)
-        let cObj = get_commit(oid, repoDir)
+        let parsedPush = parse_commit_text(cRaw)
+        if not parsedPush.ok:
+          return ("", "malformed commit " & oid)
+        let cObj = parsedPush.commit
         if cObj.treeOid.len > 0:
           copy_missing_tree_local(repoDir, wb, cObj.treeOid, copiedTrees, dummyBlobs)
         else:
@@ -385,6 +395,9 @@ proc sync_push*(repoDir, remoteName, branchArg, explicitToken: string,
               if not has_sharded_in(wb.objectsDir, bOid):
                 let bWire = data.get_wire_object(bOid, repoDir)
                 write_sync_blob(wb, bOid, bWire, decode_object(bWire))
+    let pushed = flush_sync_batch(wb)
+    if pushed.len > 0:
+      return ("", pushed)
     replay_commit_histories(dstRepo, pushedOids)
     dstBranches[targetBranch] = localOid
     serialize_and_write_branch(dstBranches, dstRepo)

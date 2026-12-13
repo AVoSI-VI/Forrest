@@ -99,13 +99,16 @@ proc read_stored_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
 proc read_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
     decode_object(read_stored_sharded_kind(repoDir, kind, oid))
 
-proc read_wire_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
-    ## Returns `FRZ1`-compressed wire bytes directly when already compressed on disk,
-    ## avoiding redundant `uncompress` + `compress` round-trips during HTTP sync.
-    let stored = read_stored_sharded_kind(repoDir, kind, oid)
+proc stored_to_wire*(stored: string): string {.inline, gcsafe.} =
+    ## `FRZ1` bytes pass through. Anything else is decoded and recompressed for the wire.
     if is_valid_frz_wire(stored):
         return stored
     encode_object(decode_object(stored), true)
+
+proc read_wire_sharded_kind*(repoDir, kind, oid: string): string {.gcsafe.} =
+    ## Returns `FRZ1`-compressed wire bytes directly when already compressed on disk,
+    ## avoiding redundant `uncompress` + `compress` round-trips during HTTP sync.
+    stored_to_wire(read_stored_sharded_kind(repoDir, kind, oid))
 
 proc write_sharded_kind*(repoDir, kind, oid, raw: string, compressOn: bool) {.gcsafe.} =
     let kindDir = repoDir / kind

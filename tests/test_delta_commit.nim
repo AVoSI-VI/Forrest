@@ -235,7 +235,7 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check c1Res.exitCode == 0
     let c1 = c1Res.output.strip()
     check countFilesUnder(repo / "histories") == 0
-    let treesAfterC1 = countFilesUnder(repo / "trees")
+    let treesAfterC1 = count_tree_records(repo)
     check treesAfterC1 == 103
 
     for i in 0 ..< 1000:
@@ -246,10 +246,10 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check c2Res.exitCode == 0
     let c2 = c2Res.output.strip()
     check load_commit_obj(c2, repo).changedCount == 1000
-    check (countFilesUnder(repo / "trees") - treesAfterC1) == 3
+    check (count_tree_records(repo) - treesAfterC1) == 3
     check countFilesUnder(repo / "histories") == 1000
     check countTmpFiles(repo / "histories") == 0
-    let treesAfterC2 = countFilesUnder(repo / "trees")
+    let treesAfterC2 = count_tree_records(repo)
 
     for d in 0 ..< 100:
       let sdir = dir / ("s_" & align($d, 2, '0'))
@@ -261,7 +261,7 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check c3Res.exitCode == 0
     let c3 = c3Res.output.strip()
     check load_commit_obj(c3, repo).changedCount == 1000
-    check (countFilesUnder(repo / "trees") - treesAfterC2) == 101
+    check (count_tree_records(repo) - treesAfterC2) == 101
     check countFilesUnder(repo / "histories") == 2000
     check countTmpFiles(repo / "histories") == 0
 
@@ -321,9 +321,7 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "init").exitCode == 0
     let repo = dir / ".Forrest"
     var batch = init_tree_write_batch(repo)
-    check not batch.hasLegacyFlat
-    createDir(repo / "trees" / "ab")
-    check not init_tree_write_batch(repo).hasLegacyFlat
+    check not dirExists(repo / "trees")
 
     proc leaf(i: int): string = "k" & align($i, 3, '0')
     proc body(name, rev: string): string = hash_contents_for_OID(name & ":" & rev)
@@ -393,13 +391,9 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check applied.changes[3].prevMode == modeRegular
     check applied.changes[3].newMode == modeSymlink
 
-    let sharded = repo / "trees" / applied.oid[0 .. 1] / applied.oid[2 .. ^1]
-    let flat = repo / "trees" / applied.oid
-    check fileExists(sharded)
-    moveFile(sharded, flat)
-    var legacyBatch = init_tree_write_batch(repo)
-    check legacyBatch.hasLegacyFlat
+    let beforeRewrite = count_tree_records(repo)
+    var again = init_tree_write_batch(repo)
     let entries = decode_tree_node(get_tree_raw(applied.oid, repo))
-    check write_tree_node(legacyBatch, entries) == applied.oid
-    check fileExists(flat)
-    check not fileExists(sharded)
+    check write_tree_node(again, entries) == applied.oid
+    check count_tree_records(repo) == beforeRewrite
+    check not dirExists(repo / "trees")

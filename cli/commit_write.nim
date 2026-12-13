@@ -114,8 +114,6 @@ proc commit_staged*(message: string, parents: seq[string],
     if changedCount == 0 and parents.len < 2 and not allowEmpty:
         return "nothing to commit"
 
-    flush_history_batch(histBatch)
-    update_deleted_incremental(repo, addedPaths, deletedPaths)
     let commitRecord = COMMIT(
         commitMessage: message,
         authorName: if authorName.len > 0: authorName else: author_name(repo),
@@ -127,7 +125,13 @@ proc commit_staged*(message: string, parents: seq[string],
         changes: changes,
         modes: initTable[string, string](),
         parents: parents)
-    let oid = data.write_commit_objects(commitRecord.toJson(), repo)
+    let oid =
+        try:
+            data.write_commit_objects(commitRecord.toJson(), repo)
+        except CatchableError as e:
+            return e.msg
+    flush_history_batch(histBatch)
+    update_deleted_incremental(repo, addedPaths, deletedPaths)
     update_head_oid(oid, repo)
     serialize_and_write_index(initTable[string, IndexEntry](), repo)
     if not is_bare_repo(repo):

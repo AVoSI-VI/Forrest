@@ -154,7 +154,7 @@ proc verifyTreeReachable(wb: SyncWriteBatch, rootTreeOid: string,
     if tOid.len == 0 or tOid in verifiedTrees:
       continue
     verifiedTrees.incl(tOid)
-    if has_sharded_in(wb.treesDir, tOid):
+    if data.has_tree(tOid, wb.repoDir):
       continue
     if not parsedTrees.hasKey(tOid):
       raise errBadRequest("input.invalid", "missing tree object: " & tOid)
@@ -215,6 +215,25 @@ proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
     sparse_oids: sparseOids, sparse_modes: sparseModes)
   respondJson(req, 200, dto.toJson())
 
+proc appendRecordWire(repoDir, errCode, label, kind: string,
+    wanted: seq[string], outItems: var seq[SyncObjectItem]) {.gcsafe.} =
+  ## Commits and trees live in LMDB. Blobs still use `appendMissingWire`.
+  if wanted.len == 0:
+    return
+  var seen = initHashSet[string](max(16, wanted.len))
+  outItems = newSeqOfCap[SyncObjectItem](wanted.len)
+  for oid in wanted:
+    if not is_oid_hex(oid):
+      raise errBadRequest("input.invalid", "invalid " & label & " oid: " & oid)
+    if oid in seen:
+      continue
+    seen.incl(oid)
+    let present = if kind == "commits": data.has_commit(oid, repoDir) else: data.has_tree(oid, repoDir)
+    if not present:
+      raise errNotFound(errCode, label & " not found: " & oid)
+    let wire = if kind == "commits": data.get_wire_commit(oid, repoDir) else: data.get_wire_tree(oid, repoDir)
+    outItems.add(SyncObjectItem(oid: oid, data: base64.encode(wire)))
+
 proc appendMissingWire(repoDir, kindDir, kindName, errCode, label: string,
     wanted: seq[string], outItems: var seq[SyncObjectItem]) {.gcsafe.} =
   if wanted.len == 0:
@@ -248,10 +267,8 @@ proc handleApiSyncMissing*(state: AppState, req: Request) {.gcsafe.} =
 
   let dir = resolve_repo_dir(repo.diskPath)
   var outCommits, outTrees, outBlobs: seq[SyncObjectItem] = @[]
-  appendMissingWire(dir, dir / "commits", "commits", "ref.not_found", "commit",
-    body.want_commits, outCommits)
-  appendMissingWire(dir, dir / "trees", "trees", "blob.not_found", "tree",
-    body.want_trees, outTrees)
+  appendRecordWire(dir, "ref.not_found", "commit", "commits", body.want_commits, outCommits)
+  appendRecordWire(dir, "blob.not_found", "tree", "trees", body.want_trees, outTrees)
   appendMissingWire(dir, dir / "objects", "objects", "blob.not_found", "blob",
     body.want_blobs, outBlobs)
 
@@ -300,6 +317,9 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
         write_sync_tree(wb, oid, p.wire, p.raw)
       for oid, p in commitPayloads.pairs:
         write_sync_commit(wb, oid, p.wire, p.raw)
+      let staged = flush_sync_batch(wb)
+      if staged.len > 0:
+        raise errUnavailable(staged)
     respondJson(req, 200, SyncPushResp(updated_ref: "", new_oid: "").toJson())
     return
 
@@ -336,7 +356,7 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
         raise errConflict("push.non_fast_forward",
           "remote branch does not match expected old_oid")
 
-    if not (parsedCommits.hasKey(body.new_oid) or has_sharded_in(wb.commitsDir, body.new_oid)):
+    if not (parsedCommits.hasKey(body.new_oid) or data.has_commit(body.new_oid, repo.diskPath)):
       raise errBadRequest("input.invalid", "missing target commit: " & body.new_oid)
 
     # Stop ancestor replay/verification at commits already reachable from any
@@ -395,6 +415,9 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
       write_sync_tree(wb, oid, p.wire, p.raw)
     for oid, p in commitPayloads.pairs:
       write_sync_commit(wb, oid, p.wire, p.raw)
+    let stored = flush_sync_batch(wb)
+    if stored.len > 0:
+      raise errUnavailable(stored)
 
     replay_commit_histories(repo.diskPath, replayOids)
     branches[branchName] = body.new_oid
@@ -403,7 +426,7 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
     if body.tags.len > 0:
       var tags = existingTags
       for tName, tObj in body.tags.pairs:
-        if not has_sharded_in(wb.commitsDir, tObj.oid):
+        if not data.has_commit(tObj.oid, repo.diskPath):
           raise errBadRequest("input.invalid", "tag target commit missing: " & tObj.oid)
         tags[tName] = tObj
       serialize_and_write_tags(tags, repo.diskPath)

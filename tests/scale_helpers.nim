@@ -1,7 +1,14 @@
 import std/[os, osproc, strtabs, strutils]
 
 import helpers
+import ../lib/[lmdbstore, oidstore]
 export helpers
+
+proc count_tree_records*(repoDir: string): int =
+    let n = count_records(repoDir, dbTrees)
+    if n.err.len > 0:
+        return -1
+    n.n
 
 when not defined(posix):
   import ../lib/[filehasher, repopath]

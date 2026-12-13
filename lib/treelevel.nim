@@ -1,6 +1,6 @@
 import std/typetraits
 
-import binio, treemerge, workerutil
+import binio, lmdbstore, oidstore, treemerge, workerutil
 
 when compileOption("threads"):
     import std/[atomics, typedthreads]
@@ -90,8 +90,9 @@ when compileOption("threads"):
             ownLen: int32
             hasOwn: bool
             rawOff, rawLen: int32
-            hasOid, isEmpty: bool
+            hasOid, isEmpty, overflow: bool
             outOidRaw: array[32, uint8]
+            payOff, payLen: int32
             errIdx: int16
 
         MatArg = object
@@ -101,12 +102,12 @@ when compileOption("threads"):
             childPods: ptr UncheckedArray[ChildPod]
             changes: ptr UncheckedArray[ChangePod]
             errs: ptr PodErrTable
-            count, chunkSize, arenaCap: int
+            count, chunkSize, arenaCap, outCap: int
             nextIdx: ptr Atomic[int]
+            outBump: ptr Atomic[int]
             arenaData: ptr UncheckedArray[char]
-            treesDir: cstring
-            compressOn, hasLegacyFlat, collectChanges: bool
-            pid, workerId: int
+            outData: ptr UncheckedArray[char]
+            compressOn, collectChanges: bool
 
     static:
         doAssert supportsCopyMem(ResolveSlot)
@@ -115,7 +116,6 @@ when compileOption("threads"):
         doAssert supportsCopyMem(MatArg)
 
     proc resolve_worker(arg: ResolveArg) {.thread, gcsafe.} =
-        let repo = $arg.repoDir
         while true:
             let start = arg.nextIdx[].fetchAdd(arg.chunkSize)
             if start >= arg.count:
@@ -123,39 +123,29 @@ when compileOption("threads"):
             let stop = min(start + arg.chunkSize, arg.count)
             for pos in start ..< stop:
                 let slot = addr arg.slots[pos]
-                if not slot.hasBase:
+                if not slot.hasBase or slot.errIdx >= 0 or slot.rawLen <= 0:
                     continue
-                let loaded = load_tree_raw(repo, raw32_to_hex(slot.baseOidRaw))
-                if loaded.error.len > 0:
-                    slot.errIdx = record_pod_err(arg.errs, loaded.error)
+                var baseRaw = newString(int(slot.rawLen))
+                copyMem(addr baseRaw[0], addr arg.arenaData[int(slot.rawOff)], int(slot.rawLen))
+                let parsed = parse_tree_spans(baseRaw)
+                if parsed.error.len > 0:
+                    slot.errIdx = record_pod_err(arg.errs, parsed.error)
                     continue
-                let n = loaded.raw.len
-                let off = arg.bump[].fetchAdd(n)
-                if n > 0 and (off < 0 or off > high(int32) - n or off + n > arg.arenaCap):
-                    slot.overflow = true
-                    continue
-                if n > 0:
-                    copyMem(addr arg.arenaData[off], unsafeAddr loaded.raw[0], n)
-                slot.rawOff = int32(off)
-                slot.rawLen = int32(n)
                 for ci in int(slot.childBegin) ..< int(slot.childEnd):
                     let link = arg.childPods[ci]
-                    let found = lookup_dir_oid(loaded.raw, loaded.entries, cstr_str(link.name, int(link.nameLen)))
+                    let found = lookup_dir_oid(baseRaw, parsed.entries, cstr_str(link.name, int(link.nameLen)))
                     if found.found:
                         let di = int(link.nodeIdx)
                         arg.states[di].hasBase = true
                         arg.states[di].baseOidRaw = found.oidRaw
 
     proc mat_worker(arg: MatArg) {.thread, gcsafe.} =
-        let treesDir = $arg.treesDir
-        var localSeq = 0
         while true:
             let start = arg.nextIdx[].fetchAdd(arg.chunkSize)
             if start >= arg.count:
                 break
             let stop = min(start + arg.chunkSize, arg.count)
             for pos in start ..< stop:
-                inc localSeq
                 let slot = addr arg.slots[pos]
                 let ni = int(slot.nodeIdx)
                 if arg.states[ni].blocked or arg.states[ni].errIdx >= 0:
@@ -181,24 +171,82 @@ when compileOption("threads"):
                     copyMem(addr baseRaw[0], addr arg.arenaData[int(slot.rawOff)], int(slot.rawLen))
                 let chPtr = if arg.collectChanges: arg.changes else: nil
                 let res = materialize_node(
-                    baseRaw, leaves, kids, chPtr, slot.prefix, int(slot.prefixLen),
-                    treesDir, arg.compressOn, arg.hasLegacyFlat, arg.pid, arg.workerId, localSeq)
+                    baseRaw, leaves, kids, chPtr, slot.prefix, int(slot.prefixLen), arg.compressOn)
                 if res.error.len > 0:
                     slot.errIdx = record_pod_err(arg.errs, res.error)
-                else:
-                    slot.hasOid = res.hasOid
-                    slot.isEmpty = res.isEmpty
+                elif res.hasOid:
+                    slot.hasOid = true
                     slot.outOidRaw = res.oidRaw
+                    let n = res.encoded.len
+                    if n > 0:
+                        let off = arg.outBump[].fetchAdd(n)
+                        if off < 0 or off > high(int32) - n or off + n > arg.outCap:
+                            slot.overflow = true
+                            slot.hasOid = false
+                        elif not arg.outData.isNil:
+                            copyMem(addr arg.outData[off], unsafeAddr res.encoded[0], n)
+                            slot.payOff = int32(off)
+                            slot.payLen = int32(n)
+                else:
+                    slot.isEmpty = res.isEmpty
+
+type RawBag = ref object
+    hasBase: seq[bool]
+    oids: seq[string]
+    raws: seq[string]
+    errs: seq[string]
+
+proc prefetch_resolve_raws(repoDir: string, arena: var string, bump: var int,
+        slots: var seq[ResolveSlot], states: var seq[NodeState], errMsgs: var seq[string]) =
+    ## One read transaction copies base trees into `arena` before workers parse them.
+    let bag = RawBag(
+        hasBase: newSeq[bool](slots.len), oids: newSeq[string](slots.len),
+        raws: newSeq[string](slots.len), errs: newSeq[string](slots.len))
+    for pos, slot in slots:
+        bag.hasBase[pos] = slot.hasBase
+        if slot.hasBase:
+            bag.oids[pos] = raw32_to_hex(slot.baseOidRaw)
+    let readErr = with_record_read(repoDir, proc() {.gcsafe.} =
+        for pos in 0 ..< bag.oids.len:
+            if not bag.hasBase[pos]:
+                continue
+            try:
+                bag.raws[pos] = get_tree_raw(repoDir, bag.oids[pos])
+            except CatchableError as e:
+                bag.errs[pos] = e.msg)
+    if readErr.len > 0:
+        for pos, slot in slots.mpairs:
+            if slot.hasBase and bag.errs[pos].len == 0 and bag.raws[pos].len == 0:
+                bag.errs[pos] = readErr
+    var extra = 64
+    for raw in bag.raws:
+        extra += raw.len
+    grow_arena(arena, bump + extra)
+    for pos, slot in slots.mpairs:
+        let i = int(slot.nodeIdx)
+        if bag.errs[pos].len > 0:
+            states[i].errIdx = push_err(errMsgs, bag.errs[pos])
+            states[i].errBeforeChildren = true
+            slot.errIdx = -3
+            continue
+        let raw = bag.raws[pos]
+        if raw.len == 0:
+            continue
+        if bump > high(int32) - raw.len or bump + raw.len > arena.len:
+            slot.overflow = true
+            continue
+        copyMem(addr arena[bump], unsafeAddr raw[0], raw.len)
+        slot.rawOff = int32(bump)
+        slot.rawLen = int32(raw.len)
+        bump += raw.len
 
 proc resolve_level_parallel*(repoDir: string, arena: var string, bump: var int,
         states: var seq[NodeState], childPods: seq[ChildPod], errMsgs: var seq[string],
         childBegin, childEnd: openArray[int32], targets: openArray[int32], workers: int) =
-    ## Loads base trees for `targets` and publishes child base OIDs. Threads only.
+    ## Loads base trees for `targets` and publishes child base OIDs. Threads only parse.
     when compileOption("threads"):
         if targets.len == 0:
             return
-        let need = bump + targets.len * LevelArenaBudget + 64
-        grow_arena(arena, max(need, 64))
         var slots = newSeq[ResolveSlot](targets.len)
         for pos, ni in targets:
             let i = int(ni)
@@ -206,6 +254,9 @@ proc resolve_level_parallel*(repoDir: string, arena: var string, bump: var int,
                 nodeIdx: ni, childBegin: childBegin[i], childEnd: childEnd[i],
                 hasBase: states[i].hasBase and not states[i].blocked,
                 baseOidRaw: states[i].baseOidRaw, errIdx: -1)
+        prefetch_resolve_raws(repoDir, arena, bump, slots, states, errMsgs)
+        if arena.len == 0:
+            grow_arena(arena, 64)
         var errs: PodErrTable
         reset_pod_err(errs)
         var nextIdx: Atomic[int]
@@ -227,18 +278,15 @@ proc resolve_level_parallel*(repoDir: string, arena: var string, bump: var int,
                 nextIdx: addr nextIdx, bump: addr atomicBump, arenaData: arenaPtr,
                 repoDir: repoC))
         joinThreads(threads)
-        let used = atomicBump.load()
-        if used > bump:
-            bump = used
         for pos, ni in targets:
             let i = int(ni)
-            if slots[pos].errIdx != -1:
+            if slots[pos].errIdx >= 0:
                 states[i].errIdx = push_err(errMsgs, read_pod_err(errs, slots[pos].errIdx))
                 states[i].errBeforeChildren = true
                 states[i].overflow = false
             elif slots[pos].overflow:
                 states[i].overflow = true
-            elif slots[pos].hasBase:
+            elif slots[pos].hasBase and slots[pos].errIdx == -1:
                 states[i].rawOff = slots[pos].rawOff
                 states[i].rawLen = slots[pos].rawLen
                 states[i].overflow = false
@@ -257,12 +305,16 @@ proc resolve_level_parallel*(repoDir: string, arena: var string, bump: var int,
 proc materialize_level_parallel*(arena: string, states: var seq[NodeState],
         ownRaw: seq[string], leaves: seq[LeafWork], childPods: seq[ChildPod],
         changes: var seq[ChangePod], prefixes: seq[string], errMsgs: var seq[string],
-        treesDir: string, compressOn, hasLegacyFlat, collectChanges: bool, pid: int,
+        records: var RecordBatch, outArena: var string, compressOn, collectChanges: bool,
         leafBegin, leafEnd, childBegin, childEnd: openArray[int32],
         targets: openArray[int32], workers: int) =
     when compileOption("threads"):
         if targets.len == 0:
             return
+        outArena.setLen(0)
+        grow_arena(outArena, max(65536, targets.len * 8192))
+        var outBump: Atomic[int]
+        outBump.store(0)
         var slots = newSeq[MatSlot](targets.len)
         for pos, ni in targets:
             let i = int(ni)
@@ -287,25 +339,30 @@ proc materialize_level_parallel*(arena: string, states: var seq[NodeState],
         let chPtr = if collectChanges and changes.len > 0:
                 cast[ptr UncheckedArray[ChangePod]](addr changes[0]) else: nil
         let arenaPtr = if arena.len == 0: nil else: cast[ptr UncheckedArray[char]](addr arena[0])
-        let treesC = treesDir.cstring
+        let outPtr = cast[ptr UncheckedArray[char]](addr outArena[0])
         var threads = newSeq[Thread[MatArg]](workers)
         for w in 0 ..< workers:
             createThread(threads[w], mat_worker, MatArg(
                 slots: slotsPtr, states: statesPtr, leaves: leafPtr, childPods: childPtr,
                 changes: chPtr, errs: addr errs, count: targets.len, chunkSize: chunkSize,
-                arenaCap: arena.len, nextIdx: addr nextIdx, arenaData: arenaPtr,
-                treesDir: treesC, compressOn: compressOn, hasLegacyFlat: hasLegacyFlat,
-                collectChanges: collectChanges, pid: pid, workerId: w + 1))
+                arenaCap: arena.len, outCap: outArena.len, nextIdx: addr nextIdx,
+                outBump: addr outBump, arenaData: arenaPtr, outData: outPtr,
+                compressOn: compressOn, collectChanges: collectChanges))
         joinThreads(threads)
         for pos, ni in targets:
             let i = int(ni)
             if slots[pos].errIdx != -1:
                 states[i].errIdx = push_err(errMsgs, read_pod_err(errs, slots[pos].errIdx))
                 states[i].errBeforeChildren = false
+            elif slots[pos].overflow:
+                states[i].overflow = true
             elif not states[i].blocked and states[i].errIdx < 0:
                 states[i].hasOid = slots[pos].hasOid
                 states[i].isEmpty = slots[pos].isEmpty
                 states[i].outOidRaw = slots[pos].outOidRaw
+                if slots[pos].payLen > 0:
+                    let enc = copy_arena(outArena, int(slots[pos].payOff), int(slots[pos].payLen))
+                    remember_encoded(records, dbTrees, slots[pos].outOidRaw, enc)
     else:
         discard arena
         discard states
@@ -315,11 +372,10 @@ proc materialize_level_parallel*(arena: string, states: var seq[NodeState],
         discard changes
         discard prefixes
         discard errMsgs
-        discard treesDir
+        discard records
+        discard outArena
         discard compressOn
-        discard hasLegacyFlat
         discard collectChanges
-        discard pid
         discard leafBegin
         discard leafEnd
         discard childBegin
