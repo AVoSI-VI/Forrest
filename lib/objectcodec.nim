@@ -46,12 +46,26 @@ proc kind_sharded_path*(kindDir, oid: string): string {.inline, gcsafe.} =
 proc kind_legacy_path*(kindDir, oid: string): string {.inline, gcsafe.} =
     kindDir / oid
 
-proc has_sharded_in*(kindDir, oid: string): bool {.inline, gcsafe.} =
+proc has_sharded_in*(kindDir, oid: string, checkLegacy: bool): bool {.inline, gcsafe.} =
     if oid.len == 0:
         return false
     if oid.len >= 3 and fileExists(kindDir / oid[0 .. 1] / oid[2 .. ^1]):
         return true
-    fileExists(kindDir / oid)
+    if checkLegacy:
+        return fileExists(kindDir / oid)
+    false
+
+proc has_sharded_in*(kindDir, oid: string): bool {.inline, gcsafe.} =
+    has_sharded_in(kindDir, oid, true)
+
+proc ensure_all_shard_dirs*(baseDir: string, ensured: var set[uint8]) {.gcsafe.} =
+    ## Creates `baseDir/00` .. `baseDir/ff` once. Later writes skip per-shard `createDir`.
+    createDir(baseDir)
+    for i in 0 .. 255:
+        let b = uint8(i)
+        if b notin ensured:
+            createDir(baseDir / shard_hex_name(b))
+            ensured.incl(b)
 
 proc write_object_atomic*(dest, payload: string, pid, workerId, seqNo: int) {.gcsafe.} =
     ## Writes an immutable content-addressed object via unique temp-and-rename so

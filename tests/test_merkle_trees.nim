@@ -5,7 +5,7 @@ import jsony
 import scale_helpers
 import ../cli/data
 import ../lib/[filehasher, repopath, serializeinteractions, treestore]
-import ../TYPEDEFS/commitObj
+import ../TYPEDEFS/[commitObj, indexObj]
 
 ensureBinariesBuilt(needWeb = true)
 
@@ -310,3 +310,89 @@ suite "Phase 16 Merkle trees & sharded histories":
     check pullRes.exitCode == 0
     check readFile(clientA / "src" / "feat.nim") == "echo \"feat\"\n"
     discard c2
+
+  test "raw merge preserves conflicts, file/dir replacement, and empty dirs":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repo = dir / ".Forrest"
+    let fileOid = hash_contents_for_OID("file\n")
+    let keepOid = hash_contents_for_OID("keep\n")
+    let childOid = hash_contents_for_OID("child\n")
+    var batch = init_tree_write_batch(repo)
+    check not batch.hasLegacyFlat
+    createDir(repo / "trees" / "ab")
+    check not init_tree_write_batch(repo).hasLegacyFlat
+
+    var baseIdx = initTable[string, IndexEntry]()
+    baseIdx["./item"] = IndexEntry(action: actionAdd, oid: fileOid, mode: modeRegular)
+    baseIdx["./keep.txt"] = IndexEntry(action: actionAdd, oid: keepOid, mode: modeRegular)
+    let base = apply_index_to_tree(repo, batch, "", baseIdx, collectChanges = false)
+    check base.error.len == 0
+
+    var asDir = initTable[string, IndexEntry]()
+    asDir["./item"] = IndexEntry(action: actionDelete, oid: "", mode: "")
+    asDir["./item/child.txt"] = IndexEntry(action: actionAdd, oid: childOid, mode: modeRegular)
+    let dirVer = apply_index_to_tree(repo, batch, base.oid, asDir)
+    check dirVer.error.len == 0
+    let childRaw = encode_tree_node([
+      TreeEntry(kind: TreeKindFile, name: "child.txt", oid: childOid)])
+    let childTree = hash_contents_for_OID(childRaw)
+    let dirRoot = encode_tree_node(@[
+      TreeEntry(kind: TreeKindDir, name: "item", oid: childTree),
+      TreeEntry(kind: TreeKindFile, name: "keep.txt", oid: keepOid)])
+    check get_tree_raw(dirVer.oid, repo) == dirRoot
+    check get_tree_raw(childTree, repo) == childRaw
+
+    var asFile = initTable[string, IndexEntry]()
+    asFile["./item/child.txt"] = IndexEntry(action: actionDelete, oid: "", mode: "")
+    asFile["./item"] = IndexEntry(action: actionAdd, oid: fileOid, mode: modeRegular)
+    let fileVer = apply_index_to_tree(repo, batch, dirVer.oid, asFile)
+    check fileVer.error.len == 0
+    var itemAdd = AppliedTreeLeaf()
+    for ch in fileVer.changes:
+      if ch.path == "./item" and ch.action == actionAdd:
+        itemAdd = ch
+    check not itemAdd.prevFound
+    check itemAdd.newOid == fileOid
+    let fileRoot = encode_tree_node(@[
+      TreeEntry(kind: TreeKindFile, name: "item", oid: fileOid),
+      TreeEntry(kind: TreeKindFile, name: "keep.txt", oid: keepOid)])
+    check get_tree_raw(fileVer.oid, repo) == fileRoot
+
+    var ancestor = initTable[string, IndexEntry]()
+    ancestor["./item/child.txt"] = IndexEntry(action: actionAdd, oid: childOid, mode: modeRegular)
+    let anc = apply_index_to_tree(repo, batch, fileVer.oid, ancestor)
+    check anc.error == "path conflicts with file ancestor: ./item"
+    check anc.oid.len == 0
+    check anc.changes.len == 0
+
+    var overDir = initTable[string, IndexEntry]()
+    overDir["./item"] = IndexEntry(action: actionAdd, oid: fileOid, mode: modeRegular)
+    let over = apply_index_to_tree(repo, batch, dirVer.oid, overDir)
+    check over.error == "path conflicts with directory: ./item"
+
+    var both = initTable[string, IndexEntry]()
+    both["./item"] = IndexEntry(action: actionAdd, oid: fileOid, mode: modeRegular)
+    both["./item/x.txt"] = IndexEntry(action: actionAdd, oid: childOid, mode: modeRegular)
+    let clash = apply_index_to_tree(repo, batch, "", both)
+    check clash.error == "path conflicts with directory: ./item"
+
+    var only = initTable[string, IndexEntry]()
+    only["./a/b/c.txt"] = IndexEntry(action: actionAdd, oid: childOid, mode: modeRegular)
+    let nested = apply_index_to_tree(repo, batch, "", only, collectChanges = false)
+    check nested.error.len == 0
+    var drop = initTable[string, IndexEntry]()
+    drop["./a/b/c.txt"] = IndexEntry(action: actionDelete, oid: "", mode: "")
+    let emptied = apply_index_to_tree(repo, batch, nested.oid, drop)
+    check emptied.error.len == 0
+    check emptied.oid == empty_tree_oid()
+    check get_tree_raw(emptied.oid, repo) == empty_tree_raw()
+    check emptied.changes.len == 1
+    check emptied.changes[0].path == "./a/b/c.txt"
+    check emptied.changes[0].prevFound
+    check emptied.changes[0].prevOid == childOid
+
+    let planted = "ab".repeat(32)
+    writeFile(repo / "trees" / planted, "not-a-tree")
+    check init_tree_write_batch(repo).hasLegacyFlat

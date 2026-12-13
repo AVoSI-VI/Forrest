@@ -66,12 +66,7 @@ proc ensure_object_shard*(ctx: var ObjectWriteBatch, oid: string) =
 proc ensure_all_object_shards*(ctx: var ObjectWriteBatch) =
     if ctx.allShardsEnsured:
         return
-    createDir(ctx.objectsDir)
-    for i in 0 .. 255:
-        let b = uint8(i)
-        if b notin ctx.ensuredShards:
-            createDir(ctx.objectsDir / shard_hex_name(b))
-            ctx.ensuredShards.incl(b)
+    ensure_all_shard_dirs(ctx.objectsDir, ctx.ensuredShards)
     ctx.allShardsEnsured = true
 
 proc write_object_direct*(objectsDir, oid, raw: string, compressOn: bool,

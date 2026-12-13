@@ -314,3 +314,92 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     flush_history_batch(dupBatch)
     check get_path_history(repo, "./item_0.txt").len == 3
     check get_path_history(repo, "./item_0.txt")[^1] == o3
+
+  test "wide directory raw merge is byte-identical and skips legacy flat stats":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repo = dir / ".Forrest"
+    var batch = init_tree_write_batch(repo)
+    check not batch.hasLegacyFlat
+    createDir(repo / "trees" / "ab")
+    check not init_tree_write_batch(repo).hasLegacyFlat
+
+    proc leaf(i: int): string = "k" & align($i, 3, '0')
+    proc body(name, rev: string): string = hash_contents_for_OID(name & ":" & rev)
+    let editName = "e_edit"
+    let delName = "d_del"
+    let modeName = "m_mode"
+    let addName = "a_new"
+    let oldEdit = body(editName, "v1")
+    let newEdit = body(editName, "v2")
+    let delOid = body(delName, "v1")
+    let modeOid = body(modeName, "v1")
+    let addOid = body(addName, "v1")
+
+    var baseIdx = initTable[string, IndexEntry]()
+    var expectBase: seq[TreeEntry] = @[]
+    for i in 0 ..< 500:
+      let name = leaf(i)
+      let oid = body(name, "v1")
+      baseIdx["./" & name] = IndexEntry(action: actionAdd, oid: oid, mode: modeRegular)
+      expectBase.add(TreeEntry(kind: TreeKindFile, name: name, oid: oid))
+    baseIdx["./" & editName] = IndexEntry(action: actionAdd, oid: oldEdit, mode: modeRegular)
+    baseIdx["./" & delName] = IndexEntry(action: actionAdd, oid: delOid, mode: modeRegular)
+    baseIdx["./" & modeName] = IndexEntry(action: actionAdd, oid: modeOid, mode: modeRegular)
+    expectBase.add(TreeEntry(kind: TreeKindFile, name: delName, oid: delOid))
+    expectBase.add(TreeEntry(kind: TreeKindFile, name: editName, oid: oldEdit))
+    expectBase.add(TreeEntry(kind: TreeKindFile, name: modeName, oid: modeOid))
+    let base = apply_index_to_tree(repo, batch, "", baseIdx, collectChanges = false)
+    check base.error.len == 0
+    check get_tree_raw(base.oid, repo) == encode_tree_node(expectBase)
+
+    var delta = initTable[string, IndexEntry]()
+    delta["./" & editName] = IndexEntry(action: actionAdd, oid: newEdit, mode: modeRegular)
+    delta["./" & delName] = IndexEntry(action: actionDelete, oid: "", mode: "")
+    delta["./" & modeName] = IndexEntry(action: actionAdd, oid: modeOid, mode: modeSymlink)
+    delta["./" & addName] = IndexEntry(action: actionAdd, oid: addOid, mode: modeRegular)
+    let applied = apply_index_to_tree(repo, batch, base.oid, delta)
+    check applied.error.len == 0
+    var expectNext: seq[TreeEntry] = @[]
+    for i in 0 ..< 500:
+      let name = leaf(i)
+      expectNext.add(TreeEntry(kind: TreeKindFile, name: name, oid: body(name, "v1")))
+    expectNext.add(TreeEntry(kind: TreeKindFile, name: addName, oid: addOid))
+    expectNext.add(TreeEntry(kind: TreeKindFile, name: editName, oid: newEdit))
+    expectNext.add(TreeEntry(kind: TreeKindLink, name: modeName, oid: modeOid))
+    let want = encode_tree_node(expectNext)
+    check get_tree_raw(applied.oid, repo) == want
+    check hash_contents_for_OID(want) == applied.oid
+    check applied.changes.len == 4
+    check applied.changes[0].path == "./" & delName
+    check applied.changes[0].action == actionDelete
+    check applied.changes[0].prevFound
+    check applied.changes[0].prevOid == delOid
+    check applied.changes[0].prevMode == modeRegular
+    check applied.changes[1].path == "./" & addName
+    check not applied.changes[1].prevFound
+    check applied.changes[1].newOid == addOid
+    check applied.changes[1].newMode == modeRegular
+    check applied.changes[2].path == "./" & editName
+    check applied.changes[2].prevFound
+    check applied.changes[2].prevOid == oldEdit
+    check applied.changes[2].newOid == newEdit
+    check applied.changes[2].prevMode == modeRegular
+    check applied.changes[3].path == "./" & modeName
+    check applied.changes[3].prevFound
+    check applied.changes[3].prevOid == modeOid
+    check applied.changes[3].newOid == modeOid
+    check applied.changes[3].prevMode == modeRegular
+    check applied.changes[3].newMode == modeSymlink
+
+    let sharded = repo / "trees" / applied.oid[0 .. 1] / applied.oid[2 .. ^1]
+    let flat = repo / "trees" / applied.oid
+    check fileExists(sharded)
+    moveFile(sharded, flat)
+    var legacyBatch = init_tree_write_batch(repo)
+    check legacyBatch.hasLegacyFlat
+    let entries = decode_tree_node(get_tree_raw(applied.oid, repo))
+    check write_tree_node(legacyBatch, entries) == applied.oid
+    check fileExists(flat)
+    check not fileExists(sharded)
