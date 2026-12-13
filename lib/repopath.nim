@@ -144,7 +144,6 @@ proc worktree_root*(repoDir: string): string =
 proc init_bare_or_work_repo*(repoDir: string, bare: bool = false) =
     ## Creates the `.Forrest` directory layout. `repoDir` is the `.Forrest` path.
     createDir(repoDir)
-    createDir(repoDir / "objects")
     createDir(repoDir / "serialized")
     createDir(repoDir / "branches")
     createDir(repoDir / "tags")

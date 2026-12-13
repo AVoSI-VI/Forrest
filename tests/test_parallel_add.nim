@@ -8,11 +8,6 @@ import ../lib/[filehasher, headcache, indexcodec, objectcodec, repopath, seriali
 proc go(dir: string, cmd: varargs[string]): RunResult =
   run(cliBin(), dir, cmd)
 
-proc count_tmp_files(objectsDir: string): int =
-  for path in walkDirRec(objectsDir, yieldFilter = {pcFile}):
-    if ".tmp." in extractFilename(path):
-      inc result
-
 proc backdate_and_refresh(dir, repoDir: string, relPaths: seq[string]) =
   let oldTime = getTime() - initDuration(seconds = 10)
   for rel in relPaths:
@@ -62,7 +57,7 @@ suite "parallel blob staging and release cli isolation":
 
     let added = go(dir, "add", ".")
     check added.exitCode == 0
-    check count_tmp_files(repoDir / "objects") == 0
+    check not dirExists(repoDir / "objects")
 
     let idx = return_index_as_table(repoDir)
     check idx.len == NumDirs * FilesPerDir
@@ -78,9 +73,7 @@ suite "parallel blob staging and release cli isolation":
         let expectedBody = "dir=" & $d & " file=" & $f & " payload=" & repeat("abc123", 12) & "\n"
         let expectedOid = hash_contents_for_OID(expectedBody)
         check idx[key].oid == expectedOid
-        let sharded = repoDir / "objects" / expectedOid[0 .. 1] / expectedOid[2 .. ^1]
-        check fileExists(sharded)
-        let onDisk = readFile(sharded)
+        let onDisk = get_stored_object(expectedOid, repoDir)
         check onDisk.startsWith(frzMagic)
         check get_object(expectedOid, repoDir) == expectedBody
 
@@ -119,11 +112,7 @@ suite "parallel blob staging and release cli isolation":
     var batch = init_object_write_batch(repoDir)
     let tasks = hash_worktree_batch(items, cache, batch, maxWorkers = 8)
     check tasks.len == 600
-    when compileOption("threads"):
-      check batch.allShardsEnsured
-    else:
-      check batch.ensuredShards.len > 0
-    check count_tmp_files(repoDir / "objects") == 0
+    check not dirExists(repoDir / "objects")
     for i, t in tasks:
       check t.error.len == 0
       check not t.fromCache
@@ -141,7 +130,7 @@ suite "parallel blob staging and release cli isolation":
         writeFile(dir2 / ("d" & $d) / ("same_" & $f & ".txt"), payloads[f mod 3])
     check go(dir2, "add", ".").exitCode == 0
     let repo2 = dir2 / ".Forrest"
-    check count_tmp_files(repo2 / "objects") == 0
+    check not dirExists(repo2 / "objects")
     let idx2 = return_index_as_table(repo2)
     check idx2.len == 300
     for i in 0 ..< 3:
@@ -166,9 +155,9 @@ suite "parallel blob staging and release cli isolation":
       let body = "plain content " & $i & "\n"
       let oid = hash_contents_for_OID(body)
       check idx[key].oid == oid
-      let sharded = repoDir / "objects" / oid[0 .. 1] / oid[2 .. ^1]
-      check readFile(sharded) == body
-      check not readFile(sharded).startsWith(frzMagic)
+      let stored = get_stored_object(oid, repoDir)
+      check stored == body
+      check not stored.startsWith(frzMagic)
 
   test "parallel add and write_tree handle regular files and file/dir/dangling symlinks":
     if can_create_symlinks():
@@ -236,12 +225,11 @@ suite "parallel blob staging and release cli isolation":
 
     # Self-heal when an object is deleted while statcache still matches
     let healOid = hash_contents_for_OID("warm body 0\n")
-    let healBlob = repoDir / "objects" / healOid[0 .. 1] / healOid[2 .. ^1]
-    check fileExists(healBlob)
-    removeFile(healBlob)
-    check not fileExists(healBlob)
+    check has_object(healOid, repoDir)
+    check forget_object(healOid, repoDir).len == 0
+    check not has_object(healOid, repoDir)
     check go(dir, "add", ".").exitCode == 0
-    check fileExists(healBlob)
+    check has_object(healOid, repoDir)
     check get_object(healOid, repoDir) == "warm body 0\n"
     backdate_and_refresh(dir, repoDir, @["warm_00.txt"])
 
@@ -351,9 +339,8 @@ suite "parallel blob staging and release cli isolation":
 
     # Delete blob for g0/f4.txt to verify parallel missing-blob self-heal
     let healOid = hash_contents_for_OID("seed 0-4\n")
-    let healBlob = repoDir / "objects" / healOid[0 .. 1] / healOid[2 .. ^1]
-    removeFile(healBlob)
-    check not fileExists(healBlob)
+    check forget_object(healOid, repoDir).len == 0
+    check not has_object(healOid, repoDir)
 
     # Force same-tick racy same-length edit on g3/f5.txt
     let racyPath = dir / "g3" / "f5.txt"
@@ -403,7 +390,7 @@ suite "parallel blob staging and release cli isolation":
         hasStat: sci >= 0, scEntry: (if sci >= 0: scLoaded.entries[sci].entry else: StatCacheEntry()),
         hasHeadEntry: hi >= 0, headModeByte: ht.entries[hi].modeByte, headOidRaw: ht.entries[hi].oidRaw,
         inIndexOrConflict: (item.key == "./g0/f2.txt"))
-    parallel_precheck_add(addSlots, repoDir / "objects",
+    parallel_precheck_add(addSlots, repoDir,
       scLoaded.writtenSec, scLoaded.writtenNsec, maxWorkers = 4)
     for i, item in walkItems:
       if item.key == "./g0/f0.txt": check addSlots[i].outcome == addCleanSkip
@@ -431,7 +418,7 @@ suite "parallel blob staging and release cli isolation":
       check "new mode 100644" in dfRes.output
 
     check go(dir, "add", ".").exitCode == 0
-    check fileExists(healBlob)
+    check has_object(healOid, repoDir)
     check get_object(healOid, repoDir) == "seed 0-4\n"
     let idx = return_index_as_table(repoDir)
     let expectedDirty = (if symOk: 6 else: 5) # 2 mods + 1 racy + 1 del + 1 untracked (+ 1 mode flip)

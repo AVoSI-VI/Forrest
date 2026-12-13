@@ -3,7 +3,7 @@ import std/[base64, httpclient, json, net, os, osproc, strtabs, strutils, unitte
 import tiny_sqlite
 
 import helpers
-import ../lib/[filehasher, objectcodec]
+import ../lib/[binio, filehasher, lmdbscan, lmdbstore, lmdbtxn, objectcodec]
 
 buildBinaries()
 
@@ -109,17 +109,16 @@ proc stopWebServer(p: Process) =
   p.close()
 
 proc listStoredObjectOids(repoWorkDir: string): seq[string] =
-  let objRoot = repoWorkDir / ".Forrest" / "objects"
-  if not dirExists(objRoot):
-    return @[]
-  for kind, path in walkDir(objRoot):
-    let name = extractFilename(path)
-    if kind == pcDir and name.len == 2:
-      for k2, p2 in walkDir(path):
-        if k2 == pcFile:
-          result.add(name & extractFilename(p2))
-    elif kind == pcFile:
-      result.add(name)
+  let repo = repoWorkDir / ".Forrest"
+  doAssert repo_support_error(repo).len == 0
+  let rows = lmdb_pairs(repo, dbObjects)
+  doAssert rows.err.len == 0
+  for row in rows.rows:
+    if row.key.len != 32:
+      continue
+    var raw: array[32, uint8]
+    copyMem(addr raw[0], unsafeAddr row.key[0], 32)
+    result.add(raw32_to_hex(raw))
 
 suite "remote management":
   test "set_remote, set_remote_url, rename_remote, remove_remote":

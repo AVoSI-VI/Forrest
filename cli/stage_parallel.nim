@@ -4,7 +4,7 @@ when compileOption("threads"):
     import std/[atomics, typedthreads, typetraits]
 
 import data, worktree_scan
-import ../lib/[filehasher, indexcodec, repopath, statcache, workerutil]
+import ../lib/[filehasher, indexcodec, objectcodec, repopath, statcache, workerutil]
 import ../TYPEDEFS/indexObj
 
 export MaxStageWorkers, effective_worker_count
@@ -31,10 +31,9 @@ proc process_cold_task_seq(task: var StageTask, batch: var ObjectWriteBatch) =
         task.error = "cannot read " & task.native & ": " & e.msg
         return
     let oid = hash_contents_for_OID(contents)
-    try:
-        batch_write_object(batch, oid, contents, 0)
-    except CatchableError as e:
-        task.error = e.msg
+    stage_object(batch, oid, contents)
+    if batch.records.error.len > 0:
+        task.error = batch.records.error
         return
     task.oid = oid
     task.mode = mode
@@ -47,8 +46,11 @@ when compileOption("threads"):
         WorkerSlot = object
             native: cstring
             oidRaw: array[32, uint8]
+            payOff: int32
+            payLen: int32
             hasOid: bool
             isSymlink: bool
+            overflow: bool
             errIdx: int16
 
         StageWorkerArg = object
@@ -57,10 +59,10 @@ when compileOption("threads"):
             coldCount: int
             nextIdx: ptr Atomic[int]
             chunkSize: int
-            objectsDir: cstring
+            arena: ptr UncheckedArray[char]
+            arenaCap: int
+            bump: ptr Atomic[int]
             compressOn: bool
-            pid: int
-            workerId: int
 
     static:
         doAssert supportsCopyMem(WorkerSlot)
@@ -70,41 +72,41 @@ when compileOption("threads"):
         let msg = read_pod_err(errs, idx)
         if msg.len == 0: "cannot read " & fallbackPath else: msg
 
-    proc process_worker_slot(slot: var WorkerSlot, errs: ptr PodErrTable,
-            objectsDir: string, compressOn: bool, pid, workerId, seqNo: int) {.gcsafe.} =
-        let nativePath = $slot.native
-        let target = openable_path(nativePath)
-        var contents = ""
-        var mode = modeRegular
-        try:
-            let entry = read_worktree_entry_bytes(target)
-            contents = entry.data
-            mode = entry.mode
-        except CatchableError as e:
-            slot.errIdx = record_pod_err(errs, "cannot read " & nativePath & ": " & e.msg)
-            return
-        let oid = hash_contents_for_OID(contents)
-        try:
-            write_object_direct(objectsDir, oid, contents, compressOn, pid, workerId, seqNo)
-        except CatchableError as e:
-            slot.errIdx = record_pod_err(errs, e.msg)
-            return
-        slot.hasOid = hex_to_raw32(oid, slot.oidRaw)
-        slot.isSymlink = is_symlink_mode(mode)
-
     proc stage_worker_proc(arg: StageWorkerArg) {.thread, gcsafe.} =
-        let objDir = $arg.objectsDir
-        var localSeq = 0
         while true:
             let start = arg.nextIdx[].fetchAdd(arg.chunkSize)
             if start >= arg.coldCount:
                 break
             let stop = min(start + arg.chunkSize, arg.coldCount)
             for pos in start ..< stop:
-                inc localSeq
-                process_worker_slot(
-                    arg.slots[pos], arg.errs, objDir, arg.compressOn,
-                    arg.pid, arg.workerId, localSeq)
+                let slot = addr arg.slots[pos]
+                let nativePath = $slot.native
+                let target = openable_path(nativePath)
+                var contents = ""
+                var mode = modeRegular
+                try:
+                    let entry = read_worktree_entry_bytes(target)
+                    contents = entry.data
+                    mode = entry.mode
+                except CatchableError as e:
+                    slot.errIdx = record_pod_err(arg.errs, "cannot read " & nativePath & ": " & e.msg)
+                    continue
+                let oid = hash_contents_for_OID(contents)
+                if not hex_to_raw32(oid, slot.oidRaw):
+                    slot.errIdx = record_pod_err(arg.errs, "invalid oid")
+                    continue
+                let encoded = encode_object(contents, arg.compressOn)
+                let n = encoded.len
+                if n > 0:
+                    let off = arg.bump[].fetchAdd(n)
+                    if off < 0 or off > high(int32) - n or off + n > arg.arenaCap or arg.arena.isNil:
+                        slot.overflow = true
+                        continue
+                    copyMem(addr arg.arena[off], unsafeAddr encoded[0], n)
+                    slot.payOff = int32(off)
+                    slot.payLen = int32(n)
+                slot.hasOid = true
+                slot.isSymlink = is_symlink_mode(mode)
 
 proc hash_cold_worktree_entries*(tasks: var seq[StageTask], coldIndices: seq[int],
         batch: var ObjectWriteBatch, maxWorkers: int = 0) =
@@ -114,33 +116,76 @@ proc hash_cold_worktree_entries*(tasks: var seq[StageTask], coldIndices: seq[int
     let workers = effective_worker_count(coldCount, maxWorkers)
     when compileOption("threads"):
         if workers > 1:
-            ensure_all_object_shards(batch)
-            var slots = newSeq[WorkerSlot](coldCount)
-            for pos, taskIdx in coldIndices:
-                slots[pos] = WorkerSlot(native: tasks[taskIdx].native.cstring, errIdx: -1'i16)
-            var errs: PodErrTable
-            reset_pod_err(errs)
-            var nextIdx: Atomic[int]
-            nextIdx.store(0)
-            let chunkSize = clamp(coldCount div (workers * 4), 1, 32)
-            let slotsPtr = cast[ptr UncheckedArray[WorkerSlot]](addr slots[0])
-            let objDirCstr = batch.objectsDir.cstring
-            var threads = newSeq[Thread[StageWorkerArg]](workers)
-            for w in 0 ..< workers:
-                createThread(threads[w], stage_worker_proc, StageWorkerArg(
-                    slots: slotsPtr, errs: addr errs, coldCount: coldCount,
-                    nextIdx: addr nextIdx, chunkSize: chunkSize, objectsDir: objDirCstr,
-                    compressOn: batch.compressOn, pid: batch.pid, workerId: w + 1))
-            joinThreads(threads)
-            for pos, taskIdx in coldIndices:
-                if slots[pos].errIdx != -1'i16:
-                    tasks[taskIdx].error = read_stage_err(errs, slots[pos].errIdx, tasks[taskIdx].native)
-                elif slots[pos].hasOid:
-                    tasks[taskIdx].oid = raw32_to_hex(slots[pos].oidRaw)
-                    tasks[taskIdx].mode = if slots[pos].isSymlink: modeSymlink else: modeRegular
+            const WaveCap = 8 * 1024 * 1024
+            var waveStart = 0
+            while waveStart < coldCount:
+                var waveBytes = 0
+                var waveStop = waveStart
+                while waveStop < coldCount:
+                    let sz = max(int(tasks[coldIndices[waveStop]].st.size), 1)
+                    if waveStop > waveStart and waveBytes + sz > WaveCap:
+                        break
+                    waveBytes += sz
+                    inc waveStop
+                let n = waveStop - waveStart
+                var need = 4096
+                for absPos in waveStart ..< waveStop:
+                    need += max(int(tasks[coldIndices[absPos]].st.size), 1) + 64
+                var arena = newString(need)
+                var slots = newSeq[WorkerSlot](n)
+                var localSlot = 0
+                for absPos in waveStart ..< waveStop:
+                    slots[localSlot] = WorkerSlot(
+                        native: tasks[coldIndices[absPos]].native.cstring, errIdx: -1'i16)
+                    inc localSlot
+                var errs: PodErrTable
+                reset_pod_err(errs)
+                var nextIdx: Atomic[int]
+                nextIdx.store(0)
+                var bump: Atomic[int]
+                bump.store(0)
+                let chunkSize = clamp(n div (workers * 4), 1, 32)
+                let slotsPtr = cast[ptr UncheckedArray[WorkerSlot]](addr slots[0])
+                let arenaPtr = cast[ptr UncheckedArray[char]](addr arena[0])
+                var threads = newSeq[Thread[StageWorkerArg]](workers)
+                for w in 0 ..< workers:
+                    createThread(threads[w], stage_worker_proc, StageWorkerArg(
+                        slots: slotsPtr, errs: addr errs, coldCount: n,
+                        nextIdx: addr nextIdx, chunkSize: chunkSize,
+                        arena: arenaPtr, arenaCap: arena.len, bump: addr bump,
+                        compressOn: batch.compressOn))
+                joinThreads(threads)
+                for local in 0 ..< n:
+                    let taskIdx = coldIndices[waveStart + local]
+                    if slots[local].overflow:
+                        process_cold_task_seq(tasks[taskIdx], batch)
+                    elif slots[local].errIdx != -1'i16:
+                        tasks[taskIdx].error = read_stage_err(
+                            errs, slots[local].errIdx, tasks[taskIdx].native)
+                    elif slots[local].hasOid:
+                        var encoded = ""
+                        let pay = int(slots[local].payLen)
+                        if pay > 0:
+                            encoded = newString(pay)
+                            copyMem(addr encoded[0], addr arena[int(slots[local].payOff)], pay)
+                        stage_encoded_object(batch, slots[local].oidRaw, encoded)
+                        tasks[taskIdx].oid = raw32_to_hex(slots[local].oidRaw)
+                        tasks[taskIdx].mode = if slots[local].isSymlink: modeSymlink else: modeRegular
+                let flushed = flush_object_batch(batch)
+                if flushed.len > 0:
+                    for absPos in waveStart ..< waveStop:
+                        let taskIdx = coldIndices[absPos]
+                        if tasks[taskIdx].error.len == 0:
+                            tasks[taskIdx].error = flushed
+                waveStart = waveStop
             return
     for idx in coldIndices:
         process_cold_task_seq(tasks[idx], batch)
+    let flushed = flush_object_batch(batch)
+    if flushed.len > 0:
+        for idx in coldIndices:
+            if tasks[idx].error.len == 0:
+                tasks[idx].error = flushed
 
 proc hash_cold_items*(items: seq[WalkEntry], scanSlots: seq[AddScanSlot],
         coldIndices: seq[int], batch: var ObjectWriteBatch,
@@ -171,7 +216,7 @@ proc hash_worktree_batch*(items: seq[WalkEntry], cache: var StatCache,
             nativeLen: int32(items[i].native.len),
             hasStat: hasSt,
             scEntry: (if hasSt: cache.entries[item.key] else: StatCacheEntry()))
-    parallel_precheck_add(scanSlots, batch.objectsDir, cache.writtenSec,
+    parallel_precheck_add(scanSlots, batch.repoDir, cache.writtenSec,
         cache.writtenNsec, maxWorkers)
     var coldIndices = newSeqOfCap[int](items.len)
     for i, item in items:

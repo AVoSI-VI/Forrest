@@ -1,7 +1,7 @@
 import std/[os, strutils, unittest]
 
 import helpers
-import ../lib/[filehasher, objectcodec, repopath]
+import ../lib/[filehasher, repopath]
 import ../cli/data
 
 buildBinaries()
@@ -15,9 +15,6 @@ proc resetGlobal() =
 
 proc go(dir: string, cmd: varargs[string]): RunResult =
   run(cliBin(), dir, cmd)
-
-proc shardFile(repo, oid: string): string =
-  repo / ".Forrest" / "objects" / oid[0 .. 1] / oid[2 .. ^1]
 
 suite "repo paths":
   test "backslash and nested paths become forward-slash keys":
@@ -61,7 +58,7 @@ suite "repo paths":
     check "secret.txt" notin staged.output
     check isOid(go(nested, "commit", "-m", "deep").output)
     let oid = hash_contents_for_OID("deep\n")
-    let stored = readFile(shardFile(dir, oid))
+    let stored = get_stored_object(oid, dir / ".Forrest")
     check stored.startsWith("FRZ1")
     check get_object(oid, dir / ".Forrest") == "deep\n"
     check go(nested, "cat_file", "--oid", oid).output.strip == "deep"
@@ -102,32 +99,24 @@ suite "repo paths":
       check "new: ./abs.txt" in go(realDir, "status").output
 
 suite "object storage":
-  test "legacy flat objects and sharded objects both decode":
+  test "blobs are LMDB rows and honor storage.compress":
     resetGlobal()
     let dir = makeSandbox()
     defer: removeDir(dir)
     check go(dir, "init").exitCode == 0
     let repo = dir / ".Forrest"
-    let legacy = "legacy\n"
-    let legacyOid = hash_contents_for_OID(legacy)
-    writeFile(repo / "objects" / legacyOid, legacy)
-    check get_object(legacyOid, repo) == legacy
-    let packed = "packed\n"
-    let packedOid = hash_contents_for_OID(packed)
-    createDir(repo / "objects" / packedOid[0 .. 1])
-    writeFile(repo / "objects" / packedOid[0 .. 1] / packedOid[2 .. ^1], encode_object(packed, true))
-    check get_object(packedOid, repo) == packed
+    check not dirExists(repo / "objects")
     writeFile(dir / "hello.txt", "hello\n")
     check go(dir, "add", "hello.txt").exitCode == 0
     let helloOid = hash_contents_for_OID("hello\n")
-    check readFile(shardFile(dir, helloOid)).startsWith("FRZ1")
-    check not fileExists(repo / "objects" / helloOid)
+    check get_stored_object(helloOid, repo).startsWith("FRZ1")
+    check get_object(helloOid, repo) == "hello\n"
     check go(dir, "cat_file", "--oid", helloOid).output.strip == "hello"
     check go(dir, "config", "--set", "storage.compress", "false").exitCode == 0
     writeFile(dir / "plain.txt", "plain\n")
     check go(dir, "add", "plain.txt").exitCode == 0
     let plainOid = hash_contents_for_OID("plain\n")
-    let plainStored = readFile(shardFile(dir, plainOid))
+    let plainStored = get_stored_object(plainOid, repo)
     check not plainStored.startsWith("FRZ1")
     check plainStored == "plain\n"
     check get_object(plainOid, repo) == "plain\n"

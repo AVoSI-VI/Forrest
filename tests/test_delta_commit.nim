@@ -155,13 +155,12 @@ suite "Phase 18 delta-only index, single-pass commit, and batched history shards
     check go(dir, "commit", "-m", "initial").exitCode == 0
 
     let oid = hash_contents_for_OID("important committed payload\n")
-    let blobPath = repo / "objects" / oid[0 .. 1] / oid[2 .. ^1]
-    check fileExists(blobPath)
-    removeFile(blobPath)
-    check not fileExists(blobPath)
+    check has_object(oid, repo)
+    check forget_object(oid, repo).len == 0
+    check not has_object(oid, repo)
 
     check go(dir, "add", ".").exitCode == 0
-    check fileExists(blobPath)
+    check has_object(oid, repo)
     check get_object(oid, repo) == "important committed payload\n"
     check return_index_as_table(repo).len == 0
 

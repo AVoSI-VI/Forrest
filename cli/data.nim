@@ -1,57 +1,44 @@
 import std/[os, strutils]
 
-import ../lib/[binio, filehasher, lmdbstore, lmdbtxn, objectcodec, oidstore, repopath, serializeinteractions, treestore]
+import ../lib/[blobstore, filehasher, lmdbstore, lmdbtxn, oidstore, repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 import configcmd
-
-export oid_shard_byte, shard_hex_name, write_object_atomic
 
 type
     ObjectWriteBatch* = object
         repoDir*: string
-        objectsDir*: string
         compressOn*: bool
-        ensuredShards*: set[uint8]
-        allShardsEnsured*: bool
-        pid*: int
-        seqNo*: int
+        records*: RecordBatch
 
     SyncWriteBatch* = object
         repoDir*: string
-        objectsDir*: string
         compressOn*: bool
-        objShards*: set[uint8]
-        pid*: int
         records*: RecordBatch
-
-proc object_sharded_path*(objectsDir, oid: string): string {.inline, gcsafe.} =
-    kind_sharded_path(objectsDir, oid)
-
-proc object_legacy_path*(objectsDir, oid: string): string {.inline, gcsafe.} =
-    kind_legacy_path(objectsDir, oid)
-
-proc batch_has_object*(objectsDir, oid: string): bool {.inline, gcsafe.} =
-    has_sharded_in(objectsDir, oid)
 
 proc init_object_write_batch*(repoDir: string = ""): ObjectWriteBatch =
     let dir = resolve_repo_dir(repoDir)
     ObjectWriteBatch(
-        repoDir: dir, objectsDir: dir / "objects",
-        compressOn: compression_enabled(dir), ensuredShards: {},
-        allShardsEnsured: false, pid: getCurrentProcessId(), seqNo: 0)
+        repoDir: dir, compressOn: compression_enabled(dir),
+        records: init_record_batch(dir))
 
 proc init_sync_write_batch*(repoDir: string = ""): SyncWriteBatch {.gcsafe.} =
     let dir = resolve_repo_dir(repoDir)
     SyncWriteBatch(
-        repoDir: dir,
-        objectsDir: dir / "objects",
-        compressOn: compression_enabled(dir),
-        objShards: {},
-        pid: getCurrentProcessId(),
+        repoDir: dir, compressOn: compression_enabled(dir),
         records: init_record_batch(dir))
 
+proc stage_object*(ctx: var ObjectWriteBatch, oid, raw: string) {.gcsafe.} =
+    stage_logical(ctx.records, oid, raw, ctx.compressOn)
+
+proc stage_encoded_object*(ctx: var ObjectWriteBatch, oidRaw: array[32, uint8],
+        encoded: string) {.gcsafe.} =
+    stage_encoded(ctx.records, oidRaw, encoded)
+
+proc flush_object_batch*(ctx: var ObjectWriteBatch): string {.inline, gcsafe.} =
+    flush_record_batch(ctx.records)
+
 proc write_sync_blob*(b: var SyncWriteBatch, oid, wire, raw: string) {.gcsafe.} =
-    write_verified_sharded_in(b.objectsDir, oid, wire, raw, b.compressOn, b.objShards, b.pid)
+    stage_payload(b.records, oid, wire, raw, b.compressOn)
 
 proc write_sync_tree*(b: var SyncWriteBatch, oid, wire, raw: string) {.gcsafe.} =
     remember_payload(b.records, dbTrees, oid, wire, raw, b.compressOn)
@@ -65,35 +52,11 @@ proc batch_has_tree*(b: SyncWriteBatch, oid: string): bool {.inline, gcsafe.} =
 proc batch_has_commit*(b: SyncWriteBatch, oid: string): bool {.inline, gcsafe.} =
     batch_has(b.records, dbCommits, oid)
 
+proc sync_has_blob*(b: SyncWriteBatch, oid: string): bool {.inline, gcsafe.} =
+    batch_has(b.records, dbObjects, oid)
+
 proc flush_sync_batch*(b: var SyncWriteBatch): string {.inline, gcsafe.} =
     flush_record_batch(b.records)
-
-proc ensure_object_shard*(ctx: var ObjectWriteBatch, oid: string) =
-    if not ctx.allShardsEnsured:
-        ensure_shard_dir(ctx.objectsDir, oid, ctx.ensuredShards)
-
-proc ensure_all_object_shards*(ctx: var ObjectWriteBatch) =
-    if ctx.allShardsEnsured:
-        return
-    ensure_all_shard_dirs(ctx.objectsDir, ctx.ensuredShards)
-    ctx.allShardsEnsured = true
-
-proc write_object_direct*(objectsDir, oid, raw: string, compressOn: bool,
-        pid, workerId, seqNo: int) {.gcsafe.} =
-    if batch_has_object(objectsDir, oid):
-        return
-    let dest = if oid.len >= 3: object_sharded_path(objectsDir, oid)
-               else: object_legacy_path(objectsDir, oid)
-    write_object_atomic(dest, encode_object(raw, compressOn), pid, workerId, seqNo)
-
-proc batch_write_object*(ctx: var ObjectWriteBatch, oid, raw: string, workerId: int = 0) =
-    if batch_has_object(ctx.objectsDir, oid):
-        return
-    ensure_object_shard(ctx, oid)
-    inc ctx.seqNo
-    let dest = if oid.len >= 3: object_sharded_path(ctx.objectsDir, oid)
-               else: object_legacy_path(ctx.objectsDir, oid)
-    write_object_atomic(dest, encode_object(raw, ctx.compressOn), ctx.pid, workerId, ctx.seqNo)
 
 proc repo_exists*(repoDir: string = ""): bool =
     let dir = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
@@ -128,18 +91,22 @@ proc read_kind(repoDir, kind, oid: string): string {.gcsafe.} =
         return get_tree_raw(dir, oid)
     if kind == "commits":
         return get_commit_raw(dir, oid)
-    read_sharded_kind(dir, kind, oid)
+    if kind == "objects":
+        return get_blob(dir, oid)
+    raise newException(IOError, "cannot open: " & oid)
 
 proc write_kind(repoDir, kind, oid, raw: string) {.gcsafe.} =
     let dir = resolve_repo_dir(repoDir)
     let compressOn = compression_enabled(dir)
-    if kind == "trees" or kind == "commits":
-        let db = if kind == "trees": dbTrees else: dbCommits
-        let err = put_logical(dir, db, oid, raw, compressOn)
+    if kind == "objects":
+        let err = put_blob(dir, oid, raw, compressOn)
         if err.len > 0:
             raise newException(IOError, err)
         return
-    write_sharded_kind(dir, kind, oid, raw, compressOn)
+    let db = if kind == "trees": dbTrees else: dbCommits
+    let err = put_logical(dir, db, oid, raw, compressOn)
+    if err.len > 0:
+        raise newException(IOError, err)
 
 proc openable_path*(raw: string): string {.gcsafe.} =
     if symlinkExists(raw) or fileExists(raw) or dirExists(raw):
@@ -180,7 +147,13 @@ proc hash_object*(filename: string, repoDir: string = ""): string =
     res.oid
 
 proc has_object*(oid: string, repoDir: string = ""): bool {.gcsafe.} =
-    has_sharded_kind(resolve_repo_dir(repoDir), "objects", oid)
+    has_blob(resolve_repo_dir(repoDir), oid)
+
+proc forget_object*(oid, repoDir: string): string {.inline, gcsafe.} =
+    forget_blob(repoDir, oid)
+
+proc get_stored_object*(oid, repoDir: string): string {.inline, gcsafe.} =
+    get_stored_blob(repoDir, oid)
 
 proc has_commit*(oid: string, repoDir: string = ""): bool {.inline, gcsafe.} =
     oidstore.has_commit(resolve_repo_dir(repoDir), oid)
@@ -207,7 +180,7 @@ proc get_commit_objects*(oid: string, repoDir: string = ""): string {.gcsafe.} =
     read_kind(repoDir, "commits", oid)
 
 proc get_wire_object*(oid: string, repoDir: string = ""): string {.gcsafe.} =
-    read_wire_sharded_kind(resolve_repo_dir(repoDir), "objects", oid)
+    get_wire_blob(resolve_repo_dir(repoDir), oid)
 
 proc get_wire_tree*(oid: string, repoDir: string = ""): string {.inline, gcsafe.} =
     oidstore.get_wire_tree(resolve_repo_dir(repoDir), oid)

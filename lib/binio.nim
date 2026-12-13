@@ -67,20 +67,6 @@ proc write_hex_bytes*(dst: ptr UncheckedArray[char], pos: var int,
         dst[pos + 1] = LowerHexDigits[int(b and 0x0f'u8)]
         pos += 2
 
-proc oid_shard_byte*(oid: string): int {.inline, gcsafe.} =
-    if oid.len < 3:
-        return -1
-    let hi = hex_nibble(oid[0])
-    let lo = hex_nibble(oid[1])
-    if hi < 0 or lo < 0:
-        return -1
-    (hi shl 4) or lo
-
-proc shard_hex_name*(b: uint8): string {.inline, gcsafe.} =
-    result = newString(2)
-    result[0] = LowerHexDigits[int(b shr 4)]
-    result[1] = LowerHexDigits[int(b and 0x0f'u8)]
-
 proc has_magic4*(raw: string, magic: static[string]): bool {.inline, gcsafe.} =
     static: doAssert magic.len == 4
     raw.len >= 4 and raw[0] == magic[0] and raw[1] == magic[1] and
@@ -261,16 +247,6 @@ proc write_file_atomic*(path, data: string, ensureParent: bool = true,
     except CatchableError:
         cleanup_tmp_file(tmp)
         raise
-
-proc ensure_shard_dir*(baseDir, oid: string, ensured: var set[uint8]) {.inline, gcsafe.} =
-    let sb = oid_shard_byte(oid)
-    if sb >= 0:
-        let b = uint8(sb)
-        if b notin ensured:
-            createDir(baseDir / oid[0 .. 1])
-            ensured.incl(b)
-    else:
-        createDir(baseDir)
 
 proc is_reserved_vcs_segment*(seg: string): bool {.inline, gcsafe.} =
     ## Zero-allocation case-insensitive check for `.git` and `.Forrest`.

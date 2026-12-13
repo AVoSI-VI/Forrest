@@ -2,7 +2,7 @@ import std/[httpclient, json, os, strutils, tables, times, unittest]
 
 import scale_helpers
 import ../cli/data
-import ../lib/[filehasher, historystore, indexcodec, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[filehasher, historystore, indexcodec, lmdbstore, lmdbtxn, oidstore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
 ensureBinariesBuilt(needWeb = true)
@@ -60,11 +60,14 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
     check addRes.exitCode == 0
     check fileExists(repo / "serialized" / "index.bin")
     check not fileExists(repo / "serialized" / "index.json")
-    check countTmpFiles(repo / "objects") == 0
+    check not dirExists(repo / "objects")
     let idx = return_index_as_table(repo)
     check idx.len == totalEntries
-    let objCount = countFilesUnder(repo / "objects")
-    check objCount < totalEntries - 400
+    check repo_support_error(repo).len == 0
+    let objCount = count_records(repo, dbObjects)
+    check objCount.err.len == 0
+    check objCount.n > 0
+    check objCount.n < totalEntries - 400
     if symlinksOk:
       check idx["./links/file_link"].mode == modeSymlink
       check idx["./links/file_link"].oid == hash_contents_for_OID("../pkg_00/sub_0/file_1.txt")
@@ -230,7 +233,8 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
       "--fileandpath=" & editRel).exitCode == 0
     check readFile(localSparse / editRel) == origEdit & "/* scale-bench-touch */\n"
     check not fileExists(localSparse / "pkg_00" / "sub_0" / "file_1.txt")
-    check countFilesUnder(localSparse / ".Forrest" / "objects") <= 4
+    check repo_support_error(localSparse / ".Forrest").len == 0
+    check count_records(localSparse / ".Forrest", dbObjects).n <= 4
     let spHist = go(localSparse, "show_oid_history", "--fileandpath=" & editRel)
     check hash_contents_for_OID(origEdit) in spHist.output
     check hash_contents_for_OID(origEdit & "/* scale-bench-touch */\n") in spHist.output
@@ -283,7 +287,8 @@ suite "Phase 17 large-worktree scale & symlink regression suite":
       "--fileandpath=" & sparsePaths).exitCode == 0
     check readFile(httpSparse / editRel) == origEdit & "/* scale-bench-touch */\n"
     check not fileExists(httpSparse / "pkg_00" / "sub_0" / "file_1.txt")
-    check countFilesUnder(httpSparse / ".Forrest" / "objects") <= 6
+    check repo_support_error(httpSparse / ".Forrest").len == 0
+    check count_records(httpSparse / ".Forrest", dbObjects).n <= 6
     if symlinksOk:
       check symlinkExists(httpSparse / "scripts" / "dtc" / "include-prefixes" / "arm")
       check read_symlink_target(httpSparse / "scripts" / "dtc" / "include-prefixes" / "arm") == "../../../pkg_01/sub_1"

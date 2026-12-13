@@ -28,7 +28,7 @@ suite "staging and commit":
     let init = go(dir, "init")
     check init.exitCode == 0
     check "Initalized empty Forrest repository" in init.output
-    check dirExists(dir / ".Forrest" / "objects")
+    check not dirExists(dir / ".Forrest" / "objects")
     check not dirExists(dir / ".Forrest" / "commits")
     check not dirExists(dir / ".Forrest" / "trees")
     check fileExists(dir / ".Forrest" / "FORMAT")
@@ -116,7 +116,7 @@ suite "local clone":
     let origin = src / ".Forrest"
     check go(dst, "set_remote", "-r", "origin", "--remoteorigin=" & origin).exitCode == 0
     check go(dst, "clone_repo", "-r", "origin").exitCode == 0
-    check dirExists(dst / ".Forrest" / "objects")
+    check not dirExists(dst / ".Forrest" / "objects")
     check not dirExists(dst / ".Forrest" / "trees")
     check not dirExists(dst / ".Forrest" / "commits")
     check fileExists(dst / ".Forrest" / "storage" / "data.mdb")

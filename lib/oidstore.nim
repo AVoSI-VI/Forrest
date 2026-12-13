@@ -67,7 +67,17 @@ proc read_stored(repoDir: string, db: DbKind, oid: string): tuple[found: bool, s
     (got.found, got.val, got.err)
 
 proc has_db*(repoDir: string, db: DbKind, oid: string): bool {.gcsafe.} =
-    let got = read_stored(resolve_repo_dir(repoDir), db, oid)
+    ## Existence only. Does not copy the value. I/O errors are not "missing".
+    let opened = opened_dir(repoDir)
+    if opened.err.len > 0:
+        return false
+    let keyed = raw_oid_key(oid)
+    if not keyed.ok:
+        return false
+    if readDepth > 0 and not readView.txn.isNil:
+        let got = view_exists(readView, db, keyed.key)
+        return got.err.len == 0 and got.found
+    let got = lmdb_exists(opened.dir, db, keyed.key)
     got.err.len == 0 and got.found
 
 proc get_logical*(repoDir: string, db: DbKind, oid: string): string {.gcsafe.} =
@@ -152,7 +162,8 @@ proc init_record_batch*(repoDir: string): RecordBatch {.gcsafe.} =
 
 proc remember_encoded*(batch: var RecordBatch, db: DbKind, oidRaw: array[32, uint8],
         encoded: string) {.gcsafe.} =
-    if encoded.len == 0 or batch.error.len > 0:
+    ## Empty values are stored. Callers that skip empty trees simply do not call this.
+    if batch.error.len > 0:
         return
     let token = seen_token(db, oid_raw_key(oidRaw))
     if token in batch.seen:

@@ -1,4 +1,4 @@
-import std/[base64, locks, options, os, sets, strutils, tables]
+import std/[base64, locks, options, sets, strutils, tables]
 
 import jsony, mummy
 
@@ -163,7 +163,7 @@ proc verifyTreeReachable(wb: SyncWriteBatch, rootTreeOid: string,
         if e.oid notin verifiedTrees:
           stack.add(e.oid)
       else:
-        if not (blobPayloads.hasKey(e.oid) or has_sharded_in(wb.objectsDir, e.oid)):
+        if not (blobPayloads.hasKey(e.oid) or sync_has_blob(wb, e.oid)):
           raise errBadRequest("input.invalid", "missing blob object: " & e.oid)
 
 proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
@@ -217,7 +217,7 @@ proc handleApiSyncRefs*(state: AppState, req: Request) {.gcsafe.} =
 
 proc appendRecordWire(repoDir, errCode, label, kind: string,
     wanted: seq[string], outItems: var seq[SyncObjectItem]) {.gcsafe.} =
-  ## Commits and trees live in LMDB. Blobs still use `appendMissingWire`.
+  ## Commits, trees, and blobs are LMDB records. Blobs use `appendBlobWire`.
   if wanted.len == 0:
     return
   var seen = initHashSet[string](max(16, wanted.len))
@@ -234,8 +234,8 @@ proc appendRecordWire(repoDir, errCode, label, kind: string,
     let wire = if kind == "commits": data.get_wire_commit(oid, repoDir) else: data.get_wire_tree(oid, repoDir)
     outItems.add(SyncObjectItem(oid: oid, data: base64.encode(wire)))
 
-proc appendMissingWire(repoDir, kindDir, kindName, errCode, label: string,
-    wanted: seq[string], outItems: var seq[SyncObjectItem]) {.gcsafe.} =
+proc appendBlobWire(repoDir, errCode, label: string, wanted: seq[string],
+    outItems: var seq[SyncObjectItem]) {.gcsafe.} =
   if wanted.len == 0:
     return
   var seen = initHashSet[string](max(16, wanted.len))
@@ -246,10 +246,9 @@ proc appendMissingWire(repoDir, kindDir, kindName, errCode, label: string,
     if oid in seen:
       continue
     seen.incl(oid)
-    if not has_sharded_in(kindDir, oid):
+    if not data.has_object(oid, repoDir):
       raise errNotFound(errCode, label & " not found: " & oid)
-    let wire = read_wire_sharded_kind(repoDir, kindName, oid)
-    outItems.add(SyncObjectItem(oid: oid, data: base64.encode(wire)))
+    outItems.add(SyncObjectItem(oid: oid, data: base64.encode(data.get_wire_object(oid, repoDir))))
 
 proc handleApiSyncMissing*(state: AppState, req: Request) {.gcsafe.} =
   checkBodyLimit(state, req)
@@ -269,8 +268,7 @@ proc handleApiSyncMissing*(state: AppState, req: Request) {.gcsafe.} =
   var outCommits, outTrees, outBlobs: seq[SyncObjectItem] = @[]
   appendRecordWire(dir, "ref.not_found", "commit", "commits", body.want_commits, outCommits)
   appendRecordWire(dir, "blob.not_found", "tree", "trees", body.want_trees, outTrees)
-  appendMissingWire(dir, dir / "objects", "objects", "blob.not_found", "blob",
-    body.want_blobs, outBlobs)
+  appendBlobWire(dir, "blob.not_found", "blob", body.want_blobs, outBlobs)
 
   respondJson(req, 200, SyncMissingResp(
     commits: outCommits, trees: outTrees, blobs: outBlobs).toJson())
@@ -398,7 +396,7 @@ proc handleApiSyncPush*(state: AppState, req: Request) {.gcsafe.} =
       else:
         for _, history in c.commitContent.pairs:
           for bOid in history:
-            if not (blobPayloads.hasKey(bOid) or has_sharded_in(wb.objectsDir, bOid)):
+            if not (blobPayloads.hasKey(bOid) or sync_has_blob(wb, bOid)):
               raise errBadRequest("input.invalid", "missing blob object: " & bOid)
       for p in c.parents:
         if p.len > 0 and p notin checked:

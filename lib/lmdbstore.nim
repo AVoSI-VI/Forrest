@@ -48,7 +48,7 @@ type
         alive*: bool
 
 const
-    SchemaRevision* = 4'u32
+    SchemaRevision* = 5'u32
     InjectedWriteFail* = -1.cint
     SchemaKey* = "schema"
     FormatMagic = "FRFM"
@@ -265,8 +265,8 @@ when defined(windows):
             ov: ptr WOverlapped): int32 {.importc: "UnlockFileEx", stdcall, dynlib: "kernel32".}
     proc closeHandle(h: pointer): int32 {.importc: "CloseHandle", stdcall, dynlib: "kernel32".}
 
-    proc acquire_resize_lock*(repoDir: string): ResizeLock {.gcsafe.} =
-        let path = storage_dir(repo_canon(repoDir)) / "resize.lock"
+    proc acquire_storage_lock*(repoDir, lockName: string): ResizeLock {.gcsafe.} =
+        let path = storage_dir(repo_canon(repoDir)) / lockName
         createDir(parentDir(path))
         let handle = createFileA(cstring(path), WGenericRead or WGenericWrite,
             WShareRead or WShareWrite, nil, WOpenAlways, WNormal, nil)
@@ -277,6 +277,9 @@ when defined(windows):
             discard closeHandle(handle)
             return
         ResizeLock(ok: true, handle: handle)
+
+    proc acquire_resize_lock*(repoDir: string): ResizeLock {.gcsafe.} =
+        acquire_storage_lock(repoDir, "resize.lock")
 
     proc release_resize_lock*(lock: ResizeLock) {.gcsafe.} =
         if not lock.ok or lock.handle.isNil:
@@ -292,8 +295,8 @@ else:
         LOCK_EX = 2.cint
         LOCK_UN = 8.cint
 
-    proc acquire_resize_lock*(repoDir: string): ResizeLock {.gcsafe.} =
-        let path = storage_dir(repo_canon(repoDir)) / "resize.lock"
+    proc acquire_storage_lock*(repoDir, lockName: string): ResizeLock {.gcsafe.} =
+        let path = storage_dir(repo_canon(repoDir)) / lockName
         createDir(parentDir(path))
         let fd = posix.open(cstring(path), posix.O_RDWR or posix.O_CREAT, Mode(0o644))
         if fd < 0:
@@ -303,11 +306,17 @@ else:
             return
         ResizeLock(ok: true, fd: fd)
 
+    proc acquire_resize_lock*(repoDir: string): ResizeLock {.gcsafe.} =
+        acquire_storage_lock(repoDir, "resize.lock")
+
     proc release_resize_lock*(lock: ResizeLock) {.gcsafe.} =
         if not lock.ok:
             return
         discard flock(lock.fd, LOCK_UN)
         discard posix.close(lock.fd)
+
+proc release_storage_lock*(lock: ResizeLock) {.inline, gcsafe.} =
+    release_resize_lock(lock)
 
 proc write_format_file*(repoDir: string) {.gcsafe.} =
     write_file_atomic(format_path(repo_canon(repoDir)), encode_format())

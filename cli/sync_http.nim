@@ -207,13 +207,13 @@ proc fetch_missing_trees_and_blobs*(baseUrl, token, repoDir: string,
           if e.oid notin visitedTrees and not batch_has_tree(wb, e.oid):
             treeFrontier.incl(e.oid)
         else:
-          if e.oid notin neededBlobs and not has_sharded_in(wb.objectsDir, e.oid):
+          if e.oid notin neededBlobs and not sync_has_blob(wb, e.oid):
             neededBlobs.incl(e.oid)
 
   if neededBlobs.len > 0:
     var blobList = newSeqOfCap[string](neededBlobs.len)
     for bOid in neededBlobs:
-      if bOid.len > 0 and not has_sharded_in(wb.objectsDir, bOid):
+      if bOid.len > 0 and not sync_has_blob(wb, bOid):
         blobList.add(bOid)
     blobList.sort()
     if blobList.len > 0:

@@ -390,6 +390,9 @@ proc lmdb_writer_busy*(repoDir: string): bool {.gcsafe.} =
     let env = lookup_env(repoDir)
     env != nil and env.writerBusy
 
+include lmdbread
+include lmdbapply
+
 proc snapshot_repo*(srcDir, dstDir: string): string {.gcsafe.} =
     let src = repo_canon(srcDir)
     let dst = repo_canon(dstDir)
@@ -414,6 +417,3 @@ proc snapshot_repo*(srcDir, dstDir: string): string {.gcsafe.} =
         result = e.msg
     release_resize_lock(held)
     end_quiesce(env)
-
-include lmdbread
-include lmdbapply

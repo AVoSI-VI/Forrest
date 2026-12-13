@@ -40,3 +40,4 @@ tests/test_head_rows
 tests/test_large_changes
 tests/test_lmdb_store
 tests/test_history_lmdb
+tests/test_blob_store

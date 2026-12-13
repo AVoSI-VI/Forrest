@@ -1,4 +1,4 @@
-import std/[algorithm, os, tables]
+import std/[algorithm, tables]
 
 when defined(posix):
     import std/posix
@@ -7,7 +7,7 @@ when compileOption("threads"):
     import std/[atomics, typedthreads, typetraits]
 
 import ../TYPEDEFS/indexObj
-import ../lib/[indexcodec, repopath, statcache, workerutil]
+import ../lib/[lmdbtxn, repopath, statcache, workerutil]
 
 const
     MaxStageWorkers* = 16
@@ -122,44 +122,6 @@ proc lstat_join_root*(root: cstring, rootLen: int, rel: cstring, relLen: int): E
             joined[pos + i] = if ch == '/': '\\' else: ch
         lstat_entry(joined)
 
-when defined(posix):
-    proc regular_or_link_exists_cstr(path: cstring): bool {.inline, gcsafe.} =
-        var st: Stat
-        stat(path, st) == 0 and not S_ISDIR(st.st_mode)
-
-proc has_object_raw32_cstr*(objectsDir: cstring, objectsDirLen: int,
-        oidRaw: array[32, uint8]): bool {.gcsafe.} =
-    ## Checks `.Forrest/objects/<aa>/<62-hex>` (then legacy `objects/<64-hex>`)
-    ## from a raw 32-byte OID without heap allocations on POSIX.
-    if objectsDir.isNil or objectsDirLen <= 0:
-        return false
-    let needsSep = objectsDir[objectsDirLen - 1] != '/' and objectsDir[objectsDirLen - 1] != '\\'
-    let sepLen = if needsSep: 1 else: 0
-    when defined(posix):
-        if objectsDirLen + sepLen + 65 < 512:
-            var buf: array[512, char]
-            let p = cast[ptr UncheckedArray[char]](addr buf[0])
-            copyMem(addr buf[0], cast[pointer](objectsDir), objectsDirLen)
-            var pos = objectsDirLen
-            if needsSep: p[pos] = '/'; inc pos
-            let hexStart = pos
-            write_hex_bytes(p, pos, oidRaw, 0, 1)
-            p[pos] = '/'; inc pos
-            write_hex_bytes(p, pos, oidRaw, 1, 31)
-            p[pos] = '\0'
-            if regular_or_link_exists_cstr(cast[cstring](addr buf[0])):
-                return true
-            pos = hexStart
-            write_hex_bytes(p, pos, oidRaw, 0, 32)
-            p[pos] = '\0'
-            return regular_or_link_exists_cstr(cast[cstring](addr buf[0]))
-    let baseDir = cstr_to_str(objectsDir, objectsDirLen)
-    let hex = raw32_to_hex(oidRaw)
-    fileExists(baseDir / hex[0 .. 1] / hex[2 .. ^1]) or fileExists(baseDir / hex)
-
-proc has_object_raw32*(objectsDir: string, oidRaw: array[32, uint8]): bool {.inline, gcsafe.} =
-    objectsDir.len > 0 and has_object_raw32_cstr(objectsDir.cstring, objectsDir.len, oidRaw)
-
 proc last_slash_pos(s: string): int {.inline, gcsafe.} =
     for i in countdown(s.len - 1, 0):
         if s[i] == '/' or s[i] == '\\': return i
@@ -263,13 +225,13 @@ proc eval_tracked_slot(slot: var TrackedScanSlot, root: cstring, rootLen: int,
     else:
         slot.outcome = scanNeedHash
 
-proc eval_add_slot(slot: var AddScanSlot, objectsDir: cstring, objectsDirLen: int,
+proc eval_add_slot(slot: var AddScanSlot, txn: pointer, dbi: cuint,
         writtenSec: int64, writtenNsec: int32) {.inline, gcsafe.} =
     let st = lstat_full_cstr(slot.nativePtr, int(slot.nativeLen))
     slot.st = st
     if slot.hasStat and (not is_racy_ts(writtenSec, writtenNsec, st)) and
             stat_entry_matches(slot.scEntry, st) and
-            has_object_raw32_cstr(objectsDir, objectsDirLen, slot.scEntry.oidRaw):
+            probe_has_raw(txn, dbi, slot.scEntry.oidRaw) == 1:
         if slot.hasHeadEntry and (not slot.inIndexOrConflict) and
                 slot.scEntry.oidRaw == slot.headOidRaw and
                 slot.scEntry.modeByte == slot.headModeByte:
@@ -310,8 +272,7 @@ when compileOption("threads"):
             count: int
             nextIdx: ptr Atomic[int]
             chunkSize: int
-            objectsDir: cstring
-            objectsDirLen: int
+            probe: BlobProbe
             writtenSec: int64
             writtenNsec: int32
 
@@ -341,12 +302,14 @@ when compileOption("threads"):
                     arg.useJoinRoot, arg.writtenSec, arg.writtenNsec)
 
     proc add_worker_proc(arg: AddWorkerArg) {.thread, gcsafe.} =
+        let txn = begin_probe_txn(arg.probe)
         while true:
             let start = arg.nextIdx[].fetchAdd(arg.chunkSize)
             if start >= arg.count: break
             for i in start ..< min(start + arg.chunkSize, arg.count):
-                eval_add_slot(arg.slots[i], arg.objectsDir, arg.objectsDirLen,
+                eval_add_slot(arg.slots[i], txn, arg.probe.dbi,
                     arg.writtenSec, arg.writtenNsec)
+        end_probe_txn(txn)
 
 proc resolve_blocked_dirs*(t: DirAncestryTable, worktree: string,
         maxWorkers: int = 0): seq[bool] =
@@ -408,14 +371,15 @@ proc parallel_scan_tracked*(slots: var seq[TrackedScanSlot], worktree: string,
     for i in 0 ..< n:
         eval_tracked_slot(slots[i], rootCstr, worktree.len, useJoinRoot, writtenSec, writtenNsec)
 
-proc parallel_precheck_add*(slots: var seq[AddScanSlot], objectsDir: string,
+proc parallel_precheck_add*(slots: var seq[AddScanSlot], repoDir: string,
         writtenSec: int64, writtenNsec: int32, maxWorkers: int = 0) =
     let n = slots.len
     if n == 0: return
-    let objCstr = if objectsDir.len > 0: objectsDir.cstring else: nil
+    let probe = open_blob_probe(repoDir)
     let workers = effective_worker_count(n, maxWorkers, ParallelLstatMin)
     when compileOption("threads"):
         if workers > 1:
+            pin_blob_readers(repoDir, workers)
             var nextIdx: Atomic[int]
             nextIdx.store(0)
             let chunkSize = clamp(n div (workers * 8), 16, 512)
@@ -424,9 +388,13 @@ proc parallel_precheck_add*(slots: var seq[AddScanSlot], objectsDir: string,
             for w in 0 ..< workers:
                 createThread(threads[w], add_worker_proc, AddWorkerArg(
                     slots: slotsPtr, count: n, nextIdx: addr nextIdx, chunkSize: chunkSize,
-                    objectsDir: objCstr, objectsDirLen: objectsDir.len,
-                    writtenSec: writtenSec, writtenNsec: writtenNsec))
+                    probe: probe, writtenSec: writtenSec, writtenNsec: writtenNsec))
             joinThreads(threads)
+            unpin_blob_readers(repoDir, workers)
             return
+    pin_blob_readers(repoDir, 1)
+    let txn = begin_probe_txn(probe)
     for i in 0 ..< n:
-        eval_add_slot(slots[i], objCstr, objectsDir.len, writtenSec, writtenNsec)
+        eval_add_slot(slots[i], txn, probe.dbi, writtenSec, writtenNsec)
+    end_probe_txn(txn)
+    unpin_blob_readers(repoDir, 1)

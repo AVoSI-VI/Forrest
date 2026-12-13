@@ -32,7 +32,7 @@ proc copy_missing_tree_local(srcRepo: string, dstBatch: var SyncWriteBatch, tree
     if e.kind == TreeKindDir:
       copy_missing_tree_local(srcRepo, dstBatch, e.oid, copiedTrees, copiedBlobs)
     else:
-      if not has_sharded_in(dstBatch.objectsDir, e.oid):
+      if not sync_has_blob(dstBatch, e.oid):
         let bWire = data.get_wire_object(e.oid, srcRepo)
         write_sync_blob(dstBatch, e.oid, bWire, decode_object(bWire))
         inc copiedBlobs
@@ -103,7 +103,7 @@ proc sync_fetch_local*(repoDir, remoteName, target, branchFilter: string): SyncF
     else:
       for _, history in cObj.commitContent.pairs:
         for bOid in history:
-          if not has_sharded_in(wb.objectsDir, bOid):
+          if not sync_has_blob(wb, bOid):
             let bWire = data.get_wire_object(bOid, srcRepo)
             write_sync_blob(wb, bOid, bWire, decode_object(bWire))
             inc result.fetchedBlobs
@@ -392,7 +392,7 @@ proc sync_push*(repoDir, remoteName, branchArg, explicitToken: string,
         else:
           for _, hist in cObj.commitContent.pairs:
             for bOid in hist:
-              if not has_sharded_in(wb.objectsDir, bOid):
+              if not sync_has_blob(wb, bOid):
                 let bWire = data.get_wire_object(bOid, repoDir)
                 write_sync_blob(wb, bOid, bWire, decode_object(bWire))
     let pushed = flush_sync_batch(wb)

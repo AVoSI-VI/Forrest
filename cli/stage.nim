@@ -248,7 +248,7 @@ proc add_paths*(paths: seq[string]) =
             headOidRaw: (if hIdx >= 0: ht.entries[hIdx].oidRaw else: default(array[32, uint8])),
             inIndexOrConflict: (index.len > 0 and index.hasKey(item.key)) or
                 (conflictSet.len > 0 and item.key in conflictSet))
-    parallel_precheck_add(slots, batch.objectsDir, cache.writtenSec, cache.writtenNsec)
+    parallel_precheck_add(slots, batch.repoDir, cache.writtenSec, cache.writtenNsec)
     var coldIndices: seq[int] = @[]
     for i in 0 ..< pending.len:
         case slots[i].outcome
