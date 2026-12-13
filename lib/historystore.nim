@@ -1,12 +1,12 @@
 import std/[algorithm, os, sets, strutils, tables]
 
 when compileOption("threads"):
-    import std/[atomics, cpuinfo, typedthreads, typetraits]
+    import std/[atomics, typedthreads, typetraits]
 
 import jsony
 
 import ../TYPEDEFS/[commitObj, indexObj]
-import filehasher, indexcodec, objectcodec, repopath, serializeinteractions, treestore
+import filehasher, indexcodec, objectcodec, repopath, serializeinteractions, treestore, workerutil
 
 const
     HistoryParallelMinOps* = 64
@@ -272,14 +272,7 @@ when compileOption("threads"):
                     slot.errLen = copy_err_fixed(slot.errBuf, e.msg)
 
 proc history_worker_count(opCount: int, maxWorkers: int = 0): int =
-    when compileOption("threads"):
-        if opCount < HistoryParallelMinOps:
-            return 1
-        let cap = if maxWorkers > 0: min(maxWorkers, MaxHistoryWorkers)
-                  else: clamp(countProcessors(), 1, MaxHistoryWorkers)
-        min(max(1, cap), opCount)
-    else:
-        discard opCount; discard maxWorkers; 1
+    worker_count(opCount, maxWorkers, HistoryParallelMinOps, MaxHistoryWorkers)
 
 proc has_duplicate_paths(ops: seq[HistoryWriteOp]): bool =
     var seen = initHashSet[string](max(16, ops.len))

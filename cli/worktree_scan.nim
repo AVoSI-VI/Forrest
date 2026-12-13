@@ -4,10 +4,10 @@ when defined(posix):
     import std/posix
 
 when compileOption("threads"):
-    import std/[atomics, cpuinfo, typedthreads, typetraits]
+    import std/[atomics, typedthreads, typetraits]
 
 import ../TYPEDEFS/indexObj
-import ../lib/[indexcodec, repopath, statcache]
+import ../lib/[indexcodec, repopath, statcache, workerutil]
 
 const
     MaxStageWorkers* = 16
@@ -64,15 +64,10 @@ type
 
 proc effective_worker_count*(taskCount: int, maxWorkers: int = 0,
         minTasks: int = ParallelMinTasks): int =
-    when compileOption("threads"):
-        let threshold = if maxWorkers > 0: ParallelMinTasks else: minTasks
-        if taskCount < threshold: return 1
-        let cap = if maxWorkers > 0: min(maxWorkers, MaxStageWorkers)
-                  else: clamp(countProcessors(), 1, MaxStageWorkers)
-        min(max(1, cap), taskCount)
-    else:
-        discard taskCount; discard maxWorkers; discard minTasks
-        1
+    ## When `maxWorkers > 0`, the floor drops to `ParallelMinTasks` so tests can
+    ## force a pool on small inputs. `maxWorkers == 0` keeps `minTasks`.
+    let threshold = if maxWorkers > 0: ParallelMinTasks else: minTasks
+    worker_count(taskCount, maxWorkers, threshold, MaxStageWorkers)
 
 proc sort_index_entries*(index: Table[string, IndexEntry]): seq[SortedIndexEntry] =
     result = newSeqOfCap[SortedIndexEntry](index.len)

@@ -396,3 +396,22 @@ suite "Phase 16 Merkle trees & sharded histories":
     let planted = "ab".repeat(32)
     writeFile(repo / "trees" / planted, "not-a-tree")
     check init_tree_write_batch(repo).hasLegacyFlat
+
+  test "one worker and eight workers build the same wide tree":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repo = dir / ".Forrest"
+    var batch = init_tree_write_batch(repo)
+    let oid = hash_contents_for_OID("wide-leaf\n")
+    var idx = initTable[string, IndexEntry]()
+    for i in 0 ..< 20:
+      let name = "d" & align($i, 2, '0') & "/f.txt"
+      idx["./" & name] = IndexEntry(action: actionAdd, oid: oid, mode: modeRegular)
+    let one = apply_index_to_tree(repo, batch, "", idx, maxWorkers = 1)
+    var batch2 = init_tree_write_batch(repo)
+    let many = apply_index_to_tree(repo, batch2, "", idx, maxWorkers = 8)
+    check one.error.len == 0 and many.error.len == 0
+    check one.oid == many.oid
+    check one.changes == many.changes
+    check one.changes.len == 20

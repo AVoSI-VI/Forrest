@@ -1,7 +1,7 @@
 import std/[httpclient, json, os, strutils, tables, unittest]
 
 import scale_helpers
-import ../TYPEDEFS/commitObj
+import ../TYPEDEFS/[commitObj, indexObj]
 import ../cli/data
 import ../lib/[diffengine, filehasher, headcache, indexcodec, repopath, serializeinteractions, treestore]
 
@@ -322,3 +322,67 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check stPulled.exitCode == 0
     check "  modified:" notin stPulled.output
     check "  deleted:" notin stPulled.output
+
+  test "parallel bottom-up commits match one worker across deep scattered directories":
+    let dir = makeSandbox()
+    defer: remove_dir_safe(dir)
+    check go(dir, "init").exitCode == 0
+    let repo = dir / ".Forrest"
+    let shared = hash_contents_for_OID("identical-subtree\n")
+    var idx = initTable[string, IndexEntry]()
+    for i in 0 ..< 2000:
+      let path = "./g" & align($i, 4, '0') & "/a/b/c/d/e/f.txt"
+      idx[path] = IndexEntry(action: actionAdd, oid: shared, mode: modeRegular)
+    var batch1 = init_tree_write_batch(repo)
+    let one = apply_index_to_tree(repo, batch1, "", idx, maxWorkers = 1)
+    var batch8 = init_tree_write_batch(repo)
+    let many = apply_index_to_tree(repo, batch8, "", idx, maxWorkers = 8)
+    check one.error.len == 0 and many.error.len == 0
+    check one.oid == many.oid
+    check one.changes == many.changes
+    check one.changes.len == 2000
+    for path in walkDirRec(repo / "trees"):
+      check ".tmp." notin extractFilename(path)
+
+    var drop = initTable[string, IndexEntry]()
+    for path in idx.keys:
+      drop[path] = IndexEntry(action: actionDelete, oid: "", mode: "")
+    var batchDrop = init_tree_write_batch(repo)
+    let gone = apply_index_to_tree(repo, batchDrop, one.oid, drop, maxWorkers = 8)
+    check gone.error.len == 0
+    check gone.oid == empty_tree_oid()
+    check gone.changes.len == 2000
+
+    var clash = initTable[string, IndexEntry]()
+    for i in 0 ..< 20:
+      clash["./s" & align($i, 2, '0') & "/keep.txt"] = IndexEntry(
+        action: actionAdd, oid: shared, mode: modeRegular)
+    clash["./s00/keep.txt/child.txt"] = IndexEntry(
+      action: actionAdd, oid: shared, mode: modeRegular)
+    var batchClash1 = init_tree_write_batch(repo)
+    let bad1 = apply_index_to_tree(repo, batchClash1, "", clash, maxWorkers = 1)
+    var batchClash8 = init_tree_write_batch(repo)
+    let bad8 = apply_index_to_tree(repo, batchClash8, "", clash, maxWorkers = 8)
+    check bad1.error == "path conflicts with directory: ./s00/keep.txt"
+    check bad8.error == bad1.error
+    check bad1.oid.len == 0 and bad8.oid.len == 0
+
+    var fileBase = initTable[string, IndexEntry]()
+    for i in 0 ..< 20:
+      fileBase["./p" & align($i, 2, '0') & "/item"] = IndexEntry(
+        action: actionAdd, oid: shared, mode: modeRegular)
+    var batchFile = init_tree_write_batch(repo)
+    let fileTree = apply_index_to_tree(repo, batchFile, "", fileBase, collectChanges = false, maxWorkers = 1)
+    check fileTree.error.len == 0
+    var nest = initTable[string, IndexEntry]()
+    for i in 0 ..< 20:
+      nest["./p" & align($i, 2, '0') & "/extra.txt"] = IndexEntry(
+        action: actionAdd, oid: shared, mode: modeRegular)
+    nest["./p00/item/child.txt"] = IndexEntry(action: actionAdd, oid: shared, mode: modeRegular)
+    var batchNest1 = init_tree_write_batch(repo)
+    let nest1 = apply_index_to_tree(repo, batchNest1, fileTree.oid, nest, maxWorkers = 1)
+    var batchNest8 = init_tree_write_batch(repo)
+    let nest8 = apply_index_to_tree(repo, batchNest8, fileTree.oid, nest, maxWorkers = 8)
+    check nest1.error == "path conflicts with file ancestor: ./p00/item"
+    check nest8.error == nest1.error
+    check nest1.changes.len == 0 and nest8.changes.len == 0

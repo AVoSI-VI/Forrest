@@ -4,14 +4,10 @@ when compileOption("threads"):
     import std/[atomics, typedthreads, typetraits]
 
 import data, worktree_scan
-import ../lib/[filehasher, indexcodec, repopath, statcache]
+import ../lib/[filehasher, indexcodec, repopath, statcache, workerutil]
 import ../TYPEDEFS/indexObj
 
 export MaxStageWorkers, effective_worker_count
-
-const
-    WorkerErrMax = 256
-    MaxRecordedWorkerErrs = 64
 
 type
     StageTask* = object
@@ -55,14 +51,9 @@ when compileOption("threads"):
             isSymlink: bool
             errIdx: int16
 
-        StageErrTable = object
-            nextErr: Atomic[int]
-            lens: array[MaxRecordedWorkerErrs, uint16]
-            bufs: array[MaxRecordedWorkerErrs, array[WorkerErrMax, char]]
-
         StageWorkerArg = object
             slots: ptr UncheckedArray[WorkerSlot]
-            errs: ptr StageErrTable
+            errs: ptr PodErrTable
             coldCount: int
             nextIdx: ptr Atomic[int]
             chunkSize: int
@@ -75,26 +66,11 @@ when compileOption("threads"):
         doAssert supportsCopyMem(WorkerSlot)
         doAssert supportsCopyMem(StageWorkerArg)
 
-    proc record_worker_err(errs: ptr StageErrTable, msg: string): int16 {.inline, gcsafe.} =
-        let slot = errs[].nextErr.fetchAdd(1)
-        if slot >= MaxRecordedWorkerErrs:
-            return -2'i16
-        let n = min(msg.len, WorkerErrMax)
-        if n > 0:
-            copyMem(addr errs[].bufs[slot][0], unsafeAddr msg[0], n)
-        errs[].lens[slot] = uint16(n)
-        int16(slot)
+    proc read_stage_err(errs: PodErrTable, idx: int16, fallbackPath: string): string {.inline.} =
+        let msg = read_pod_err(errs, idx)
+        if msg.len == 0: "cannot read " & fallbackPath else: msg
 
-    proc read_worker_err(errs: StageErrTable, idx: int16, fallbackPath: string): string {.inline.} =
-        if idx < 0'i16:
-            return "cannot read " & fallbackPath
-        let n = int(errs.lens[int(idx)])
-        if n <= 0:
-            return "cannot read " & fallbackPath
-        result = newString(n)
-        copyMem(addr result[0], unsafeAddr errs.bufs[int(idx)][0], n)
-
-    proc process_worker_slot(slot: var WorkerSlot, errs: ptr StageErrTable,
+    proc process_worker_slot(slot: var WorkerSlot, errs: ptr PodErrTable,
             objectsDir: string, compressOn: bool, pid, workerId, seqNo: int) {.gcsafe.} =
         let nativePath = $slot.native
         let target = openable_path(nativePath)
@@ -105,13 +81,13 @@ when compileOption("threads"):
             contents = entry.data
             mode = entry.mode
         except CatchableError as e:
-            slot.errIdx = record_worker_err(errs, "cannot read " & nativePath & ": " & e.msg)
+            slot.errIdx = record_pod_err(errs, "cannot read " & nativePath & ": " & e.msg)
             return
         let oid = hash_contents_for_OID(contents)
         try:
             write_object_direct(objectsDir, oid, contents, compressOn, pid, workerId, seqNo)
         except CatchableError as e:
-            slot.errIdx = record_worker_err(errs, e.msg)
+            slot.errIdx = record_pod_err(errs, e.msg)
             return
         slot.hasOid = hex_to_raw32(oid, slot.oidRaw)
         slot.isSymlink = is_symlink_mode(mode)
@@ -142,8 +118,8 @@ proc hash_cold_worktree_entries*(tasks: var seq[StageTask], coldIndices: seq[int
             var slots = newSeq[WorkerSlot](coldCount)
             for pos, taskIdx in coldIndices:
                 slots[pos] = WorkerSlot(native: tasks[taskIdx].native.cstring, errIdx: -1'i16)
-            var errs: StageErrTable
-            errs.nextErr.store(0)
+            var errs: PodErrTable
+            reset_pod_err(errs)
             var nextIdx: Atomic[int]
             nextIdx.store(0)
             let chunkSize = clamp(coldCount div (workers * 4), 1, 32)
@@ -158,7 +134,7 @@ proc hash_cold_worktree_entries*(tasks: var seq[StageTask], coldIndices: seq[int
             joinThreads(threads)
             for pos, taskIdx in coldIndices:
                 if slots[pos].errIdx != -1'i16:
-                    tasks[taskIdx].error = read_worker_err(errs, slots[pos].errIdx, tasks[taskIdx].native)
+                    tasks[taskIdx].error = read_stage_err(errs, slots[pos].errIdx, tasks[taskIdx].native)
                 elif slots[pos].hasOid:
                     tasks[taskIdx].oid = raw32_to_hex(slots[pos].oidRaw)
                     tasks[taskIdx].mode = if slots[pos].isSymlink: modeSymlink else: modeRegular
