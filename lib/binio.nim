@@ -120,6 +120,22 @@ proc put_str_u32*(buf: var string, s: string) {.inline, gcsafe.} =
     put_u32(buf, uint32(s.len))
     buf.add(s)
 
+proc encode_mode_oid*(modeByte: uint8, oidRaw: array[32, uint8]): string {.gcsafe.} =
+    ## 33-byte payload: mode byte, then the raw OID. Shared by histories and the HEAD cache.
+    result = newString(33)
+    result[0] = chr(modeByte)
+    copyMem(addr result[1], unsafeAddr oidRaw[0], 32)
+
+proc decode_mode_oid*(val: string): tuple[ok: bool, modeByte: uint8, oidRaw: array[32, uint8]] {.gcsafe.} =
+    if val.len != 33:
+        return
+    let b = uint8(val[0])
+    if b != ModeByteRegular and b != ModeByteSymlink:
+        return
+    result.modeByte = b
+    copyMem(addr result.oidRaw[0], unsafeAddr val[1], 32)
+    result.ok = true
+
 proc put_raw32*(buf: var string, raw: array[32, uint8]) {.inline, gcsafe.} =
     let prev = buf.len
     buf.setLen(prev + 32)

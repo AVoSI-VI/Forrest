@@ -34,6 +34,39 @@ proc close_scan(env: LmdbEnv, txn, cursor: pointer) =
     if not env.isNil:
         release_reader(env)
 
+proc scan_each(cursor: pointer, body: proc(key, val: string): string {.gcsafe.}): string {.gcsafe.} =
+    var k, d: MdbVal
+    var step = mdb_cursor_get(cursor, addr k, addr d, MDB_FIRST)
+    while step == MDB_SUCCESS:
+        let key = take_val(k)
+        let val = take_val(d)
+        let err = body(key, val)
+        if err.len > 0:
+            return err
+        step = mdb_cursor_get(cursor, addr k, addr d, MDB_NEXT)
+    if step != MDB_NOTFOUND and step != MDB_SUCCESS:
+        return lmdb_error(step)
+
+proc view_each*(view: LmdbView, db: DbKind,
+        body: proc(key, val: string): string {.gcsafe.}): string {.gcsafe.} =
+    ## Copies each pair out before `body` runs. `body` returns an error to stop.
+    if view.txn.isNil or view.env == nil or not view.env.dbReady[db]:
+        return MsgIncomplete
+    var cursor: pointer
+    let oc = mdb_cursor_open(view.txn, view.env.dbis[db], addr cursor)
+    if oc != MDB_SUCCESS:
+        return lmdb_error(oc)
+    defer: mdb_cursor_close(cursor)
+    scan_each(cursor, body)
+
+proc lmdb_each*(repoDir: string, db: DbKind,
+        body: proc(key, val: string): string {.gcsafe.}): string {.gcsafe.} =
+    let opened = open_scan(repoDir, db)
+    if opened.err.len > 0:
+        return opened.err
+    result = scan_each(opened.cursor, body)
+    close_scan(opened.env, opened.txn, opened.cursor)
+
 proc lmdb_pairs*(repoDir: string, db: DbKind): tuple[rows: seq[tuple[key, val: string]], err: string] {.gcsafe.} =
     let opened = open_scan(repoDir, db)
     if opened.err.len > 0:

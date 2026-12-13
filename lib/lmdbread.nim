@@ -1,8 +1,15 @@
 ## Included by lmdbtxn. Short read transactions and copied-out values.
 
-type LmdbView* = object
-    env*: LmdbEnv
-    txn*: pointer
+type
+    LmdbWriteState* = ref object
+        rc*: cint
+        touched*: int
+        bytes*: int64
+
+    LmdbView* = object
+        env*: LmdbEnv
+        txn*: pointer
+        writeState*: LmdbWriteState
 
 proc lmdb_get*(repoDir: string, db: DbKind, key: string): tuple[found: bool, val, err: string] {.gcsafe.} =
     let env = lookup_env(repoDir)

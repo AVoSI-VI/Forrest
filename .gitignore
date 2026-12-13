@@ -36,6 +36,7 @@ tests/test_merkle_trees
 tests/test_scale_bench
 tests/test_delta_commit
 tests/test_headcache
+tests/test_head_rows
 tests/test_large_changes
 tests/test_lmdb_store
 tests/test_history_lmdb

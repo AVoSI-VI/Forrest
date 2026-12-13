@@ -7,6 +7,18 @@ import ../lib/[diffengine, filehasher, headcache, historystore, indexcodec, repo
 
 ensureBinariesBuilt(needWeb = true)
 
+proc assertHeadParity(repo, treeOid: string) =
+  check not fileExists(repo / "serialized" / "headtree.bin")
+  check headtree_header_matches(repo, treeOid)
+  let cached = try_load_headtree(repo, treeOid)
+  check cached.hit
+  let fresh = build_headtree_from_tree(repo, treeOid)
+  check cached.tree.entries.len == fresh.entries.len
+  for i in 0 ..< fresh.entries.len:
+    check cached.tree.entries[i].path == fresh.entries[i].path
+    check cached.tree.entries[i].oidRaw == fresh.entries[i].oidRaw
+    check cached.tree.entries[i].modeByte == fresh.entries[i].modeByte
+
 proc populateLargeRepo(dir: string, withSymlinks: bool): tuple[
     totalEntries, regularFiles: int, bigFileRel: string] =
   ## Builds a nested 3,300+ file repository:
@@ -106,8 +118,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check c0Obj.changedCount == pop.totalEntries
     check c0Obj.changes.len == 0
     check get_commit_objects(c0Oid, repo).len < 1024
-    check headtree_header_matches(repo, c0Obj.treeOid)
-    check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c0Obj.treeOid))
+    assertHeadParity(repo, c0Obj.treeOid)
     check history_path_count(repo) == 0
     check not dirExists(repo / "histories")
     let treesAfterC0 = count_tree_records(repo)
@@ -155,8 +166,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     check c1Obj.changedCount == clusteredDirty
     check c1Obj.changes.len == 0 # > MaxInlineCommitChanges (1024)
     check get_commit_objects(c1Oid, repo).len < 1024
-    check headtree_header_matches(repo, c1Obj.treeOid)
-    check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c1Obj.treeOid))
+    assertHeadParity(repo, c1Obj.treeOid)
     # Untouched `pkgs/*` (91 Merkle tree nodes) are reused completely:
     # only root + cluster + cluster/deep + 5 mod_XX = 8 new Merkle tree nodes!
     let treesAfterC1 = count_tree_records(repo)
@@ -212,8 +222,7 @@ suite "Phase 21 multi-thousand-change CI stress & half-million-file hot-path inv
     let c2Oid = c2Res.output.strip()
     let c2Obj = load_commit_obj(c2Oid, repo)
     check c2Obj.changedCount == scatteredDirty
-    check headtree_header_matches(repo, c2Obj.treeOid)
-    check readFile(headtree_path(repo)) == encode_headtree_bin(build_headtree_from_tree(repo, c2Obj.treeOid))
+    assertHeadParity(repo, c2Obj.treeOid)
     # Scattered across all 30 pkgs x 2 layers: root + pkgs + 30 pkg_XX + 60 layer_Y = 92 trees
     let treesAfterC2 = count_tree_records(repo)
     check (treesAfterC2 - treesAfterC1) == 92

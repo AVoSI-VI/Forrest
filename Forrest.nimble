@@ -45,4 +45,5 @@ task test, "Build both binaries and run the CLI and web test suites":
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_scale_bench.nim"
   exec "nim c -r --hints:off --threads:on tests/test_delta_commit.nim"
   exec "nim c -r --hints:off --threads:on tests/test_headcache.nim"
+  exec "nim c -r --hints:off --threads:on tests/test_head_rows.nim"
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_large_changes.nim"

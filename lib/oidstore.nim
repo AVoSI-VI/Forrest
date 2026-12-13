@@ -20,6 +20,18 @@ proc record_read_active*(): bool {.inline, gcsafe.} =
 proc current_record_view*(): LmdbView {.inline, gcsafe.} =
     readView
 
+proc borrow_record_view*(view: LmdbView, body: proc() {.gcsafe.}): string {.gcsafe.} =
+    ## Runs `body` against an already-open transaction. Refuses a nested read.
+    if readDepth > 0:
+        return "head publish inside a read transaction"
+    readView = view
+    readDepth = 1
+    try:
+        body()
+    finally:
+        readDepth = 0
+        readView = LmdbView()
+
 proc raw_oid_key*(oid: string): tuple[ok: bool, key: string] {.gcsafe.} =
     var raw: array[32, uint8]
     if not hex_to_raw32(oid, raw):

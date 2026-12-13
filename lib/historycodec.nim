@@ -48,19 +48,15 @@ proc encode_revision(oid, mode: string): tuple[val, err: string] {.gcsafe.} =
     var raw: array[32, uint8]
     if not hex_to_raw32(oid, raw):
         return ("", "invalid oid")
-    result.val = newString(32)
-    copyMem(addr result.val[0], unsafeAddr raw[0], 32)
-    put_u8(result.val, mode_to_byte(mode))
+    (encode_mode_oid(mode_to_byte(mode), raw), "")
 
 proc decode_revision(val: string): tuple[oid, mode, err: string] {.gcsafe.} =
     if val.len != 33:
         return ("", "", "truncated history revision")
-    let b = uint8(val[32])
-    if b != ModeByteRegular and b != ModeByteSymlink:
+    let dec = decode_mode_oid(val)
+    if not dec.ok:
         return ("", "", "invalid history mode")
-    var raw: array[32, uint8]
-    copyMem(addr raw[0], unsafeAddr val[0], 32)
-    (raw32_to_hex(raw), byte_to_mode(b), "")
+    (raw32_to_hex(dec.oidRaw), byte_to_mode(dec.modeByte), "")
 
 proc read_one*(view: LmdbView, digest: string, index: uint32): tuple[oid, mode, err: string] {.gcsafe.} =
     let got = view_fetch(view, dbHistories, revision_key(digest, index))

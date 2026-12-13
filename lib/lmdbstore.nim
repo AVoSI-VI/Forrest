@@ -44,10 +44,11 @@ type
         failGrows*: int
         failWrites*: int
         pauseMs*: int
+        maxKey*: int
         alive*: bool
 
 const
-    SchemaRevision* = 3'u32
+    SchemaRevision* = 4'u32
     InjectedWriteFail* = -1.cint
     SchemaKey* = "schema"
     FormatMagic = "FRFM"
@@ -141,6 +142,11 @@ proc lookup_env*(repoDir: string): LmdbEnv {.gcsafe.} =
             if canon in reg and reg[canon].alive:
                 result = reg[canon]
 
+proc lmdb_max_key*(repoDir: string): int {.gcsafe.} =
+    ## Native LMDB key limit for this environment. 511 on the vendored build.
+    let env = lookup_env(repoDir)
+    if env.isNil or env.maxKey < 2: 511 else: env.maxKey
+
 proc register_env*(env: LmdbEnv): LmdbEnv {.gcsafe.} =
     ## Publishes `env` unless this process already has one for the path.
     {.cast(gcsafe).}:
@@ -203,9 +209,12 @@ proc open_raw_env*(dir: string, mapSize: uint64, setSize: bool): tuple[env: Lmdb
     var stat: MdbStat
     if mdb_env_stat(handle, addr stat) == MDB_SUCCESS and stat.ms_psize > 0:
         page = uint64(stat.ms_psize)
+    var maxKey = int(mdb_env_get_maxkeysize(handle))
+    if maxKey < 2:
+        maxKey = 511
     let opened = LmdbEnv(canon: canon, handle: handle, alive: true,
         mapSize: if info.me_mapsize > 0: uint64(info.me_mapsize) else: mapSize,
-        pageSize: page)
+        pageSize: page, maxKey: maxKey)
     initLock(opened.gate)
     initCond(opened.cond)
     (opened, "")

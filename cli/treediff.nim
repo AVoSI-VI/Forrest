@@ -361,9 +361,9 @@ proc replay_commit_histories*(repoDir: string, commitOids: seq[string]) {.gcsafe
 proc refresh_headtree_from_diffs*(repoDir, oldTreeOid, newTreeOid: string,
         diffs: openArray[TreeDiffEntry], oldWasEmpty: bool = false,
         materialize: bool = true): HeadTree {.discardable, gcsafe.} =
-    ## Incrementally updates `.Forrest/serialized/headtree.bin` from `diff_commits`
+    ## Incrementally updates the LMDB `headtree` rows from `diff_commits`
     ## output without re-walking Merkle trees. Entries are loaded only when
-    ## `materialize` is set; discard callers pass `false` to skip that decode.
+    ## `materialize` is set; discard callers pass `false` to skip that scan.
     if newTreeOid.len == 0 or is_bare_repo(repoDir):
         return HeadTree()
     var deltas = newSeqOfCap[HeadTreeDelta](diffs.len)

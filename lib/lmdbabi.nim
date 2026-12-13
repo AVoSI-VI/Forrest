@@ -48,6 +48,9 @@ const
     MDB_CREATE* = 0x40000.cuint
     MDB_RESERVE* = 0x10000.cuint
     MDB_NOOVERWRITE* = 0x10.cuint
+    # Same numeric value as MDB_RDONLY, but this flag is only for mdb_put.
+    MDB_APPEND* = 0x20000.cuint
+    MDB_BAD_VALSIZE* = -30781.cint
     MDB_FIRST* = 0.cint
     MDB_NEXT* = 8.cint
     MDB_SET_RANGE* = 17.cint
@@ -62,10 +65,12 @@ proc mdb_env_close*(env: pointer) {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_copy*(env: pointer, path: cstring): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_stat*(env: pointer, stat: ptr MdbStat): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_env_info*(env: pointer, info: ptr MdbEnvInfo): cint {.importc, cdecl, header: "lmdb.h".}
+proc mdb_env_get_maxkeysize*(env: pointer): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_txn_begin*(env, parent: pointer, flags: cuint, txn: ptr pointer): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_txn_commit*(txn: pointer): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_txn_abort*(txn: pointer) {.importc, cdecl, header: "lmdb.h".}
 proc mdb_dbi_open*(txn: pointer, name: cstring, flags: cuint, dbi: ptr cuint): cint {.importc, cdecl, header: "lmdb.h".}
+proc mdb_drop*(txn: pointer, dbi: cuint, del: cint): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_get*(txn: pointer, dbi: cuint, key, data: ptr MdbVal): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_put*(txn: pointer, dbi: cuint, key, data: ptr MdbVal, flags: cuint): cint {.importc, cdecl, header: "lmdb.h".}
 proc mdb_del*(txn: pointer, dbi: cuint, key, data: ptr MdbVal): cint {.importc, cdecl, header: "lmdb.h".}
