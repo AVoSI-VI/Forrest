@@ -1,20 +1,44 @@
 import std/[algorithm, os, strutils, tables]
 
-import ../lib/[historystore, repopath, serializeinteractions, statcache, treestore]
+import ../lib/[historystore, lmdbtxn, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 import ./[base, commitbase, data, remote, sync]
+
+proc local_source_error(target: string): string =
+    if target.len == 0 or is_http_remote(target) or not dirExists(target):
+        return ""
+    repo_support_error(target)
+
+proc copy_local_repo(target, repo: string) =
+    let err = snapshot_repo(target, repo)
+    if err.len > 0:
+        echo err
+        quit(QuitFailure)
 
 proc resolve_clone_target(remoteRepoTag: string): tuple[repo, alias, target, error: string] =
     var repo = find_repo_dir()
     if repo.len > 0:
         let remotes = remote.list_remotes(repo)
         if remotes.hasKey(remoteRepoTag):
-            return (repo, remoteRepoTag, remotes[remoteRepoTag], "")
+            let target = remotes[remoteRepoTag]
+            let err = local_source_error(target)
+            if err.len > 0:
+                return ("", "", "", err)
+            return (repo, remoteRepoTag, target, "")
         if is_http_remote(remoteRepoTag) or dirExists(remoteRepoTag):
+            let err = local_source_error(remoteRepoTag)
+            if err.len > 0:
+                return ("", "", "", err)
             return (repo, "origin", remoteRepoTag, "")
         return ("", "", "", "remote does not exist: " & remoteRepoTag)
     if is_http_remote(remoteRepoTag) or dirExists(remoteRepoTag):
-        data.initialize_repo()
+        let err = local_source_error(remoteRepoTag)
+        if err.len > 0:
+            return ("", "", "", err)
+        try:
+            data.initialize_repo()
+        except CatchableError as e:
+            return ("", "", "", e.msg)
         repo = find_repo_dir()
         return (repo, "origin", remoteRepoTag, "")
     ("", "", "", "not a Forrest repository")
@@ -43,7 +67,7 @@ proc clone_repo*(remoteRepoTag: string, token: string = "") =
             quit(QuitFailure)
         base.read_tree(resolved.repo)
         return
-    copyDir(resolved.target, resolved.repo)
+    copy_local_repo(resolved.target, resolved.repo)
     base.read_tree(resolved.repo)
 
 proc clone_file_full*(remoteRepoTag: string, fileAndPath: string, token: string = "") =
@@ -60,7 +84,7 @@ proc clone_file_full*(remoteRepoTag: string, fileAndPath: string, token: string 
         base.write_clone_file(fileAndPath, resolved.repo)
         remote.set_remote("parent", resolved.target, resolved.repo)
         return
-    copyDir(resolved.target, resolved.repo)
+    copy_local_repo(resolved.target, resolved.repo)
     base.write_clone_file(fileAndPath, resolved.repo)
     remote.set_remote("parent", resolved.target, resolved.repo)
 
@@ -80,7 +104,7 @@ proc clone_file_multi*(remoteRepoTag: string, filesAndPaths: string, token: stri
                 base.write_clone_file(p.strip(), resolved.repo)
         remote.set_remote("parent", resolved.target, resolved.repo)
         return
-    copyDir(resolved.target, resolved.repo)
+    copy_local_repo(resolved.target, resolved.repo)
     for fileAndPath in filesAndPaths.split(","):
         if fileAndPath.strip().len > 0:
             base.write_clone_file(fileAndPath.strip(), resolved.repo)
@@ -90,6 +114,9 @@ proc clone_local_sparse(repo, alias, target: string, rawPaths: seq[string]): str
     let srcRepo = resolve_local_remote_dir(target)
     if srcRepo.len == 0:
         return "local remote not found: " & target
+    let support = repo_support_error(srcRepo)
+    if support.len > 0:
+        return support
     let headOid = current_commit_oid(srcRepo)
     var hasHead = false
     var headCommit = COMMIT()

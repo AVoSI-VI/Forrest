@@ -1,6 +1,6 @@
 import std/[os, strutils]
 
-import ../lib/[binio, filehasher, objectcodec, repopath, serializeinteractions, treestore]
+import ../lib/[binio, filehasher, lmdbtxn, objectcodec, repopath, serializeinteractions, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 import configcmd
 
@@ -90,8 +90,23 @@ proc repo_exists*(repoDir: string = ""): bool =
     let dir = if repoDir.len > 0: resolve_repo_dir(repoDir) else: find_repo_dir()
     dir.len > 0 and dirExists(dir)
 
+proc require_repo*(): string =
+    ## Resolves the current repository and refuses a non-v2 layout without writing.
+    result = find_repo_dir()
+    if result.len == 0:
+        echo "not a Forrest repository"
+        return
+    let err = repo_support_error(result)
+    if err.len > 0:
+        echo err
+        result = ""
+
 proc initialize_repo*(repoDir: string = "", bare: bool = false, defaultBranch: string = "") =
-    let dir = if repoDir.len > 0: absolutePath(repoDir) else: absolutePath(getCurrentDir()) / ".Forrest"
+    let raw = if repoDir.len > 0: absolutePath(repoDir) else: absolutePath(getCurrentDir()) / ".Forrest"
+    let dir = canonical_path(raw)
+    let err = prepare_v2_repo(dir)
+    if err.len > 0:
+        raise newException(ValueError, err)
     let branch = if defaultBranch.len > 0: defaultBranch else: default_branch_name(dir)
     init_bare_or_work_repo(dir, bare = bare)
     if not bare:

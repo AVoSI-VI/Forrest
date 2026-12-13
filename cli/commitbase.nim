@@ -86,9 +86,8 @@ proc get_commit*(oid: string, repoDir: string = ""): COMMIT =
     data.load_commit_obj(oid, repoDir)
 
 proc open_repo*(): string =
-    result = find_repo_dir()
+    result = require_repo()
     if result.len == 0:
-        echo "not a Forrest repository"
         quit(QuitFailure)
 
 proc resolve_base_ref(wanted, repoDir: string): tuple[oid: string, error: string] =

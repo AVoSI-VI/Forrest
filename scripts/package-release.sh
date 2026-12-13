@@ -111,6 +111,11 @@ smoke_worktree() {
     rm -rf "$dir"
     exit 1
   fi
+  if [[ ! -f "$dir/.Forrest/storage/data.mdb" || ! -f "$dir/.Forrest/FORMAT" ]]; then
+    echo "$label init did not create FORMAT and storage/data.mdb" >&2
+    rm -rf "$dir"
+    exit 1
+  fi
   status_out="$(cd "$dir" && "$bin" status)"
   if [[ "$status_out" != *"Staged:"* || "$status_out" != *"Untracked:"* ]]; then
     echo "$label status failed: $status_out" >&2
@@ -120,6 +125,27 @@ smoke_worktree() {
   rm -rf "$dir"
 }
 
+assert_no_liblmdb() {
+  local bin="$1"
+  local out=""
+  if command -v ldd >/dev/null 2>&1 && ldd "$bin" >/dev/null 2>&1; then
+    out="$(ldd "$bin" 2>/dev/null || true)"
+  elif command -v otool >/dev/null 2>&1; then
+    out="$(otool -L "$bin" 2>/dev/null || true)"
+  elif command -v dumpbin >/dev/null 2>&1; then
+    out="$(dumpbin /dependents "$bin" 2>/dev/null || true)"
+  else
+    return 0
+  fi
+  if grep -qi lmdb <<<"$out"; then
+    echo "$bin links liblmdb" >&2
+    echo "$out" >&2
+    exit 1
+  fi
+}
+
+assert_no_liblmdb "$root/$cli"
+assert_no_liblmdb "$root/$web"
 smoke_worktree "$root/$cli" "Forrest-cli"
 smoke_worktree "$root/$web" "Forrest-web"
 

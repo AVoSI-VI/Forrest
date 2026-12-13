@@ -2,7 +2,6 @@ import std/[json, locks, options, os, strutils]
 
 import jsony, mummy
 
-import ../lib/repopath
 import auth, config, errors, middleware, routes_admin_mod, routes_repos_meta, vcs_service, views_admin
 import store/store_iface
 
@@ -307,24 +306,23 @@ proc handleApiAdminPatchRepo*(state: AppState, req: Request) {.gcsafe.} =
   let nowStr = state.config.nowIso()
   var updated: RepoRecord
   withRepoWriteLock(state.repoLocks, repo.diskPath):
+    var moved = false
+    if nextOwnerId != repo.ownerId and repo.diskPath != nextDiskPath and dirExists(repo.diskPath):
+      let moveErr = moveHostedRepo(state, repo.diskPath, nextDiskPath)
+      if moveErr.len > 0:
+        raise errUnavailable("failed to move repository storage: " & moveErr)
+      moved = true
     try:
       updated = state.store.updateRepoModeration(repo.id, nextArch, nextQuar,
         nextOwnerId, nextDiskPath, nowStr)
     except StoreError as e:
+      if moved:
+        discard moveHostedRepo(state, nextDiskPath, repo.diskPath)
       if e.kind == seConflict:
         raise errConflict("repo.exists", e.msg)
       if e.kind == seNotFound:
         raise errNotFound("repo.not_found", e.msg)
       raise errUnavailable(e.msg)
-    if nextOwnerId != repo.ownerId and repo.diskPath != nextDiskPath and dirExists(repo.diskPath):
-      let baseRoot = canonical_path(absolutePath(state.config.dataDir) / "repos")
-      let srcCanon = canonical_path(repo.diskPath)
-      let dstCanon = canonical_path(nextDiskPath)
-      if isRelativeTo(srcCanon, baseRoot) and isRelativeTo(dstCanon, baseRoot):
-        createDir(parentDir(dstCanon))
-        if dirExists(dstCanon):
-          removeDir(dstCanon)
-        moveDir(srcCanon, dstCanon)
 
   appendAdminAudit(state, req, ctx.user.get().id, "admin.repo.update", "repo", $repo.id, %*{
     "repo": updated.ownerName & "/" & updated.name,

@@ -12,10 +12,6 @@ export commit_write
 type
     BaselineEntry* = tuple[oid, mode: string]
 
-proc require_repo(): string =
-    result = find_repo_dir()
-    if result.len == 0: echo "not a Forrest repository"
-
 proc apply_staged_add(index: var Table[string, IndexEntry], key, oid, mode: string,
         hasHead: bool, ht: HeadTree, hIdx: int, conflictSet: HashSet[string]) =
     let normMode = normalize_mode(mode)

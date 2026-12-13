@@ -15,7 +15,7 @@ Two binaries share this command list:
 
 | command | flags | what it does |
 | --- | --- | --- |
-| `init` | | Creates `.Forrest/` (`objects`, `serialized`, `commits`, `branches`, `tags`), `HEAD`, and empty `branches.json`. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
+| `init` | | Creates a fresh v2 `.Forrest/` (`FORMAT` schema revision 1, `storage/data.mdb`, `objects`, `serialized`, `commits`, `branches`, `tags`), `HEAD`, and empty `branches.json`. An existing v1 layout, an unknown schema revision, or an incomplete `FORMAT` / `data.mdb` pair is refused with `unsupported repository format` or `incomplete repository format` and is not modified. Opening an existing v2 repository does not erase it. The branch name is `core.defaultBranch` (`main` unless config says otherwise). Prints `Initalized empty Forrest repository`. |
 | `hash_object` | `--filename` | Hashes the file (SHA3-256 plus the fixed salt) and writes a sharded object when that OID is missing. Prints the OID. |
 | `cat_file` | `--oid` | Prints the object bytes for `--oid`. Reads a sharded object first, then a legacy flat object, and decompresses an `FRZ1` payload. |
 | `config` | `--get`, `--set`, `--list`, `--global` | Reads or writes `user.name`, `user.email`, `storage.compress` (`true` or `false`), `core.defaultBranch`, and `auth.token`. `--list` prints `key=value`. `--get KEY` prints one effective value. `--set KEY VALUE` writes one key. Local `.Forrest/config.json` overrides the global file. `--global` reads or writes the global file only. |
@@ -73,6 +73,10 @@ A `.clearing` file in the worktree root uses gitignore rules: comments, globs, `
 
 | path | contents |
 | --- | --- |
+| `.Forrest/FORMAT` | v2 format marker. Magic `FRFM` plus a little-endian uint32 schema revision (`1`). Checked before LMDB is opened |
+| `.Forrest/storage/data.mdb` | LMDB environment. Named databases: `meta`, `trees`, `commits`, `histories`, `headtree`, `objects`. The map starts at 8 MiB and grows geometrically with no fixed ceiling. `meta` key `schema` repeats the revision |
+| `.Forrest/storage/lock.mdb` | LMDB reader/writer lock. Created when the environment is opened. Local clone snapshots the environment with `mdb_env_copy` and never copies this file |
+| `.Forrest/storage/resize.lock` | Cross-process lock held while this process grows the map or snapshots the environment |
 | `.Forrest/objects/<aa>/<rest>` | new blob. `FRZ1` plus zlib when `storage.compress` is true (the default); raw bytes when it is false |
 | `.Forrest/objects/<oid>` | legacy uncompressed blob, still read when the sharded file is absent |
 | `.Forrest/trees/<aa>/<rest>` | Merkle directory tree node (`FRT1` binary sorted `D`/`F`/`L` entries, compressed with `FRZ1` when `storage.compress` is true), enabling $O(\text{depth})$ commits, diffs, merges, and web directory views |

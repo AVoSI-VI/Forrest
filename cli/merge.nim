@@ -6,11 +6,6 @@ import ../TYPEDEFS/[commitObj, indexObj]
 
 export ConflictEntry, ThreeWayResult
 
-proc require_repo(): string =
-    result = find_repo_dir()
-    if result.len == 0:
-        echo "not a Forrest repository"
-
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 

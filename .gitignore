@@ -37,3 +37,4 @@ tests/test_scale_bench
 tests/test_delta_commit
 tests/test_headcache
 tests/test_large_changes
+tests/test_lmdb_store

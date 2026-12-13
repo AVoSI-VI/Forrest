@@ -12,7 +12,11 @@ when defined(forrestWeb):
 
 proc init()=
     ## initiallizes an empty Forrest repository under .Forrest/
-    data.initialize_repo()
+    try:
+        data.initialize_repo()
+    except CatchableError as e:
+        echo e.msg
+        quit(QuitFailure)
     echo "Initalized empty Forrest repository"
 
 proc hash_object(filename: string)=

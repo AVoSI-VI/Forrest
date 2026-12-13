@@ -4,11 +4,6 @@ import data, stage_parallel, worktree_scan
 import ../lib/[binio, clearing, filehasher, headcache, historystore, repopath, serializeinteractions, statcache, treestore]
 import ../TYPEDEFS/[commitObj, indexObj]
 
-proc require_repo(): string =
-    result = find_repo_dir()
-    if result.len == 0:
-        echo "not a Forrest repository"
-
 proc fs(repo, key: string): string =
     worktree_file(worktree_root(repo), key)
 

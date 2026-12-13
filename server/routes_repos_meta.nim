@@ -3,7 +3,7 @@ import std/[options, os, strutils, tables]
 import jsony, mummy
 
 import ../cli/data
-import ../lib/[repopath, serializeinteractions]
+import ../lib/[lmdbstore, repopath, serializeinteractions]
 import auth, config, errors, middleware, vcs_service, views_layout
 import store/store_iface
 
@@ -169,13 +169,57 @@ proc updateRepoCore*(state: AppState, repo: RepoRecord,
       serialize_and_write_branch(bTbl, repo.diskPath)
     write_head(br, repo.diskPath)
 
+proc hostedReposRoot(state: AppState): string {.gcsafe.} =
+  canonical_path(absolutePath(state.config.dataDir) / "repos")
+
+proc hostedCanon(state: AppState, path: string): string {.gcsafe.} =
+  let root = hostedReposRoot(state)
+  let canon = canonical_path(path)
+  if canon.len == 0 or not isRelativeTo(canon, root):
+    return ""
+  canon
+
+proc removeHostedRepo*(state: AppState, diskPath: string): string {.gcsafe.} =
+  if diskPath.len == 0 or not dirExists(diskPath):
+    return ""
+  let canon = hostedCanon(state, diskPath)
+  if canon.len == 0:
+    return "repository path escapes data directory"
+  close_lmdb(canon)
+  try:
+    removeDir(canon)
+  except CatchableError as e:
+    return e.msg
+  if dirExists(canon):
+    return "repository directory is still present"
+  ""
+
+proc moveHostedRepo*(state: AppState, src, dst: string): string {.gcsafe.} =
+  let srcCanon = hostedCanon(state, src)
+  let dstCanon = hostedCanon(state, dst)
+  if srcCanon.len == 0 or dstCanon.len == 0:
+    return "repository path escapes data directory"
+  close_lmdb(srcCanon)
+  if dirExists(dst):
+    close_lmdb(dstCanon)
+  createDir(parentDir(dstCanon))
+  if dirExists(dstCanon):
+    try:
+      removeDir(dstCanon)
+    except CatchableError as e:
+      return e.msg
+  try:
+    moveDir(srcCanon, dstCanon)
+  except CatchableError as e:
+    return e.msg
+  ""
+
 proc deleteRepoCore*(state: AppState, repo: RepoRecord) {.gcsafe.} =
-  discard state.store.deleteRepo(repo.id)
   if repo.diskPath.len > 0 and dirExists(repo.diskPath):
-    let baseRoot = canonical_path(absolutePath(state.config.dataDir) / "repos")
-    let target = canonical_path(repo.diskPath)
-    if isRelativeTo(target, baseRoot):
-      removeDir(target)
+    let err = removeHostedRepo(state, repo.diskPath)
+    if err.len > 0:
+      raise errUnavailable("failed to remove repository storage: " & err)
+  discard state.store.deleteRepo(repo.id)
 
 proc parsePosInt(raw: string, defaultVal: int): int {.gcsafe.} =
   if raw.len == 0:
