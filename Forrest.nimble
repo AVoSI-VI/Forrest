@@ -1,4 +1,4 @@
-version     = "1.0.2"
+version     = "1.0.3"
 author      = "AVoSI-VI"
 description = "Per-file object version control"
 license     = "AGPL-3.0-only"

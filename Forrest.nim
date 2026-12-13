@@ -5,7 +5,7 @@ import std/[macros, tables]
 
 import cli/[data, base, remote, clone, branch, commitbase, stage, merge, configcmd, diffcmd, logcmd, tagcmd, worktree_ops, reflog, undo, stash, inspect, rewrite, sync]
 
-const ForrestCliVersion* = "1.0.2"
+const ForrestCliVersion* = "1.0.3"
 
 when defined(forrestWeb):
   import server/http_app

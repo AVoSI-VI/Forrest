@@ -1,6 +1,6 @@
 # Forrest
 
-**Version 1.0.2**
+**Version 1.0.3**
 
 Forrest is a fast, Git-inspired version control system written in Nim that treats individual files and their histories as first-class objects. It ships both as a standalone CLI and as an optional self-hosted web hub (`Forrest-web`) with repository browsing, diffs, HTTP sync, issues, pull requests, moderation tools, and live UI customization.
 
@@ -12,13 +12,13 @@ Git is great at what it does, but working with single files inside massive repos
 
 ## Benchmarks
 
-Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, comparing **Forrest 1.0.2** vs **Git 2.43.0** with default configuration for both tools (median of 3 runs).
+Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, comparing **Forrest 1.0.3** vs **Git 2.43.0** with default configuration for both tools (median of 3 runs).
 
 ### Linux Kernel (`torvalds/linux` — 97,401 entries, 1.68 GB)
 
 97,295 regular files, 6,336 directories, 94 file symlinks, and 12 directory symlinks:
 
-| Task | Git 2.43.0 (s) | Forrest 1.0.2 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
+| Task | Git 2.43.0 (s) | Forrest 1.0.3 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `init` | 0.000 | 0.000 | — | 3.90 | 3.93 |
 | `add .` (97,401 entries) | 18.330 | **8.770** | **0.48x** | 40.29 | 394.34 |
@@ -38,7 +38,7 @@ Measured on an Intel Core Ultra 5 125H (18 threads), 30 GB RAM, NVMe SSD, compar
 
 524,584 regular files, 47,531 directories, 19 file symlinks, and 1 directory symlink across `100`, `1,000`, and `10,000` clustered (`c*`) and repo-wide scattered (`s*`) multi-file edits:
 
-| Task | Git 2.43.0 (s) | Forrest 1.0.2 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
+| Task | Git 2.43.0 (s) | Forrest 1.0.3 (s) | Forrest / Git | Git RSS (MiB) | Forrest RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `add .` (524,604 entries) | 173.150 | **76.260** | **0.44x** | 182.42 | 1,846.68 |
 | `commit` (initial, + Git `128s` auto-gc) | 29.310 | **3.860** | **0.13x** | 462.75 | 1,561.34 |
