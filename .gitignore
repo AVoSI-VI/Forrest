@@ -2,6 +2,7 @@ PLAN.md
 EXTMPLT.md
 history/
 bench/
+vendorchanges/
 nimcache/
 dist/
 forrest-data/
