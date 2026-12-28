@@ -6,6 +6,7 @@ vendorchanges/
 nimcache/
 dist/
 forrest-data/
+vendor/oxydb/
 
 *.db
 *.db-wal
