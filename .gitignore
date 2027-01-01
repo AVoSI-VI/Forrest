@@ -1,4 +1,5 @@
 PLAN.md
+knowledge.md
 EXTMPLT.md
 history/
 bench/
@@ -42,3 +43,16 @@ tests/test_lmdb_store
 tests/test_v2_recovery
 tests/test_history_lmdb
 tests/test_blob_store
+tests/test_oxydb_gate
+
+# Full oxydb tree stays on disk; track only the ABI artifacts Forrest links.
+vendor/oxydb/**
+!vendor/oxydb/include/
+!vendor/oxydb/include/oxydb.h
+!vendor/oxydb/abi/
+!vendor/oxydb/abi/linux-amd64/
+!vendor/oxydb/abi/linux-amd64/liboxydb.a
+!vendor/oxydb/abi/macos-arm64/
+!vendor/oxydb/abi/macos-arm64/liboxydb.a
+!vendor/oxydb/abi/windows-amd64/
+!vendor/oxydb/abi/windows-amd64/liboxydb.a

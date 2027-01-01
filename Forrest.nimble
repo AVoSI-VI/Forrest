@@ -25,6 +25,7 @@ task test, "Build both binaries and run the CLI and web test suites":
   exec "nim c -d:release --opt:speed --hints:off -d:forrestWeb --threads:on --nimcache:nimcache/web -o:Forrest-web Forrest.nim"
   exec "nim c -r --hints:off tests/test_all.nim"
   exec "nim c -r --hints:off tests/test_storage_config.nim"
+  exec "nim c -r --hints:off --threads:on tests/test_oxydb_gate.nim"
   exec "nim c -r --hints:off --threads:on tests/test_lmdb_store.nim"
   exec "nim c -r --hints:off -d:forrestWeb --threads:on tests/test_v2_recovery.nim"
   exec "nim c -r --hints:off --threads:on tests/test_blob_store.nim"
