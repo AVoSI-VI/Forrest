@@ -82,4 +82,4 @@ For local development, run `./scripts/dev-serve.sh` (which builds `Forrest-web`,
 
 `FORREST_GLOBAL_CONFIG` is a CLI override, not a server setting. When it is set, `Forrest config --global` uses that file instead of `~/.forrestconfig.json`. Tests point it at a temporary file.
 
-Do not commit `.Forrest/` directories, `forrest-data/`, `*.db`, secrets, or compiled binaries. `scripts/check-git-guards.sh` rejects a tracked or staged `PLAN.md`, `EXTMPLT.md`, or `history/`.
+Do not commit `.Forrest/` directories, `forrest-data/`, `*.db`, secrets, or compiled binaries. `scripts/check-git-guards.sh` rejects a tracked or staged `PLAN.md`, `knowledge.md`, `EXTMPLT.md`, `history/`, `bench/`, or `vendorchanges/`.

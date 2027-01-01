@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fail if PLAN.md, knowledge.md, EXTMPLT.md, history/, or bench/ is tracked or staged.
+# Fail if PLAN.md, knowledge.md, EXTMPLT.md, history/, bench/, or vendorchanges/ is tracked or staged.
 # Also fail if vendor/oxydb tracks anything except the ABI header and platform archives.
 set -euo pipefail
 
@@ -15,7 +15,7 @@ status=0
 
 is_forbidden() {
   case "$1" in
-    PLAN.md|knowledge.md|EXTMPLT.md|history|history/*|bench|bench/*) return 0 ;;
+    PLAN.md|knowledge.md|EXTMPLT.md|history|history/*|bench|bench/*|vendorchanges|vendorchanges/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -40,14 +40,14 @@ while IFS= read -r path; do
   if is_forbidden "$path"; then
     report "tracked: ${path}"
   fi
-done < <(git ls-files -- PLAN.md knowledge.md EXTMPLT.md history history/ bench bench/)
+done < <(git ls-files -- PLAN.md knowledge.md EXTMPLT.md history history/ bench bench/ vendorchanges vendorchanges/)
 
 while IFS= read -r path; do
   [[ -z "$path" ]] && continue
   if is_forbidden "$path"; then
     report "staged: ${path}"
   fi
-done < <(git diff --cached --name-only -- PLAN.md knowledge.md EXTMPLT.md history history/ bench bench/)
+done < <(git diff --cached --name-only -- PLAN.md knowledge.md EXTMPLT.md history history/ bench bench/ vendorchanges vendorchanges/)
 
 while IFS= read -r path; do
   [[ -z "$path" ]] && continue

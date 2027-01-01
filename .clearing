@@ -1,8 +1,10 @@
 # Local planning files. Forrest must not stage these.
 PLAN.md
+knowledge.md
 EXTMPLT.md
 history/
 bench/
+vendorchanges/
 
 nimcache/
 dist/
